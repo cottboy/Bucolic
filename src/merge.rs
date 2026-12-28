@@ -94,22 +94,10 @@ impl FolderMerge {
         self.choices.iter().filter(|c| matches!(c, Decision::Conflict(_))).count()
     }
 
+    // 列表已按当前筛选条件选好目录下的项目，这里只处理这些项目。
     pub fn choose(&mut self, cmp: &Comparison, indices: &BTreeSet<usize>, choice: Decision) {
-        let dirs: BTreeSet<_> = indices
-            .iter()
-            .filter_map(|&i| cmp.rows.get(i))
-            .filter(|r| r.is_dir())
-            .map(|r| canonical(&r.path, cmp.options.match_case))
-            .collect();
-        for (index, row) in cmp.rows.iter().enumerate() {
-            if !indices.contains(&index)
-                && !row
-                    .path
-                    .match_indices('/')
-                    .any(|(i, _)| dirs.contains(&canonical(&row.path[..i], cmp.options.match_case)))
-            {
-                continue;
-            }
+        for &index in indices {
+            let row = &cmp.rows[index];
             if matches!(row.status, Status::Skipped | Status::Error | Status::Conflict)
                 && !matches!(choice, Decision::Skip)
             {

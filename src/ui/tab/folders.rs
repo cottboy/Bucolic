@@ -4,7 +4,7 @@ use bucolic::{
     compare::{Status, canonical},
     job::workers,
     merge::Decision,
-    model::{Kind, format_time},
+    model::{Kind, format_time, parent},
     storage::pack_zip,
     sync::Action,
 };
@@ -112,6 +112,9 @@ pub(super) struct FolderUi {
     pub unwritten: bool,
     visible: Vec<usize>,
     tree: Vec<usize>,
+    branches: HashSet<String>,
+    // 仅用于展示路径的上级目录，不属于筛选结果。
+    ancestors: HashSet<usize>,
     pub selected: BTreeSet<usize>,
     anchor: Option<usize>,
     cursor: Option<usize>,
@@ -119,6 +122,7 @@ pub(super) struct FolderUi {
     sort: Sort,
     reverse: bool,
     collapsed: HashSet<String>,
+    before_search: Option<HashSet<String>>,
     ignored: HashSet<String>,
     changed_in_tabs: HashSet<String>,
     query: String,
@@ -147,6 +151,7 @@ impl FolderUi {
             self.filter = Filter::All;
             self.sort = Sort::Tree;
             self.reverse = false;
+            self.before_search = None;
             self.collapse_all();
         }
         self.merge = merge;
@@ -162,19 +167,33 @@ impl FolderUi {
     fn filtered(&self) -> bool {
         self.filter != Filter::All || !self.query.is_empty() || !self.ignored.is_empty()
     }
+    fn order(&self) -> &[usize] {
+        if self.sort == Sort::Tree { &self.tree } else { &self.visible }
+    }
+    fn matches(&self) -> impl Iterator<Item = usize> + '_ {
+        self.order().iter().copied().filter(|i| !self.ancestors.contains(i))
+    }
     pub fn rebuild(&mut self, query: &str) {
         self.fold = None;
-        self.query = query.trim().to_lowercase();
+        let query = query.trim().to_lowercase();
         let Some(cmp) = &self.cmp else { return };
+        // 查找文件名时展开结果，清空搜索框后恢复之前的折叠状态。
+        if query.is_empty() {
+            if let Some(saved) = self.before_search.take() {
+                self.collapsed = saved;
+            }
+        } else if self.before_search.is_none() {
+            self.before_search = Some(std::mem::take(&mut self.collapsed));
+        } else if self.query != query {
+            self.collapsed.clear();
+        }
+        self.query = query;
         self.visible.clear();
         self.tree.clear();
-        for (idx, row) in cmp.rows.iter().enumerate() {
-            if self.ignored.contains(&row.path)
-                || !self.query.is_empty()
-                    && !row.items.iter().flatten().any(|it| it.path.to_lowercase().contains(&self.query))
-            {
-                continue;
-            }
+        self.branches.clear();
+        self.ancestors.clear();
+        // 比较结果中父目录排在子项之前，倒序遍历可逐层补齐匹配项的路径。
+        for (idx, row) in cmp.rows.iter().enumerate().rev() {
             let keep = match self.filter {
                 Filter::All => true,
                 Filter::Diff => row.status.different(),
@@ -189,11 +208,22 @@ impl FolderUi {
                             .as_ref()
                             .is_some_and(|m| matches!(m.choices[idx], Decision::Conflict(_)))
                 }
-            };
-            if keep {
-                self.visible.push(idx);
+            } && !self.ignored.contains(&row.path)
+                && (self.query.is_empty()
+                    || row.items.iter().flatten().any(|it| it.path.to_lowercase().contains(&self.query)));
+            if !keep {
+                if !row.is_dir() || !self.branches.contains(&canonical(&row.path, cmp.options.match_case)) {
+                    continue;
+                }
+                self.ancestors.insert(idx);
             }
+            let dir = parent(&row.path);
+            if self.sort == Sort::Tree && !dir.is_empty() {
+                self.branches.insert(canonical(dir, cmp.options.match_case));
+            }
+            self.visible.push(idx);
         }
+        self.visible.reverse();
         match self.sort {
             Sort::Tree => self.visible.sort_by_cached_key(|&i| {
                 let r = &cmp.rows[i];
@@ -210,7 +240,7 @@ impl FolderUi {
             Sort::Time(side) => self.visible.sort_by_key(|&i| cmp.rows[i].stamp(side).map(|t| t.modified)),
             Sort::State => self.visible.sort_by_key(|&i| cmp.rows[i].status as usize),
         }
-        if self.sort == Sort::Tree && !self.filtered() {
+        if self.sort == Sort::Tree {
             std::mem::swap(&mut self.tree, &mut self.visible);
             self.apply_folds();
         } else if self.reverse {
@@ -297,7 +327,7 @@ impl FolderUi {
         }
         self.cursor = Some(pos);
     }
-    fn selected_items(&self, only_visible: bool) -> BTreeSet<usize> {
+    fn selected_items(&self, only_matches: bool) -> BTreeSet<usize> {
         let Some(cmp) = &self.cmp else {
             return BTreeSet::new();
         };
@@ -319,8 +349,8 @@ impl FolderUi {
                     .match_indices('/')
                     .any(|(pos, _)| dirs.contains(&canonical(&cmp.rows[i].path[..pos], case)))
         };
-        if only_visible {
-            self.visible.iter().copied().filter(keep).collect()
+        if only_matches {
+            self.matches().filter(keep).collect()
         } else {
             (0..cmp.rows.len()).filter(keep).collect()
         }
@@ -328,7 +358,8 @@ impl FolderUi {
 
     fn ignore_selected(&mut self) {
         if let Some(cmp) = &self.cmp {
-            for i in self.selected_items(false) {
+            let only_matches = self.selected.iter().any(|i| self.ancestors.contains(i));
+            for i in self.selected_items(only_matches) {
                 self.ignored.insert(cmp.rows[i].path.clone());
             }
         }
@@ -338,7 +369,7 @@ impl FolderUi {
         if !self.filtered() {
             self.selected.clone()
         } else if self.selected.is_empty() {
-            self.visible.iter().copied().collect()
+            self.matches().collect()
         } else {
             self.selected_items(true)
         }
@@ -590,7 +621,7 @@ impl Tab {
         if self.working() {
             return;
         }
-        let selected = self.folders.selected_items(false);
+        let selected = self.folders.selected_items(true);
         if self
             .folders
             .merge
@@ -603,20 +634,20 @@ impl Tab {
                 "替换",
                 w,
                 cx,
-                move |s, _, cx| s.apply_choice(choice, cx),
+                move |s, _, cx| s.apply_choice(choice, &selected, cx),
             );
             return;
         }
-        self.apply_choice(choice, cx);
+        self.apply_choice(choice, &selected, cx);
     }
 
-    fn apply_choice(&mut self, choice: Decision, cx: &mut Context<Self>) {
+    fn apply_choice(&mut self, choice: Decision, selected: &BTreeSet<usize>, cx: &mut Context<Self>) {
         if let (Some(merge), Some(cmp)) = (&mut self.folders.merge, &self.folders.cmp) {
-            if self.folders.selected.is_empty() {
+            if selected.is_empty() {
                 self.fail("请先选择要处理的冲突或文件", cx);
                 return;
             }
-            merge.choose(cmp, &self.folders.selected, choice);
+            merge.choose(cmp, selected, choice);
             self.folders.unwritten &= merge.choices.iter().any(|d| matches!(d, Decision::Edited(_)));
             let n = merge.conflicts();
             self.folders.rebuild(&value(&self.search, cx));
@@ -691,6 +722,16 @@ impl Tab {
     fn open_row(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(cmp) = self.folders.cmp.as_ref() else { return };
         let r = &cmp.rows[idx];
+        if r.is_dir() && cmp.options.recursive && self.folders.sort == Sort::Tree {
+            let key = canonical(&r.path, cmp.options.match_case);
+            if self.folders.branches.contains(&key) {
+                if !self.folders.collapsed.remove(&key) {
+                    self.folders.collapsed.insert(key);
+                }
+                self.animate_fold(Some(idx), w, cx);
+                return;
+            }
+        }
         if matches!(r.status, Status::Skipped | Status::Conflict)
             || r.status == Status::Error && !r.items.iter().flatten().any(|i| i.stamp.issue.is_none())
         {
@@ -698,7 +739,7 @@ impl Tab {
             return;
         }
         if r.is_dir() {
-            if !cmp.options.recursive || self.folders.filtered() || self.folders.sort != Sort::Tree {
+            if !cmp.options.recursive || self.folders.sort != Sort::Tree {
                 let paths = Side::BOTH.map(|side| {
                     r.item(side)
                         .filter(|i| i.stamp.issue.is_none())
@@ -710,13 +751,7 @@ impl Tab {
                     options: self.options.clone(),
                     ..Default::default()
                 }));
-                return;
             }
-            let key = canonical(&r.path, cmp.options.match_case);
-            if !self.folders.collapsed.remove(&key) {
-                self.folders.collapsed.insert(key);
-            }
-            self.animate_fold(Some(idx), w, cx);
             return;
         }
         let paths = Side::BOTH.map(|s| {
@@ -781,7 +816,7 @@ impl Tab {
     pub(super) fn folder_next(&mut self, prev: bool, w: &mut Window, cx: &mut Context<Self>) {
         let f = &mut self.folders;
         let Some(cmp) = &f.cmp else { return };
-        let order = if f.tree.is_empty() { &f.visible } else { &f.tree };
+        let order = f.order();
         let n = order.len();
         if n == 0 {
             return;
@@ -795,7 +830,9 @@ impl Tab {
             let pos = if prev { (start + n - offset) % n } else { (start + offset) % n };
             let index = order[pos];
             let row = &cmp.rows[index];
-            if row.status == Status::Error || !row.is_dir() && row.status.different() {
+            if !f.ancestors.contains(&index)
+                && (row.status == Status::Error || !row.is_dir() && row.status.different())
+            {
                 f.reveal([index]);
                 let Some(pos) = f.visible.iter().position(|&i| i == index) else { return };
                 f.select(pos, false, false);
@@ -835,7 +872,7 @@ impl Tab {
                 f.select(pos, k.modifiers.shift, false);
                 self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
             }
-            (false, "left" | "right") if !f.filtered() && f.sort == Sort::Tree && self.options.recursive => {
+            (false, "left" | "right") if f.sort == Sort::Tree && self.options.recursive => {
                 if let (Some(pos), Some(cmp)) = (f.cursor, &f.cmp) {
                     let index = f.visible[pos];
                     let row = &cmp.rows[index];
@@ -1037,7 +1074,7 @@ impl Tab {
                 );
             }
             let flat = f.sort != Sort::Tree;
-            let collapsed = !f.collapsed.is_empty();
+            let collapsed = f.tree.len() > f.visible.len();
             bar = bar
                 .child(flex())
                 .child(div().w(px(if narrow { 168. } else { 238. })).child(
@@ -1052,7 +1089,7 @@ impl Tab {
                         cx.notify();
                     }),
                 ))
-                .when(!flat && self.options.recursive && !self.folders.filtered(), |b| {
+                .when(!f.branches.is_empty() && self.options.recursive, |b| {
                     b.child(
                         btn(
                             "toggle-all",
@@ -1065,9 +1102,9 @@ impl Tab {
                         .on_click(cx.listener(move |s, _, w, cx| {
                             let f = &mut s.folders;
                             if collapsed {
-                                f.collapsed.clear();
+                                f.collapsed.retain(|key| !f.branches.contains(key));
                             } else {
-                                f.collapse_all();
+                                f.collapsed.extend(f.branches.iter().cloned());
                             }
                             s.animate_fold(None, w, cx);
                         })),
@@ -1153,20 +1190,25 @@ impl Tab {
         let cmp = f.cmp.as_ref().unwrap();
         let row = &cmp.rows[index];
         let selected = f.selected.contains(&index);
-        let flat = f.sort != Sort::Tree || f.filtered();
+        let flat = f.sort != Sort::Tree;
         let depth = if flat { 0 } else { row.path.matches('/').count().min(8) };
         let size = self.shared.settings.borrow().font_size as f32;
         let detail_size = size.min(12.);
-        let issue = row.status == Status::Error;
-        let (fg, bg) = p.status(row.status);
-        let status = if issue {
+        let ancestor = f.ancestors.contains(&index);
+        let issue = !ancestor && row.status == Status::Error;
+        let (fg, bg) = if ancestor { (p.muted, p.panel) } else { p.status(row.status) };
+        let status = if ancestor {
+            ""
+        } else if issue {
             "读取失败"
         } else if let Some(m) = &f.merge {
             m.choices[index].label()
         } else {
             row.status_label()
         };
-        let collapsed = row.is_dir() && f.collapsed.contains(&canonical(&row.path, cmp.options.match_case));
+        let dir = row.is_dir().then(|| canonical(&row.path, cmp.options.match_case));
+        let branch = dir.as_ref().is_some_and(|key| f.branches.contains(key));
+        let collapsed = dir.as_ref().is_some_and(|key| f.collapsed.contains(key));
         let cell = |side: Side| {
             let item = row.item(side);
             let mut line = h()
@@ -1187,7 +1229,7 @@ impl Tab {
                 let name = if flat { item.path.as_str() } else { leaf(&item.path) };
                 let mut title =
                     h().flex_1().h_full().gap(px(4.)).pl(px(depth as f32 * 13.)).overflow_hidden();
-                if is_dir && !flat {
+                if is_dir && branch {
                     title = title.child(
                         h().id(if side == Side::Left { "toggle-l" } else { "toggle-r" })
                             .w(px(15.))
@@ -1799,6 +1841,10 @@ impl Tab {
         }
         let Some(cmp) = &self.folders.cmp else { return };
         let idx = *self.folders.selected.first().unwrap();
+        if self.folders.ancestors.contains(&idx) {
+            self.fail("请先清除筛选再重命名上级文件夹", cx);
+            return;
+        }
         if cmp.rows[idx].status == Status::Error {
             self.fail("无法访问的项目不能重命名", cx);
             return;
