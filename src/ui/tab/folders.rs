@@ -125,19 +125,30 @@ pub(super) struct FolderUi {
 }
 
 impl FolderUi {
-    pub fn reset_view(&mut self, current: &Session) {
-        if self
-            .cmp
-            .as_ref()
-            .is_none_or(|c| c.stores.iter().zip(&current.paths).any(|(store, path)| store.location != *path))
-        {
-            self.filter = Filter::All;
-            self.collapsed.clear();
-        }
+    fn collapse_all(&mut self) {
+        let Some(cmp) = &self.cmp else { return };
+        self.collapsed = cmp
+            .rows
+            .iter()
+            .filter(|r| r.is_dir())
+            .map(|r| canonical(&r.path, cmp.options.match_case))
+            .collect();
     }
 
     pub fn set(&mut self, cmp: Comparison, merge: Option<FolderMerge>, query: &str) {
+        // 同一组位置刷新时保留手动展开的目录。首次打开或更换位置时从顶层开始。
+        let reset = self.cmp.as_ref().is_none_or(|old| {
+            old.stores.iter().zip(&cmp.stores).any(|(a, b)| a.location != b.location)
+                || old.options.match_case != cmp.options.match_case
+                || old.options.recursive != cmp.options.recursive
+        });
         self.cmp = Some(Arc::new(cmp));
+        if reset {
+            self.filter = Filter::All;
+            self.sort = Sort::Tree;
+            self.reverse = false;
+            self.collapse_all();
+        }
         self.merge = merge;
         self.unwritten = false;
         self.receipt = None;
@@ -234,6 +245,25 @@ impl FolderUi {
             }
         }
     }
+    // 跳转差异和选中搜索结果时，只打开通往目标的目录。
+    fn reveal(&mut self, indices: impl IntoIterator<Item = usize>) {
+        if self.tree.is_empty() || self.collapsed.is_empty() {
+            return;
+        }
+        let Some(cmp) = &self.cmp else { return };
+        let mut changed = false;
+        for index in indices {
+            let path = &cmp.rows[index].path;
+            for (end, _) in path.match_indices('/') {
+                changed |= self.collapsed.remove(&canonical(&path[..end], cmp.options.match_case));
+            }
+        }
+        if changed {
+            self.fold = None;
+            self.apply_folds();
+        }
+    }
+
     pub fn selection_label(&self) -> String {
         if self.cmp.is_none() {
             return String::new();
@@ -751,15 +781,23 @@ impl Tab {
     pub(super) fn folder_next(&mut self, prev: bool, w: &mut Window, cx: &mut Context<Self>) {
         let f = &mut self.folders;
         let Some(cmp) = &f.cmp else { return };
-        let n = f.visible.len();
+        let order = if f.tree.is_empty() { &f.visible } else { &f.tree };
+        let n = order.len();
         if n == 0 {
             return;
         }
-        let start = f.cursor.unwrap_or(if prev { 0 } else { n - 1 });
+        let start = f
+            .cursor
+            .and_then(|pos| f.visible.get(pos))
+            .and_then(|current| order.iter().position(|i| i == current))
+            .unwrap_or(if prev { 0 } else { n - 1 });
         for offset in 1..=n {
             let pos = if prev { (start + n - offset) % n } else { (start + offset) % n };
-            let row = &cmp.rows[f.visible[pos]];
+            let index = order[pos];
+            let row = &cmp.rows[index];
             if row.status == Status::Error || !row.is_dir() && row.status.different() {
+                f.reveal([index]);
+                let Some(pos) = f.visible.iter().position(|&i| i == index) else { return };
                 f.select(pos, false, false);
                 self.scroll.scroll_to_item(pos, ScrollStrategy::Center);
                 self.focus.focus(w, cx);
@@ -1028,13 +1066,8 @@ impl Tab {
                             let f = &mut s.folders;
                             if collapsed {
                                 f.collapsed.clear();
-                            } else if let Some(cmp) = &f.cmp {
-                                f.collapsed = cmp
-                                    .rows
-                                    .iter()
-                                    .filter(|r| r.is_dir())
-                                    .map(|r| canonical(&r.path, cmp.options.match_case))
-                                    .collect();
+                            } else {
+                                f.collapse_all();
                             }
                             s.animate_fold(None, w, cx);
                         })),
@@ -1879,14 +1912,14 @@ impl Tab {
                             })),
                         )
                         .child(
-                            btn("rename", "pencil", "重命名", Tone::Border, p)
-                                .on_click(cx.listener(|s, _, w, cx| s.rename_current(w, cx))),
-                        )
-                        .child(
                             btn("move", "folder-input", Strategy::Move(side).label(), Tone::Border, p)
                                 .on_click(
                                     cx.listener(move |s, _, w, cx| s.propose(Strategy::Move(side), w, cx)),
                                 ),
+                        )
+                        .child(
+                            btn("rename", "pencil", "重命名", Tone::Border, p)
+                                .on_click(cx.listener(|s, _, w, cx| s.rename_current(w, cx))),
                         )
                         .child(
                             btn("delete", "trash", Strategy::Remove(side).label(), Tone::Danger, p).on_click(

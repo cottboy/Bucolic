@@ -440,7 +440,6 @@ impl Tab {
                 },
                 move |s, (cmp, merge, issues), _, cx| {
                     s.select_loaded(&current, issues);
-                    s.folders.reset_view(&current);
                     s.folders.set(cmp, merge, &value(&s.search, cx));
                     s.scroll = UniformListScrollHandle::new();
                     if s.single.is_none() && s.issues.iter().any(Option::is_some) {

@@ -50,11 +50,6 @@ impl Shell {
             .pt(px(11.))
             .pb(px(14.))
             .gap(px(4.))
-            .child(
-                h().h(px(33.)).gap(px(8.)).pl(px(9.)).mb(px(10.)).flex_shrink_0().child(logo(24.)).child(
-                    strong("Bucolic", 19., p.text).font_family("Segoe UI").font_weight(FontWeight::BOLD),
-                ),
-            )
             .child(nav(Page::Home, "layout-grid", "新建会话"))
             .child(nav(Page::Remote, "cloud", "远端连接"))
             .child(nav(Page::Favorites, "star", "收藏会话"))
@@ -129,23 +124,6 @@ impl Shell {
                 main = main.child(line);
             }
         }
-        main = main.child(
-            h().mt(px(if compact { 12. } else { 20. }))
-                .gap(px(8.))
-                .child(icon("cloud", 16., p.faint))
-                .child(text("WebDAV、FTP、SFTP、S3 和 SMB", 12.5, p.muted))
-                .child(
-                    btn("home-remote", "arrow-up-right", "添加远端连接", Tone::Ghost, p)
-                        .text_color(p.accent)
-                        .h(px(27.))
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            s.page(Page::Remote, w, cx);
-                            s.edit_profile(None, w, cx);
-                        })),
-                )
-                .child(flex())
-                .when(!narrow, |b| b.child(text("F1   使用指南", 12., p.faint))),
-        );
         v().id("welcome")
             .h_full()
             .flex_1()
@@ -270,7 +248,7 @@ impl Shell {
         for (title, desc) in [
             (
                 "快速比较",
-                "拖入一个文件或文件夹即可单独打开，补选另一侧就能比较。双击文件夹可展开或收起，双击文件查看内容。遇到无法访问的项目，点击红色提示查看原因，其他项目仍可操作。",
+                "拖入一个文件或文件夹即可单独打开，补选另一侧就能比较。文件夹默认折叠，双击可逐层展开或收起。点“全部展开”可以看完整目录，双击文件查看内容。遇到无法访问的项目，点击红色提示查看原因，其他项目仍可操作。",
             ),
             (
                 "文件名颜色",
@@ -294,7 +272,7 @@ impl Shell {
             ),
             (
                 "同步与备份",
-                "选中一行或多行后选择方向。没有选择时会处理全部符合条件的差异。普通复制会保留另一侧独有的文件，镜像会删除它们。确认前请检查预览。默认保留被覆盖和删除的文件，可在“本地备份”中找回。",
+                "选中一行或多行后选择方向。没有选择时会处理全部符合条件的差异。普通复制会保留另一侧独有的文件，镜像会删除它们。确认前请检查预览。备份默认关闭。在“设置”中开启后，覆盖或删除前会把旧文件备份到本机，云端旧文件需要先下载。",
             ),
             (
                 "连接远端",
@@ -320,9 +298,10 @@ impl Shell {
                 "二进制编辑",
                 "点左边的字节或右边的文字直接输入。按 Tab 切换区域，按 Insert 切换覆盖与插入。可以拖动跨行选择，也可以用 Ctrl + G 跳到指定位置。Ctrl + H 可以按字节或文字查找替换，Ctrl + Z 撤销。改动在保存后写入文件。",
             ),
+            ("调整标签顺序", "按住标签标题左右拖动，松开后调整顺序。点击右上角“新建”可回到新建会话页。"),
             (
                 "键盘操作",
-                "Ctrl + N  回到主页　　Ctrl + T  新建文件夹比较　　Ctrl + Tab  切换标签　　Ctrl + W  关闭标签\nF5  强制刷新　　F7 / F8  上一处 / 下一处差异　　Ctrl + F  查找　　Ctrl + S  保存　　Esc  关闭弹窗",
+                "Ctrl + N  新建会话　　Ctrl + T  新建文件夹比较　　Ctrl + Tab  切换标签　　Ctrl + W  关闭标签\nF5  强制刷新　　F7 / F8  上一处 / 下一处差异　　Ctrl + F  查找　　Ctrl + S  保存　　Esc  关闭弹窗",
             ),
             (
                 "关于 Bucolic",

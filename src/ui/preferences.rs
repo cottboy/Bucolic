@@ -649,7 +649,7 @@ impl Shell {
             .child(panel(p).child(strong("文件保护",14.,p.text))
                 .child(option("backup","覆盖和删除前，将原文件保存在本机备份中",cfg.backup,|c|c.backup = !c.backup))
                 .child(option("verify","传输完成后，再次读取两侧并核对内容",cfg.verify,|c|c.verify = !c.verify))
-                .child(text("备份会占用本机空间。额外核对会增加远端流量和等待时间。",13.,p.muted)))
+                .child(text("开启备份后，覆盖或删除云端文件前会先下载完整的旧文件。写后核对也会增加流量。",13.,p.muted)))
             .child(about)
     }
 

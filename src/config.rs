@@ -335,7 +335,7 @@ impl Default for Settings {
             font_size: 14,
             workers: 8,
             cache_seconds: 120,
-            backup: true,
+            backup: false,
             resume: true,
             verify: false,
             disk_cache: true,

@@ -3,6 +3,7 @@ mod motion;
 mod preferences;
 pub mod style;
 mod tab;
+mod tabs;
 
 use bucolic::{
     config::{Session, Settings},
@@ -43,6 +44,7 @@ pub struct Shell {
     shared: Shared,
     focus: FocusHandle,
     tabs: Vec<Entity<Tab>>,
+    tab_scroll: ScrollHandle,
     active: Option<usize>,
     page: Page,
     page_scroll: ScrollHandle,
@@ -165,6 +167,7 @@ impl Shell {
             shared: Shared { settings: Rc::new(RefCell::new(config)), hub: Hub::new() },
             focus,
             tabs: vec![],
+            tab_scroll: ScrollHandle::new(),
             active: None,
             page: Page::Home,
             page_scroll: ScrollHandle::new(),
@@ -280,6 +283,7 @@ impl Shell {
         if let Some(tab) = self.tabs.get(index) {
             self.target = None;
             self.active = Some(index);
+            self.tab_scroll.scroll_to_item(index);
             self.message = None;
             tab.read(cx).focus.clone().focus(w, cx);
             tab.update(cx, |s, cx| s.refresh_written(w, cx));
@@ -486,80 +490,6 @@ impl Shell {
             _ => return,
         }
         cx.stop_propagation();
-    }
-
-    fn tabs_bar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut tabs = h().id("tabs").gap(px(2.)).flex_1().h_full().overflow_x_scroll();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let selected = self.active == Some(index);
-            let t = tab.read(cx);
-            let name = t.label(cx);
-            let modified = t.dirty(cx);
-            tabs = tabs.child(
-                h().id(("tab", index))
-                    .gap(px(8.))
-                    .h(px(27.))
-                    .w(px(202.))
-                    .flex_shrink_0()
-                    .px(px(10.))
-                    .bg(if selected { p.panel } else { transparent_black() })
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(if selected { p.line } else { transparent_black() })
-                    .hover(move |s| s.bg(if selected { p.panel } else { p.hover }))
-                    .cursor_pointer()
-                    .child(icon(
-                        if t.working() { "loader-circle" } else { icon_name(t.mode()) },
-                        15.,
-                        if selected { p.accent } else { p.muted },
-                    ))
-                    .child(cut(name, 12.5, if selected { p.text } else { p.muted }).flex_1())
-                    .when(modified, |d| d.child(div().size(px(6.)).bg(p.amber).rounded_full()))
-                    .child(
-                        h().id(("close-tab", index))
-                            .justify_center()
-                            .size(px(19.))
-                            .rounded(px(5.))
-                            .hover(move |s| s.bg(p.hover))
-                            .child(icon("x", 13., p.muted))
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                cx.stop_propagation();
-                                s.close(index, w, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| s.select(index, w, cx))),
-            );
-        }
-        h().h(px(TAB_HEIGHT))
-            .w_full()
-            .flex_shrink_0()
-            .gap(px(8.))
-            .px(px(6.))
-            .bg(p.side)
-            .border_b_1()
-            .border_color(p.line)
-            .child(
-                h().id("home")
-                    .gap(px(6.))
-                    .h(px(26.))
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .rounded(px(6.))
-                    .hover(move |s| s.bg(p.hover))
-                    .child(logo(18.))
-                    .child(strong("主页", 13., p.text))
-                    .on_click(cx.listener(|s, _, w, cx| s.page(Page::Home, w, cx))),
-            )
-            .child(sep(p))
-            .child(tabs)
-            .child(
-                btn("plus", "plus", "新建", Tone::Ghost, p)
-                    .on_click(cx.listener(|s, _, w, cx| s.page(Page::Home, w, cx))),
-            )
-            .child(
-                btn("settings", "settings", "", Tone::Ghost, p)
-                    .on_click(cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx))),
-            )
     }
 }
 

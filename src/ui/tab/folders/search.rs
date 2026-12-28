@@ -230,7 +230,9 @@ impl Tab {
                 btn("select-found", "list-checks", "选中全部匹配项", Tone::Primary, p).on_click(cx.listener(
                     |s, _, w, cx| {
                         if let Some(Dialog::Found(results)) = &s.modal {
-                            s.folders.selected = results.hits.iter().map(|hit| hit.row).collect();
+                            let matches: BTreeSet<_> = results.hits.iter().map(|hit| hit.row).collect();
+                            s.folders.reveal(matches.iter().copied());
+                            s.folders.selected = matches;
                             s.folders.cursor =
                                 s.folders.visible.iter().position(|i| s.folders.selected.contains(i));
                             s.folders.anchor = s.folders.cursor;
