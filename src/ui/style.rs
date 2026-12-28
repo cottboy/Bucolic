@@ -65,10 +65,16 @@ impl Palette {
     }
     pub fn status(self, s: Status) -> (Hsla, Hsla) {
         match s {
-            Status::Same => (self.muted, self.panel),
+            Status::Same => (self.green, self.panel),
             Status::Changed => (self.amber, self.amber_bg),
             Status::LeftOnly => (self.blue, self.blue_bg),
-            Status::RightOnly => (self.green, self.green_bg),
+            Status::RightOnly => {
+                if self.dark {
+                    (rgb(0xd4b4ff).into(), rgb(0x3d324d).into())
+                } else {
+                    (rgb(0x7043a1).into(), rgb(0xf3edfa).into())
+                }
+            }
             Status::Conflict | Status::Error => (self.red, self.red_bg),
             Status::Skipped => (self.faint, self.subtle),
         }

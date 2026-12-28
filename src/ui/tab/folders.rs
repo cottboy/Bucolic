@@ -37,16 +37,70 @@ pub(super) struct Receipt {
     lines: Vec<String>,
     retry: Option<Plan>,
 }
-struct FoldRow {
-    index: usize,
-    from: f32,
-    to: f32,
-    fade: i8,
+struct FoldBand {
+    rows: Vec<usize>,
+    closed: [f32; 2],
+    open: [f32; 2],
 }
 
 struct Fold {
     start: Instant,
-    rows: Vec<FoldRow>,
+    expanding: bool,
+    bands: Vec<FoldBand>,
+}
+
+impl Fold {
+    fn viewport(items: &[usize], offset: f32, view: f32, height: f32) -> (&[usize], f32) {
+        let first = ((-offset / height).floor() as usize).min(items.len());
+        let end = (((view - offset) / height).ceil() as usize).min(items.len());
+        (&items[first..end], offset + first as f32 * height)
+    }
+
+    // 只处理前后两屏能看见的行。把连续的公共行、子项各组成一段，
+    // 相邻段共用一条边界，过渡时只改变可见高度，文字保持原有行距。
+    fn new(old: &[usize], new: &[usize], start: f32, end: f32, view: f32, height: f32) -> Self {
+        let expanding = new.len() > old.len();
+        let before = Self::viewport(old, start, view, height);
+        let after = Self::viewport(new, end, view, height);
+        let ((short, mut top), (long, mut full_top)) =
+            if expanding { (before, after) } else { (after, before) };
+        let short_ids: HashSet<_> = short.iter().copied().collect();
+        let long_ids: HashSet<_> = long.iter().copied().collect();
+        let mut bands = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < short.len() || j < long.len() {
+            let (a, b) = (i, j);
+            // 优先展开新增的子项，原本在底部的行会被推到屏幕外。
+            if j < long.len() && !short_ids.contains(&long[j]) {
+                while j < long.len() && !short_ids.contains(&long[j]) {
+                    j += 1;
+                }
+            } else if i < short.len() && !long_ids.contains(&short[i]) {
+                while i < short.len() && !long_ids.contains(&short[i]) {
+                    i += 1;
+                }
+            } else {
+                // 两个列表来自同一棵树，公共行顺序一致。
+                let common = short[i..].iter().zip(&long[j..]).take_while(|(x, y)| x == y).count();
+                if common == 0 {
+                    break;
+                }
+                i += common;
+                j += common;
+            }
+            let bottom = (top + (i - a) as f32 * height).min(view);
+            let full_bottom = (full_top + (j - b) as f32 * height).min(view);
+            let rows = if j > b { &long[b..j] } else { &short[a..i] };
+            bands.push(FoldBand {
+                rows: rows.to_vec(),
+                closed: [top, bottom],
+                open: [full_top, full_bottom],
+            });
+            top = bottom;
+            full_top = full_bottom;
+        }
+        Self { start: Instant::now(), expanding, bands }
+    }
 }
 
 #[derive(Default)]
@@ -57,6 +111,7 @@ pub(super) struct FolderUi {
     pub receipt: Option<Arc<Receipt>>,
     pub unwritten: bool,
     visible: Vec<usize>,
+    tree: Vec<usize>,
     pub selected: BTreeSet<usize>,
     anchor: Option<usize>,
     cursor: Option<usize>,
@@ -101,20 +156,11 @@ impl FolderUi {
         self.query = query.trim().to_lowercase();
         let Some(cmp) = &self.cmp else { return };
         self.visible.clear();
-        let tree = self.sort == Sort::Tree && self.query.is_empty() && self.filter == Filter::All;
+        self.tree.clear();
         for (idx, row) in cmp.rows.iter().enumerate() {
             if self.ignored.contains(&row.path)
                 || !self.query.is_empty()
                     && !row.items.iter().flatten().any(|it| it.path.to_lowercase().contains(&self.query))
-            {
-                continue;
-            }
-            if tree
-                && !self.collapsed.is_empty()
-                && row
-                    .path
-                    .match_indices('/')
-                    .any(|(i, _)| self.collapsed.contains(&canonical(&row.path[..i], cmp.options.match_case)))
             {
                 continue;
             }
@@ -153,12 +199,40 @@ impl FolderUi {
             Sort::Time(side) => self.visible.sort_by_key(|&i| cmp.rows[i].stamp(side).map(|t| t.modified)),
             Sort::State => self.visible.sort_by_key(|&i| cmp.rows[i].status as usize),
         }
-        if self.reverse {
+        if self.sort == Sort::Tree && !self.filtered() {
+            std::mem::swap(&mut self.tree, &mut self.visible);
+            self.apply_folds();
+        } else if self.reverse {
             self.visible.reverse();
         }
         self.selected.clear();
         self.anchor = None;
         self.cursor = None;
+    }
+
+    // 只在比较、筛选或排序变化时整理树形顺序，点击箭头时直接跳过收起的分支。
+    fn apply_folds(&mut self) {
+        let Some(cmp) = &self.cmp else { return };
+        self.visible.clear();
+        if self.collapsed.is_empty() {
+            self.visible.extend_from_slice(&self.tree);
+            return;
+        }
+        let case = cmp.options.match_case;
+        let mut pos = 0;
+        while let Some(&index) = self.tree.get(pos) {
+            self.visible.push(index);
+            pos += 1;
+            let row = &cmp.rows[index];
+            if row.is_dir() {
+                let mut key = canonical(&row.path, case);
+                if self.collapsed.contains(&key) {
+                    key.push('/');
+                    pos += self.tree[pos..]
+                        .partition_point(|&n| canonical(&cmp.rows[n].path, case).starts_with(&key));
+                }
+            }
+        }
     }
     pub fn selection_label(&self) -> String {
         if self.cmp.is_none() {
@@ -910,8 +984,17 @@ impl Tab {
                 } else {
                     format!("{label}  {n}")
                 };
+                let tint = match filter {
+                    Filter::Left => Some(Status::LeftOnly),
+                    Filter::Right => Some(Status::RightOnly),
+                    Filter::Changed => Some(Status::Changed),
+                    Filter::Same => Some(Status::Same),
+                    Filter::Issues => Some(Status::Error),
+                    _ => None,
+                };
                 bar = bar.child(
                     chip(("filter", i), value, f.filter == filter, p)
+                        .when_some(tint, |b, status| b.text_color(p.status(status).0))
                         .on_click(cx.listener(move |s, _, _, cx| s.set_filter(filter, cx))),
                 );
             }
@@ -1087,10 +1170,9 @@ impl Tab {
                 } else if !flat {
                     title = title.child(div().w(px(15.)).flex_shrink_0());
                 }
-                let ink = match row.status {
-                    Status::Error | Status::Conflict => p.red,
-                    Status::Skipped => p.faint,
-                    _ => p.text,
+                let ink = match (self.single, row.status) {
+                    (Some(_), Status::LeftOnly | Status::RightOnly | Status::Same) => p.text,
+                    _ => fg,
                 };
                 title = title.child(file_icon(item.stamp.kind, name, size, p)).child(cut(
                     name.to_owned(),
@@ -1204,64 +1286,30 @@ impl Tab {
             )
     }
 
-    // 只为前后两屏能看到的行记录坐标，大目录展开时也不用为几万行逐一播放动画。
     fn animate_fold(&mut self, anchor: Option<usize>, cx: &mut Context<Self>) {
         self.motion.stop();
         let f = &mut self.folders;
         let old = std::mem::take(&mut f.visible);
-        f.rebuild(&value(&self.search, cx));
+        f.apply_folds();
+        f.fold = None;
+        f.selected.clear();
+        f.anchor = None;
+        f.cursor = None;
         if let Some(pos) = anchor.and_then(|i| f.visible.iter().position(|v| *v == i)) {
             f.select(pos, false, false);
         }
         cx.notify();
-        if old == f.visible || cx.reduce_motion() {
-            return;
-        }
         let scroll = self.scroll.0.borrow();
         let view = f32::from(scroll.base_handle.bounds().size.height);
-        if view <= 0. {
+        if old.len() == f.visible.len() || view <= 0. || cx.reduce_motion() {
             return;
         }
         let height = row_height(self.shared.settings.borrow().font_size as f32);
-        let start = f32::from(scroll.base_handle.offset().y);
+        let offset = scroll.base_handle.offset();
+        let start = f32::from(offset.y);
         let end = start.max((view - height * f.visible.len() as f32).min(0.));
-        let visible = |items: &[usize], offset: f32| {
-            let first = (-offset / height).floor() as usize;
-            let count = (view / height).ceil() as usize + 1;
-            items
-                .iter()
-                .enumerate()
-                .skip(first)
-                .take(count)
-                .map(|(n, &index)| (index, offset + n as f32 * height))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        let before = visible(&old, start);
-        let after = visible(&f.visible, end);
-        let mut rows = Vec::new();
-        let expanding = old.len() < f.visible.len();
-        let slide = (height * 1.6).min(54.);
-        for (&index, &from) in &before {
-            if !after.contains_key(&index) {
-                rows.push(FoldRow {
-                    index,
-                    from,
-                    to: from + if expanding { slide } else { -slide },
-                    fade: -1,
-                });
-            }
-        }
-        for (&index, &to) in &after {
-            if !before.contains_key(&index) {
-                rows.push(FoldRow { index, from: to + if expanding { -slide } else { slide }, to, fade: 1 });
-            }
-        }
-        for (&index, &to) in &after {
-            if let Some(&from) = before.get(&index) {
-                rows.push(FoldRow { index, from, to, fade: 0 });
-            }
-        }
-        f.fold = Some(Fold { start: Instant::now(), rows });
+        scroll.base_handle.set_offset(point(offset.x, px(end)));
+        f.fold = Some(Fold::new(&old, &f.visible, start, end, view, height));
     }
 
     pub(super) fn folder_view(&mut self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
@@ -1273,7 +1321,7 @@ impl Tab {
                 let left = side == Side::Left;
                 let path = value(&self.paths[side.index()], cx);
                 let shown = !path.is_empty();
-                let color = if left { p.blue } else { p.green };
+                let color = p.status(if left { Status::LeftOnly } else { Status::RightOnly }).0;
                 if !left {
                     row = row.child(div().w_px().bg(p.line));
                 }
@@ -1361,26 +1409,33 @@ impl Tab {
             );
         }
         if let Some(fold) = &self.folders.fold {
-            let t = (fold.start.elapsed().as_secs_f32() / 0.185).min(1.);
+            let t = (fold.start.elapsed().as_secs_f32() / 0.195).min(1.);
             if t < 1. {
                 w.request_animation_frame();
-                let eased = 1. - (1. - t).powi(3);
-                let mut layer = area;
-                for row in &fold.rows {
-                    let opacity = match row.fade {
-                        1 => t,
-                        -1 => 1. - t,
-                        _ => 1.,
-                    };
-                    layer = layer.child(
-                        self.folder_row(row.index, 0, p, narrow, cx)
-                            .absolute()
-                            .top(px(row.from + (row.to - row.from) * eased))
-                            .opacity(opacity),
-                    );
+                let t = t * t * (3. - 2. * t);
+                let progress = if fold.expanding { t } else { 1. - t };
+                let height = row_height(self.shared.settings.borrow().font_size as f32);
+                for band in &fold.bands {
+                    let edge = |i: usize| band.closed[i] + (band.open[i] - band.closed[i]) * progress;
+                    let (top, bottom) = (edge(0), edge(1));
+                    if bottom <= top || bottom <= 0. {
+                        continue;
+                    }
+                    let first = (-top / height).floor().max(0.) as usize;
+                    let limit = ((bottom - top) / height).ceil() as usize;
+                    let mut strip =
+                        div().absolute().w_full().top(px(top)).h(px(bottom - top)).overflow_hidden();
+                    for (i, &index) in band.rows.iter().enumerate().take(limit).skip(first) {
+                        strip = strip.child(
+                            self.folder_row(index, 0, p, narrow, cx).absolute().top(px(i as f32 * height)),
+                        );
+                    }
+                    area = area.child(strip);
                 }
                 // 过渡中的旧行只用于绘制，避免按旧下标误操作新列表。
-                return root.child(layer.child(div().absolute().inset_0().occlude()));
+                return root.child(
+                    area.child(Scrollbar::vertical(&self.scroll)).child(div().absolute().inset_0().occlude()),
+                );
             }
             self.folders.fold = None;
         }

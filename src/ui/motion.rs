@@ -1,3 +1,4 @@
+use super::{Shell, Tab, style::*};
 use gpui::{component::input::EditorState, prelude::*, *};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
@@ -8,6 +9,16 @@ enum Surface {
 }
 
 impl Surface {
+    fn bottom(&self, cx: &App) -> f32 {
+        match self {
+            Self::Page(..) => self.limit(),
+            Self::Editor(e) => {
+                let editor = e.read(cx);
+                (f32::from(editor.input_bounds().size.height) - editor.content_height_f64() as f32).min(0.)
+            }
+        }
+    }
+
     fn position(&self, cx: &App) -> f32 {
         match self {
             Self::Page(h, _) => h.offset().y.into(),
@@ -36,6 +47,90 @@ impl Surface {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct AutoScroll {
+    origin: Point<Pixels>,
+    surface: Surface,
+    view: EntityId,
+    last: Option<Instant>,
+}
+
+impl EventEmitter<AutoScroll> for Tab {}
+impl EventEmitter<AutoScroll> for Shell {}
+
+impl AutoScroll {
+    // 原点附近留出静止区，轻移便于逐行浏览，远移时加速。
+    fn speed(&self, y: Pixels) -> f32 {
+        let dy = f32::from(self.origin.y - y);
+        let d = (dy.abs() - 9.).max(0.);
+        dy.signum() * (d * (3. + d * 0.035)).min(3000.)
+    }
+
+    pub fn marker(&self, p: Palette, cx: &Context<Shell>) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
+                if let Some(auto) = &mut s.auto_scroll
+                    && auto.last.is_none()
+                    && auto.speed(e.position.y) != 0.
+                {
+                    auto.last = Some(Instant::now());
+                    cx.on_next_frame(w, Shell::scroll_frame);
+                }
+            }))
+            .capture_any_mouse_down(cx.listener(|s, _, _, cx| s.end_scroll(cx)))
+            .on_scroll(cx.listener(|s, _, _, cx| s.end_scroll(cx)))
+            .child(
+                v().absolute()
+                    .left(self.origin.x - px(15.))
+                    .top(self.origin.y - px(15.))
+                    .size(px(30.))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(p.accent)
+                    .bg(p.panel)
+                    .shadow_sm()
+                    .child(icon("chevron-up", 12., p.accent))
+                    .child(div().size(px(4.)).rounded_full().bg(p.accent))
+                    .child(icon("chevron-down", 12., p.accent)),
+            )
+    }
+}
+
+impl Shell {
+    pub(super) fn start_scroll(&mut self, auto: &AutoScroll, cx: &mut Context<Self>) {
+        self.auto_scroll = Some(auto.clone());
+        cx.notify();
+    }
+
+    fn end_scroll(&mut self, cx: &mut Context<Self>) {
+        self.auto_scroll = None;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn scroll_frame(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(auto) = &mut self.auto_scroll else { return };
+        let Some(last) = auto.last.take() else { return };
+        let speed = auto.speed(w.mouse_position().y);
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f32().min(0.05);
+        let y = auto.surface.position(cx);
+        let next = (y + speed * dt).clamp(auto.surface.bottom(cx), 0.);
+        // 回到原点或到达边界后停止请求画面，鼠标再次移动时继续。
+        if speed != 0. && next != y {
+            auto.last = Some(now);
+            auto.surface.apply(next, cx);
+            App::notify(cx, auto.view);
+            cx.on_next_frame(w, Self::scroll_frame);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Slide {
     start: Instant,
@@ -54,7 +149,7 @@ impl Smooth {
         self.0.set(None);
     }
 
-    pub fn list<T: 'static>(
+    pub fn list<T: EventEmitter<AutoScroll> + 'static>(
         &self,
         handle: &UniformListScrollHandle,
         cx: &Context<T>,
@@ -62,32 +157,63 @@ impl Smooth {
         self.area(handle.0.borrow().base_handle.clone(), cx)
     }
 
-    pub fn area<T: 'static>(&self, handle: ScrollHandle, cx: &Context<T>) -> impl IntoElement + use<T> {
-        self.layer(Surface::Page(handle, None), cx.entity_id())
+    pub fn area<T: EventEmitter<AutoScroll> + 'static>(
+        &self,
+        handle: ScrollHandle,
+        cx: &Context<T>,
+    ) -> impl IntoElement + use<T> {
+        self.layer(Surface::Page(handle, None), cx)
     }
 
-    pub fn image<T: 'static>(
+    pub fn image<T: EventEmitter<AutoScroll> + 'static>(
         &self,
         handle: &ScrollHandle,
         peer: Option<&ScrollHandle>,
         cx: &Context<T>,
     ) -> impl IntoElement + use<T> {
-        self.layer(Surface::Page(handle.clone(), peer.cloned()), cx.entity_id())
+        self.layer(Surface::Page(handle.clone(), peer.cloned()), cx)
     }
 
-    pub fn editor<T: 'static>(
+    pub fn editor<T: EventEmitter<AutoScroll> + 'static>(
         &self,
         editor: &Entity<EditorState>,
         cx: &Context<T>,
     ) -> impl IntoElement + use<T> {
-        self.layer(Surface::Editor(editor.clone()), cx.entity_id())
+        self.layer(Surface::Editor(editor.clone()), cx)
     }
 
-    fn layer(&self, surface: Surface, view: EntityId) -> impl IntoElement + use<> {
+    fn layer<T: EventEmitter<AutoScroll> + 'static>(
+        &self,
+        surface: Surface,
+        cx: &Context<T>,
+    ) -> impl IntoElement + use<T> {
+        let view = cx.entity_id();
+        let host = cx.weak_entity();
         let motion = self.clone();
         canvas(
             |bounds, w, _| w.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, hit, w, _| {
+                let target = surface.clone();
+                let slide = motion.clone();
+                let area = hit.id;
+                w.on_mouse_event(move |event: &MouseDownEvent, phase, w, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Middle
+                        && area.should_handle_scroll(w)
+                        && target.bottom(cx) < 0.
+                    {
+                        slide.stop();
+                        cx.stop_propagation();
+                        let _ = host.update(cx, |_, cx| {
+                            cx.emit(AutoScroll {
+                                origin: event.position,
+                                surface: target.clone(),
+                                view,
+                                last: None,
+                            })
+                        });
+                    }
+                });
                 w.on_mouse_event(move |event: &ScrollEvent, phase, w, cx| {
                     if cx.reduce_motion()
                         || phase != DispatchPhase::Capture

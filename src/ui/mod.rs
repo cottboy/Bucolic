@@ -47,6 +47,7 @@ pub struct Shell {
     page: Page,
     page_scroll: ScrollHandle,
     motion: motion::Smooth,
+    auto_scroll: Option<motion::AutoScroll>,
     message: Option<String>,
     prefs: preferences::Preferences,
     editing_favorite: Option<(Session, Field)>,
@@ -168,12 +169,20 @@ impl Shell {
             page: Page::Home,
             page_scroll: ScrollHandle::new(),
             motion: Default::default(),
+            auto_scroll: None,
             message: error,
             prefs,
             editing_favorite: None,
             target: None,
             confirm: None,
         };
+        cx.subscribe_self(Self::start_scroll).detach();
+        cx.observe_window_activation(window, |s, w, cx| {
+            if !w.is_window_active() && s.auto_scroll.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
             weak.update(cx, |this, cx| this.can_quit(w, cx)).unwrap_or(true)
@@ -248,6 +257,7 @@ impl Shell {
             self.target = None;
         }
         self.motion.stop();
+        self.auto_scroll = None;
         self.page_scroll = ScrollHandle::new();
         self.page = page;
         self.active = None;
@@ -266,6 +276,7 @@ impl Shell {
     }
 
     fn select(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.auto_scroll = None;
         if let Some(tab) = self.tabs.get(index) {
             self.target = None;
             self.active = Some(index);
@@ -325,6 +336,7 @@ impl Shell {
 
     fn open(&mut self, session: Session, run: bool, w: &mut Window, cx: &mut Context<Self>) {
         let tab = cx.new(|cx| Tab::new(session, self.shared.clone(), w, cx));
+        cx.subscribe(&tab, |s, _, event, cx| s.start_scroll(event, cx)).detach();
         cx.subscribe_in(&tab, w, |this, tab, event, w, cx| match event {
             TabEvent::Open(session) => this.open(session.clone(), true, w, cx),
             TabEvent::MergeText(session, link) => {
@@ -618,6 +630,17 @@ impl Render for Shell {
             root = root.child(confirm.render(p, cx));
         } else if let Some((session, field)) = &self.editing_favorite {
             root = root.child(self.favorite_name(session, field, p, cx));
+        }
+        if let Some(auto) = &self.auto_scroll {
+            root = root
+                .capture_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                    s.auto_scroll = None;
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                    }
+                    cx.notify();
+                }))
+                .child(auto.marker(p, cx));
         }
         root
     }

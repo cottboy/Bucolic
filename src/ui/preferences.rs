@@ -608,6 +608,30 @@ impl Shell {
                     c.restore = !c.restore
                 })),
         );
+        const PROJECT: &str = "https://github.com/cottboy/Bucolic";
+        let about = panel(p).child(strong("关于", 14., p.text)).child(
+            h().gap(px(12.)).child(logo(36.)).child(
+                v().gap(px(3.))
+                    .child(h().gap(px(10.)).child(strong("Bucolic", 15., p.text)).child(text(
+                        concat!("版本 ", env!("CARGO_PKG_VERSION")),
+                        13.,
+                        p.muted,
+                    )))
+                    .child(
+                        h().gap(px(8.)).child(text("项目地址", 13., p.muted)).child(
+                            h().id("project-link")
+                                .gap(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .text_color(p.blue)
+                                .hover(|s| s.underline())
+                                .child(PROJECT)
+                                .child(icon("external-link", 13., p.blue))
+                                .on_click(|_, _, cx| cx.open_url(PROJECT)),
+                        ),
+                    ),
+            ),
+        );
         page("settings-page")
             .child(h().child(strong("设置", 20., p.text)).child(flex()).child(save))
             .child(appearance)
@@ -625,6 +649,7 @@ impl Shell {
                 .child(option("backup","覆盖和删除前，将原文件保存在本机备份中",cfg.backup,|c|c.backup = !c.backup))
                 .child(option("verify","传输完成后，再次读取两侧并核对内容",cfg.verify,|c|c.verify = !c.verify))
                 .child(text("备份会占用本机空间。额外核对会增加远端流量和等待时间。",13.,p.muted)))
+            .child(about)
     }
 
     pub(super) fn load_backups(&mut self, w: &mut Window, cx: &mut Context<Self>) {
