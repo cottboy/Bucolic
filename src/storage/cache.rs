@@ -46,10 +46,12 @@ impl Page {
     }
 }
 
+type FetchGate = Mutex<Option<(usize, Arc<Listing>)>>;
+
 #[derive(Default)]
 pub struct ListCache {
     pages: Mutex<HashMap<String, Page>>,
-    pending: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    pending: Mutex<HashMap<String, Weak<FetchGate>>>,
     generation: AtomicUsize,
 }
 
@@ -113,22 +115,34 @@ impl ListCache {
     ) -> Result<Arc<Listing>> {
         let name = key(id, dir);
         // 只让第一个标签读取目录，其他标签等待同一份结果。不同目录仍可同时加载。
-        let (gate, joined) = {
+        let gate = {
             let mut pending = self.pending.lock().unwrap();
             if let Some(gate) = pending.get(&name).and_then(Weak::upgrade) {
-                (gate, true)
+                gate
             } else {
                 if pending.len() >= 1024 {
                     pending.retain(|_, v| v.strong_count() > 0);
                 }
-                let gate = Arc::new(Mutex::new(()));
+                let gate = Arc::new(Mutex::new(None));
                 pending.insert(name.clone(), Arc::downgrade(&gate));
-                (gate, false)
+                gate
             }
         };
-        let _guard = gate.lock().unwrap();
+        let mut fetched = gate.lock().unwrap();
         let generation = self.generation.load(Relaxed);
-        if !refresh || joined {
+        // 强制刷新只能复用同时发出的实际读取，不能跟着另一个标签拿到旧缓存。
+        if let Some((version, entries)) = &*fetched
+            && *version == generation
+        {
+            stats.hits.fetch_add(1, Relaxed);
+            return Ok(entries.clone());
+        }
+        if refresh {
+            self.pages.lock().unwrap().remove(&name);
+            if let Ok(path) = file(&name) {
+                let _ = fs::remove_file(path);
+            }
+        } else {
             let cached = self.pages.lock().unwrap().get(&name).cloned();
             if let Some(p) = cached
                 .or_else(|| disk.then(|| load(&name, id.ends_with(":tree"))).flatten())
@@ -145,8 +159,12 @@ impl ListCache {
         }
         stats.fetched();
         let entries = Arc::new(fetch()?);
+        if entries.values().any(|v| v.issue.is_some()) {
+            return Ok(entries);
+        }
         let mut pages = self.pages.lock().unwrap();
         if generation == self.generation.load(Relaxed) {
+            *fetched = Some((generation, entries.clone()));
             if pages.len() >= 8192 {
                 pages.retain(|_, p| p.valid(ttl));
             }

@@ -47,7 +47,7 @@ impl Tab {
         match self.file.data() {
             Some(Data::Text(t)) => {
                 let pos = t.diff.rows.get(idx).and_then(|r| r.lines[side.index()]).unwrap_or(0);
-                if self.mode == Mode::Merge {
+                if self.mode == Mode::Merge && self.single.is_none() {
                     self.file.editors[2].update(cx, |e, cx| e.focus(w, cx));
                     return;
                 }
@@ -64,11 +64,6 @@ impl Tab {
                     e.focus(w, cx);
                 });
                 cx.notify();
-            }
-            Some(Data::Hex(h)) => {
-                let f = field(&hex_text(h.row(side, idx)), "输入十六进制字节", w, cx);
-                f.update(cx, |f, cx| f.focus(w, cx));
-                self.show(Dialog::EditData(EditData::Hex(side, idx, f)), cx);
             }
             Some(Data::Table(t)) => {
                 let col = self.file.col;
@@ -142,11 +137,18 @@ impl Tab {
     }
 
     pub(in crate::ui::tab) fn take_side(&mut self, from: Side, w: &mut Window, cx: &mut Context<Self>) {
+        if self.single.is_some() {
+            return;
+        }
+        if matches!(self.file.data(), Some(Data::Hex(_))) {
+            self.hex_copy_side(from, cx);
+            return;
+        }
         if self.file.live.pending {
             self.info("正在核对刚刚的修改，请稍候", cx);
             return;
         }
-        if self.mode == Mode::Merge {
+        if self.mode == Mode::Merge && self.single.is_none() {
             self.merge_choice(if from == Side::Left { Choice::Left } else { Choice::Right }, w, cx);
             return;
         }
@@ -176,13 +178,6 @@ impl Tab {
                 }
                 return;
             }
-            Data::Hex(h) => {
-                let bytes = h.row(from, i).to_vec();
-                if let Err(e) = h.edit(dest, i, &bytes) {
-                    self.fail(e.to_string(), cx);
-                    return;
-                }
-            }
             Data::Table(t) => {
                 if let Err(e) = t.copy_row(from, i) {
                     self.fail(e.to_string(), cx);
@@ -205,7 +200,10 @@ impl Tab {
         };
         let result = match &mut loaded.data {
             Data::Table(t) => t.history(redo),
-            Data::Hex(h) => h.history(redo),
+            Data::Hex(_) => {
+                self.hex_history(redo, cx);
+                return;
+            }
             _ => return,
         };
         match result {
@@ -223,6 +221,9 @@ impl Tab {
     }
 
     pub(super) fn copy_cell(&mut self, from: Side, cx: &mut Context<Self>) {
+        if self.single.is_some() {
+            return;
+        }
         let Some(row) = self.file.cursor else {
             self.fail("请先选中一个单元格", cx);
             return;
@@ -278,11 +279,15 @@ impl Tab {
             return;
         }
         let Some(loaded) = &self.file.loaded else { return };
+        if self.hex_pending() {
+            self.fail("请输完当前字节的第二位，或按 Esc 取消这一位", cx);
+            return;
+        }
         if matches!(loaded.data, Data::Properties(_)) {
             self.export_report(w, cx);
             return;
         }
-        let index = if self.mode == Mode::Merge {
+        let index = if self.mode == Mode::Merge && self.single.is_none() {
             2
         } else if self.mode == Mode::Edit {
             0
@@ -314,7 +319,7 @@ impl Tab {
             || sheet && !matches!(extension(&original).as_str(), "csv" | "tsv");
         if must_choose {
             let default_name = if image {
-                "图片差异.png"
+                if self.single.is_some() { "图片.png" } else { "图片差异.png" }
             } else if sheet {
                 match extension(&original).as_str() {
                     "csv" => "表格.csv",
@@ -455,6 +460,9 @@ impl Tab {
                 {
                     loaded.sources[index] = Source { file: Some(file), stamp: Some(stamp), converted: false };
                     set_input(&s.paths[index], &path, w, cx);
+                    if let Data::Hex(h) = &mut loaded.data {
+                        h.mark_saved(Side::BOTH[index]);
+                    }
                     if let Data::Text(t) = &mut loaded.data {
                         let old = &t.docs[index];
                         t.docs[index] = old
@@ -548,7 +556,7 @@ impl Tab {
         });
     }
 
-    pub(super) fn prepare_replace(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui::tab) fn prepare_replace(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let finder = field(&value(&self.search, cx), "查找内容", w, cx);
         let replacement = field("", "替换为", w, cx);
         finder.update(cx, |f, cx| f.focus(w, cx));
@@ -570,12 +578,6 @@ impl Tab {
         let mut modified = None;
         let Some(loaded) = &mut self.file.loaded else { return Ok(()) };
         match (form, &mut loaded.data) {
-            (EditData::Hex(side, row, f), Data::Hex(h)) => {
-                let bytes = parse_hex(&value(f, cx))?;
-                ensure!(bytes.len() <= 16, "每行最多 16 字节");
-                h.edit(*side, *row, &bytes)?;
-                modified = Some(*side);
-            }
             (EditData::Cell(side, row, col, f), Data::Table(t)) => {
                 t.set_cell(*side, *row, *col, value(f, cx))?;
                 modified = Some(*side);
@@ -602,7 +604,8 @@ impl Tab {
                 }
             }
             (EditData::Replace(find, replacement, regular, case), Data::Text(_)) => {
-                let index = if self.mode == Mode::Merge { 2 } else { self.side.index() };
+                let index =
+                    if self.mode == Mode::Merge && self.single.is_none() { 2 } else { self.side.index() };
                 let (new, n) = text::replace(
                     &self.file.editor_text(index, cx),
                     &value(find, cx),
@@ -640,10 +643,6 @@ impl Tab {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (title, body) = match d {
-            EditData::Hex(side, i, f) => (
-                format!("{side}    编辑偏移 {:08X}", i * 16),
-                v().gap(px(10.)).child(input("每两位一个字节，留空删除本行", f, p)),
-            ),
             EditData::Cell(side, row, col, f) => (
                 format!("{side}    第 {} 行，第 {} 列", row + 1, col + 1),
                 v().child(input("单元格内容", f, p)),
@@ -651,7 +650,11 @@ impl Tab {
             EditData::Replace(find, sub, regular, case) => (
                 format!(
                     "{}    查找和替换",
-                    if self.mode == Mode::Merge { "合并结果" } else { self.side.label() }
+                    if self.mode == Mode::Merge && self.single.is_none() {
+                        "合并结果"
+                    } else {
+                        self.side.label()
+                    }
                 ),
                 v().gap(px(12.)).child(input("查找", find, p)).child(input("替换为", sub, p)).child(
                     h().gap(px(16.))
@@ -819,7 +822,11 @@ impl Tab {
                     self.file.only_diff = false;
                     self.file.reset_rows();
                     self.file.cursor = Some(i);
-                    self.scroll.scroll_to_item(i, ScrollStrategy::Center);
+                    if self.mode == Mode::Hex {
+                        self.hex_bookmark(i, cx);
+                    } else {
+                        self.scroll.scroll_to_item(i, ScrollStrategy::Center);
+                    }
                 } else {
                     self.info("没有标记行", cx);
                 }
@@ -944,6 +951,12 @@ impl Tab {
         }
         if matches!(self.mode, Mode::Text | Mode::Hex | Mode::Table) {
             items.extend([(9, "save", "保存左侧"), (10, "save", "保存右侧")]);
+        }
+        if self.single.is_some() {
+            items.retain(|(i, _, _)| {
+                matches!(i, 1 | 2 | 8 | 14 | 15 | 19 | 20)
+                    || self.mode == Mode::Hex && matches!(i, 6 | 7 | 11)
+            });
         }
         let mut body = v().gap(px(9.)).flex_shrink_0();
         for group in items.chunks(2) {

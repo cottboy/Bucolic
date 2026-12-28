@@ -146,7 +146,6 @@ impl Shell {
     pub(super) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         let mut cfg = self.shared.settings.borrow_mut();
         cfg.dark = !cfg.dark;
-        self.prefs.draft.dark = cfg.dark;
         set_theme(&cfg, cx);
         drop(cfg);
         self.save(cx);
@@ -570,7 +569,6 @@ impl Shell {
         ensure!((1..=32).contains(&cfg.workers), "并行数量可设为 1 到 32");
         ensure!(cfg.cache_seconds <= 86400, "缓存时间最长 86400 秒");
         ensure!((12..=23).contains(&cfg.font_size), "字号可设为 12 到 23");
-        cfg.dark = draft.dark;
         cfg.verify = draft.verify;
         cfg.resume = draft.resume;
         cfg.restore = draft.restore;
@@ -608,13 +606,12 @@ impl Shell {
                 .child(option("resume","远端大文件下载中断时，暂存已下载部分以便续传",cfg.resume,|c|c.resume = !c.resume))
                 .child(h().gap(px(12.)).child(btn("clear-cache","eraser","清理缓存",Tone::Border,p).on_click(cx.listener(|s,_,_,cx|{
                     s.message=Some(match s.shared.hub.clear_cache().and_then(|_|bucolic::sync::clear_downloads()){Ok(())=>"已清理缓存".into(),Err(e)=>format!("清理失败，{e:#}")});cx.notify();
-                }))).child(text("清理目录记录和未完成的下载，原文件不受影响。",12.,p.muted))))
+                }))).child(text("清除列表、同步记录和未完成的下载，保留原文件和备份。",12.,p.muted))))
             .child(panel(p).child(strong("文件保护",16.,p.text))
                 .child(option("backup","覆盖和删除前，将原文件保存在本机备份中",cfg.backup,|c|c.backup = !c.backup))
                 .child(option("verify","传输完成后，再次读取两侧并核对内容",cfg.verify,|c|c.verify = !c.verify))
                 .child(text("备份会占用本机空间。额外核对会增加远端流量和等待时间。",13.,p.muted)))
             .child(panel(p).child(strong("外观与启动",16.,p.text))
-                .child(option("dark","使用深色外观",cfg.dark,|c|c.dark = !c.dark))
                 .child(option("restore","下次启动时恢复上次打开的标签",cfg.restore,|c|c.restore = !c.restore))
                 .child(h().child(v().w(px(235.)).child(input("文件列表和正文字号（12–23）",&self.prefs.font,p)))))
     }

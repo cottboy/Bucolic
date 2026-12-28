@@ -74,11 +74,30 @@ impl Backend for Local {
         let path = self.path(key)?;
         ensure!(stamp(fs::symlink_metadata(&path)?).is_dir(), "已跳过目录链接");
         let mut out = Listing::new();
-        for item in fs::read_dir(&path)? {
-            let item = item?;
-            let name = item.file_name().into_string().map_err(|_| anyhow::anyhow!("遇到无法识别的文件名"))?;
-            let meta = item.metadata().with_context(|| format!("无法读取 {name}"))?;
-            out.insert(name, stamp(meta));
+        for (i, item) in fs::read_dir(&path)?.enumerate() {
+            let item = match item {
+                Ok(item) => item,
+                Err(e) => {
+                    out.insert(
+                        format!("无法读取的项目 #{}", i + 1),
+                        Stamp::unavailable(false, e.to_string()),
+                    );
+                    continue;
+                }
+            };
+            let name = item.file_name();
+            let (name, info) = match name.into_string() {
+                Ok(name) => {
+                    let info = item.metadata().map(stamp).unwrap_or_else(|e| {
+                        Stamp::unavailable(item.file_type().is_ok_and(|v| v.is_dir()), e.to_string())
+                    });
+                    (name, info)
+                }
+                Err(name) => {
+                    (name.to_string_lossy().into_owned(), Stamp::unavailable(false, "无法识别文件名"))
+                }
+            };
+            out.insert(name, info);
         }
         Ok(out)
     }

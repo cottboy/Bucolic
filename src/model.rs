@@ -100,6 +100,8 @@ pub struct Stamp {
     pub tag: String,
     #[serde(default)]
     pub attributes: u32,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub issue: Option<String>,
 }
 
 impl Stamp {
@@ -110,7 +112,14 @@ impl Stamp {
             modified,
             tag: String::new(),
             attributes: 0,
+            issue: None,
         }
+    }
+
+    pub fn unavailable(directory: bool, message: impl Into<String>) -> Self {
+        let mut entry = Self::new(if directory { Kind::Folder } else { Kind::File }, 0, 0);
+        entry.issue = Some(message.into());
+        entry
     }
 
     pub fn dir() -> Self {
@@ -120,11 +129,15 @@ impl Stamp {
         self.kind == Kind::Folder
     }
     pub fn file(&self) -> bool {
-        self.kind == Kind::File
+        self.kind == Kind::File && self.issue.is_none()
     }
 
     pub fn matches(&self, current: &Self) -> bool {
-        if self.kind != current.kind || self.size != current.size {
+        if self.issue.is_some()
+            || current.issue.is_some()
+            || self.kind != current.kind
+            || self.size != current.size
+        {
             return false;
         }
         if self.is_dir() {

@@ -38,6 +38,7 @@ gpui-kit = { version = "=1.2.0", features = ["syntect"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico"] }
 lofty = "0.22"
 mediainfo = { package = "mediainfo-rust", version = "0.1" }
+memchr = "2"
 native-tls = "0.2"
 opendal = { version = "0.60", features = ["blocking", "services-sftp", "services-s3", "services-azblob", "services-dropbox", "services-onedrive", "services-gdrive"] }
 suppaftp = { version = "13.1", features = ["native-tls"] }

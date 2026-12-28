@@ -192,10 +192,10 @@ impl FolderMerge {
 
 fn decide(row: &Row, stores: &[Store; 2], old: Option<(&Store, &Item)>, job: &Job) -> Result<Decision> {
     job.check()?;
-    if matches!(row.status, Status::Conflict | Status::Error) {
+    if row.status == Status::Conflict {
         return Ok(Decision::Conflict(row.detail.clone()));
     }
-    if row.status == Status::Skipped {
+    if matches!(row.status, Status::Error | Status::Skipped) {
         return Ok(Decision::Skip);
     }
     if row.is_dir() {

@@ -221,6 +221,7 @@ impl Tab {
                     .border_color(p.line)
                     .rounded(px(6.))
                     .child(list)
+                    .child(self.preview_motion.list(&self.preview_scroll, cx))
                     .child(Scrollbar::vertical(&self.preview_scroll)),
             );
         let mut footer = h().gap(px(8.)).child(self.cancel("关闭", p, cx));
@@ -344,7 +345,11 @@ impl Tab {
             ))
             .when(!pairs.is_empty(), |b| {
                 b.child(
-                    v().relative().h(px(285.)).child(list).child(Scrollbar::vertical(&self.preview_scroll)),
+                    v().relative()
+                        .h(px(285.))
+                        .child(list)
+                        .child(self.preview_motion.list(&self.preview_scroll, cx))
+                        .child(Scrollbar::vertical(&self.preview_scroll)),
                 )
             });
         modal(754., "跨目录查找同名文件", p, body, self.cancel("关闭", p, cx))

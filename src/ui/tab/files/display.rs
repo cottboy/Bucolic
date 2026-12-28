@@ -10,7 +10,7 @@ impl Tab {
             return self.picture_bar(bar, pic, p, narrow, cx);
         }
         if f.editing {
-            if self.mode != Mode::Edit {
+            if self.mode != Mode::Edit && self.single.is_none() {
                 bar = bar
                     .child(
                         btn("compare-again", "columns-2", "返回比较", Tone::Primary, p)
@@ -63,6 +63,18 @@ impl Tab {
                         .on_click(cx.listener(|s, _, w, cx| s.prepare_replace(w, cx))),
                 )
                 .child(flex());
+        } else if self.single.is_some() {
+            if self.mode == Mode::Table {
+                bar = bar.child(
+                    btn("edit", "pencil", "编辑单元格", Tone::Ghost, p)
+                        .on_click(cx.listener(|s, _, w, cx| s.edit_current(w, cx))),
+                );
+            }
+            bar = bar.child(flex()).child(
+                div()
+                    .w(px(200.))
+                    .child(Input::new(&self.search).prefix(icon("search", 14., p.muted)).cleanable(true)),
+            );
         } else {
             bar = bar
                 .child(chip("show-all", "全部", !f.only_diff, p).on_click(cx.listener(|s, _, _, cx| {
@@ -84,7 +96,7 @@ impl Tab {
                     btn("next", "chevron-down", if narrow { "" } else { "下一处" }, Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.file_next(false, false, w, cx))),
                 );
-            if matches!(self.mode, Mode::Text | Mode::Hex | Mode::Table) {
+            if matches!(self.mode, Mode::Text | Mode::Table) {
                 bar = bar
                     .child(sep(p))
                     .child(
@@ -132,6 +144,7 @@ impl Tab {
         }
         if !matches!(self.file.data(), Some(Data::Properties(_))) {
             let save = match self.mode {
+                _ if self.single.is_some() => "保存",
                 Mode::Merge => "保存合并",
                 Mode::Edit => "保存",
                 _ if self.side == Side::Left => "保存左侧",
@@ -160,6 +173,9 @@ impl Tab {
             header = header.child(strong("比较项目", 12.5, p.muted).w(px(232.)).pl(px(16.)).flex_shrink_0());
         }
         for side in Side::BOTH {
+            if self.single.is_some_and(|s| s != side) {
+                continue;
+            }
             let i = side.index();
             let color = if i == 0 { p.blue } else { p.green };
             let tag = match f.data() {
@@ -229,7 +245,7 @@ impl Tab {
         let f = &self.file;
         let i = f.rows[pos];
         let selected = f.cursor == Some(i);
-        let changed = f.changed(i);
+        let changed = self.single.is_none() && f.changed(i);
         let marked = f.marked.contains(&i);
         let size = self.shared.settings.borrow().font_size as f32;
         let mut line = h()
@@ -261,6 +277,9 @@ impl Tab {
             }
         }
         for side in Side::BOTH {
+            if self.single.is_some_and(|s| s != side) {
+                continue;
+            }
             let n = side.index();
             let (fg, bg, emphasis) = if n == 0 {
                 (p.red, p.red_bg, if p.dark { rgb(0x73363e) } else { rgb(0xffc9c5) })
@@ -345,45 +364,13 @@ impl Tab {
                         cell = cell.child(strong(name, 11., p.accent).px(px(5.)));
                     }
                 }
-                Some(Data::Hex(hex)) => {
-                    let row = hex.row(side, i);
-                    let other = hex.row(side.other(), i);
-                    let marks = row.iter().enumerate().filter_map(|(k, v)| {
-                        (other.get(k) != Some(v)).then_some((
-                            3 * k..3 * k + 2,
-                            HighlightStyle { background_color: Some(emphasis.into()), ..Default::default() },
-                        ))
-                    });
-                    let ascii: String = row
-                        .iter()
-                        .map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '·' })
-                        .collect();
-                    let font = if w.viewport_size().width < px(1125.) { 12.5 } else { 14. };
-                    cell = cell
-                        .child(
-                            text(format!("{:08X}", 16 * i), 12., p.faint)
-                                .font_family(mono())
-                                .px(px(8.))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono())
-                                .text_size(px(font))
-                                .whitespace_nowrap()
-                                .child(StyledText::new(hex_text(row)).with_highlights(marks)),
-                        )
-                        .when(w.viewport_size().width >= px(1270.), |c| {
-                            c.child(flex()).child(text(ascii, 13., p.muted).font_family(mono()).pr(px(10.)))
-                        });
-                }
                 Some(Data::Table(t)) => {
                     let r = &t.rows[i];
                     let visible = if w.viewport_size().width < px(1100.) { 3 } else { 4 };
                     let start = (f.col / visible) * visible;
                     cell = cell.child(number(r.indices[n].map_or(String::new(), |a| (a + 1).to_string())));
                     for col in start..(start + visible).min(t.columns.len()) {
-                        let diff = r.changed.contains(&col);
+                        let diff = self.single.is_none() && r.changed.contains(&col);
                         let ignored = t.ignored.contains(&col);
                         let val = t.cell(side, i, col);
                         cell = cell.child(
@@ -509,7 +496,7 @@ impl Tab {
             .border_color(p.line)
             .child(bar)
             .child(
-                v().flex_1().child(
+                v().relative().flex_1().child(self.motion.editor(&self.file.editors[2], cx)).child(
                     Editor::new(&self.file.editors[2])
                         .h(relative(1.))
                         .bordered(false)
@@ -528,56 +515,62 @@ impl Tab {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        for (i, (title, view)) in
-            [("并排", View::Pair), ("差异", View::Difference), ("叠加", View::Blend), ("划分", View::Wipe)]
-                .into_iter()
-                .enumerate()
-        {
-            bar = bar.child(chip(("pic-view", i), title, view == pic.mode, p).on_click(cx.listener(
-                move |s, _, w, cx| {
-                    s.picture_change(
-                        move |pic| {
-                            pic.mode = view;
-                            pic.process()
-                        },
-                        w,
-                        cx,
-                    )
-                },
-            )));
-        }
-        let alpha = matches!(pic.mode, View::Blend | View::Wipe);
-        bar = bar.child(sep(p));
-        for (i, sign) in [-1, 1].into_iter().enumerate() {
-            if i == 1 {
-                bar = bar.child(text(
-                    if alpha {
-                        format!("比例 {}%", pic.alpha)
-                    } else {
-                        format!("容差 {}", pic.tolerance)
-                    },
-                    13.,
-                    p.muted,
-                ));
-            }
-            bar = bar.child(
-                btn(("tolerance", i), if sign < 0 { "minus" } else { "plus" }, "", Tone::Border, p)
-                    .h(px(27.))
-                    .on_click(cx.listener(move |s, _, w, cx| {
+        if self.single.is_none() {
+            for (i, (title, view)) in [
+                ("并排", View::Pair),
+                ("差异", View::Difference),
+                ("叠加", View::Blend),
+                ("划分", View::Wipe),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                bar = bar.child(chip(("pic-view", i), title, view == pic.mode, p).on_click(cx.listener(
+                    move |s, _, w, cx| {
                         s.picture_change(
                             move |pic| {
-                                if alpha {
-                                    pic.alpha = (pic.alpha as i32 + sign * 10).clamp(0, 100) as u8;
-                                } else {
-                                    pic.tolerance = (pic.tolerance as i32 + sign * 5).clamp(0, 255) as u8;
-                                }
+                                pic.mode = view;
                                 pic.process()
                             },
                             w,
                             cx,
                         )
-                    })),
-            );
+                    },
+                )));
+            }
+            let alpha = matches!(pic.mode, View::Blend | View::Wipe);
+            bar = bar.child(sep(p));
+            for (i, sign) in [-1, 1].into_iter().enumerate() {
+                if i == 1 {
+                    bar = bar.child(text(
+                        if alpha {
+                            format!("比例 {}%", pic.alpha)
+                        } else {
+                            format!("容差 {}", pic.tolerance)
+                        },
+                        13.,
+                        p.muted,
+                    ));
+                }
+                bar = bar.child(
+                    btn(("tolerance", i), if sign < 0 { "minus" } else { "plus" }, "", Tone::Border, p)
+                        .h(px(27.))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.picture_change(
+                                move |pic| {
+                                    if alpha {
+                                        pic.alpha = (pic.alpha as i32 + sign * 10).clamp(0, 100) as u8;
+                                    } else {
+                                        pic.tolerance = (pic.tolerance as i32 + sign * 5).clamp(0, 255) as u8;
+                                    }
+                                    pic.process()
+                                },
+                                w,
+                                cx,
+                            )
+                        })),
+                );
+            }
         }
         bar = bar
             .child(sep(p))
@@ -616,6 +609,9 @@ impl Tab {
         .into_iter()
         .enumerate()
         {
+            if self.single.is_some() && matches!(transform, Transform::Match) {
+                continue;
+            }
             bar = bar.child(btn(("transform", i), ico, "", Tone::Ghost, p).on_click(cx.listener(
                 move |s, _, w, cx| {
                     let side = s.side;

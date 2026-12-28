@@ -1,4 +1,5 @@
 mod home;
+mod motion;
 mod preferences;
 pub mod style;
 mod tab;
@@ -44,6 +45,8 @@ pub struct Shell {
     tabs: Vec<Entity<Tab>>,
     active: Option<usize>,
     page: Page,
+    page_scroll: ScrollHandle,
+    motion: motion::Smooth,
     message: Option<String>,
     prefs: preferences::Preferences,
     editing_favorite: Option<(Session, Field)>,
@@ -163,6 +166,8 @@ impl Shell {
             tabs: vec![],
             active: None,
             page: Page::Home,
+            page_scroll: ScrollHandle::new(),
+            motion: Default::default(),
             message: error,
             prefs,
             editing_favorite: None,
@@ -242,6 +247,8 @@ impl Shell {
         if page != Page::Remote {
             self.target = None;
         }
+        self.motion.stop();
+        self.page_scroll = ScrollHandle::new();
         self.page = page;
         self.active = None;
         self.message = None;
@@ -372,6 +379,13 @@ impl Shell {
                 drop(s);
                 this.save(cx);
                 tab.update(cx, |_, cx| cx.notify());
+            }
+            TabEvent::Unreadable(path, reason) => {
+                for other in &this.tabs {
+                    if other.read(cx).mode().folder() {
+                        other.update(cx, |t, cx| t.mark_unreadable(path, reason, cx));
+                    }
+                }
             }
             TabEvent::Written(file) => {
                 for (index, other) in this.tabs.iter().enumerate() {
@@ -580,7 +594,15 @@ impl Render for Shell {
                 Page::Help => self.guide(p, cx),
                 Page::Backups => self.backups(p, cx),
             };
-            root = root.child(h().items_start().flex_1().min_h_0().child(self.sidebar(p, w, cx)).child(body));
+            root = root.child(
+                h().items_start().flex_1().min_h_0().child(self.sidebar(p, w, cx)).child(
+                    v().relative()
+                        .flex_1()
+                        .h_full()
+                        .child(body.track_scroll(&self.page_scroll))
+                        .child(self.motion.area(self.page_scroll.clone(), cx)),
+                ),
+            );
             if self.confirm.is_none()
                 && let Some(form) = &self.prefs.remote
             {

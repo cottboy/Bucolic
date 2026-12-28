@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct Viewer {
     handles: [ScrollHandle; 3],
+    motion: [crate::ui::motion::Smooth; 3],
     drag: Option<(usize, Point<Pixels>)>,
     sample: Option<(u32, u32)>,
     linked: bool,
@@ -9,7 +10,13 @@ pub(super) struct Viewer {
 
 impl Default for Viewer {
     fn default() -> Self {
-        Self { handles: std::array::from_fn(|_| ScrollHandle::new()), drag: None, sample: None, linked: true }
+        Self {
+            motion: Default::default(),
+            handles: std::array::from_fn(|_| ScrollHandle::new()),
+            drag: None,
+            sample: None,
+            linked: true,
+        }
     }
 }
 
@@ -62,6 +69,9 @@ impl Tab {
         let mut panes = h().flex_1().min_h_0().items_stretch().bg(p.bg);
         let zoom = self.file.zoom;
         for &i in if pic.mode == View::Pair { &[0usize, 1][..] } else { &[2usize][..] } {
+            if self.single.is_some_and(|s| s.index() != i) {
+                continue;
+            }
             let image = self.file.pictures[i].clone();
             let (width, height) = if i < 2 { pic.images[i].dimensions() } else { pic.result.dimensions() };
             let selected = i == self.side.index();
@@ -108,6 +118,9 @@ impl Tab {
                         if i < 2 {
                             s.side = Side::BOTH[i];
                         }
+                        for motion in &s.file.viewer.motion {
+                            motion.stop();
+                        }
                         s.file.viewer.drag = Some((i, e.position));
                         cx.notify();
                     }),
@@ -122,6 +135,9 @@ impl Tab {
                         {
                             let offset = s.file.viewer.handles[i].offset() + e.position - pos;
                             s.file.pan(i, offset);
+                            for motion in &s.file.viewer.motion {
+                                motion.stop();
+                            }
                             s.file.viewer.drag = Some((i, e.position));
                             cx.notify();
                         }
@@ -136,6 +152,9 @@ impl Tab {
                 }))
                 .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
                     let delta = e.delta.pixel_delta(px(36.));
+                    for motion in &s.file.viewer.motion {
+                        motion.stop();
+                    }
                     if e.modifiers.control || s.file.zoom == 0. {
                         if delta.y != px(0.) {
                             s.file.scale_around(i, e.position, if delta.y > px(0.) { 1.25 } else { 0.8 });
@@ -147,6 +166,15 @@ impl Tab {
                     cx.stop_propagation();
                     cx.notify();
                 }));
+            let body = v().relative().flex_1().child(body).when(zoom > 0., |body| {
+                let viewer = &self.file.viewer;
+                let other = if i < 2 && viewer.linked && self.single.is_none() {
+                    Some(&viewer.handles[1 - i])
+                } else {
+                    None
+                };
+                body.child(viewer.motion[i].image(handle, other, cx))
+            });
             panes = panes.child(frame.child(body).on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                 if i < 2 {
                     s.side = Side::BOTH[i];
@@ -159,7 +187,7 @@ impl Tab {
         }
         let mut bar =
             h().h(px(38.)).flex_shrink_0().gap(px(14.)).px(px(12.)).border_t_1().border_color(p.line);
-        if pic.mode == View::Pair {
+        if self.single.is_none() && pic.mode == View::Pair {
             bar = bar.child(check("link-pic", "联动平移", self.file.viewer.linked, p).on_click(cx.listener(
                 |s, _, _, cx| {
                     s.file.viewer.linked = !s.file.viewer.linked;
@@ -173,6 +201,9 @@ impl Tab {
             bar = bar.child(text(format!("X {x}   Y {y}"), 12.5, p.text).font_family(mono()));
             let samples = pic.images.each_ref().map(|img| img.get_pixel_checked(x, y));
             for (i, sample) in samples.iter().enumerate() {
+                if self.single.is_some_and(|s| s.index() != i) {
+                    continue;
+                }
                 let mut group = h().gap(px(7.)).child(text(Side::BOTH[i].label(), 12., p.muted));
                 if let Some(value) = sample {
                     let [r, g, b, a] = value.0;
@@ -193,7 +224,9 @@ impl Tab {
                 }
                 bar = bar.child(group);
             }
-            if let [Some(a), Some(b)] = samples {
+            if self.single.is_none()
+                && let [Some(a), Some(b)] = samples
+            {
                 let delta = (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap_or_default();
                 bar = bar.child(text(
                     format!("最大差值 {delta}"),
@@ -202,7 +235,15 @@ impl Tab {
                 ));
             }
         } else {
-            bar = bar.child(text("移动鼠标查看两侧同一位置的颜色", 12.5, p.muted));
+            bar = bar.child(text(
+                if self.single.is_some() {
+                    "移动鼠标查看颜色"
+                } else {
+                    "移动鼠标查看两侧同一位置的颜色"
+                },
+                12.5,
+                p.muted,
+            ));
         }
         bar = bar.child(flex()).child(cut("Ctrl + 滚轮缩放  ·  拖动平移  ·  双击适应", 12., p.faint));
         v().flex_1().min_h_0().child(panes).child(bar)

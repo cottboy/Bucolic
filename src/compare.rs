@@ -267,6 +267,42 @@ impl Comparison {
         self.summary = s;
     }
 
+    /// 分栏预览允许只选一侧。连不上另一侧时保留能读到的内容，并禁止把空位当作同步目标。
+    pub fn preview_paths(
+        hub: &Hub,
+        session: &Session,
+        settings: &Settings,
+        refresh: bool,
+        job: &Job,
+    ) -> Result<(Self, [Option<String>; 2])> {
+        let started = Instant::now();
+        let pool = workers(settings.workers)?;
+        let filters = Filters::new(&session.options)?;
+        let stats = CacheStats::default();
+        job.start(0, "正在读取文件列表");
+        pool.install(|| {
+            let read = |i: usize| -> Result<_> {
+                job.check()?;
+                if session.paths[i].is_empty() {
+                    return Ok((hub.vacant(), BTreeMap::new()));
+                }
+                let store = hub.folder(&session.paths[i], settings)?;
+                let tree = scan_tree(&store, &filters, refresh, &stats, job)?;
+                Ok((store, tree))
+            };
+            let (l, r) = rayon::join(|| read(0), || read(1));
+            job.check()?;
+            let [left, right] = [l, r].map(|result| match result {
+                Ok((store, tree)) => (store, tree, None),
+                Err(e) => (hub.vacant(), BTreeMap::new(), Some(format!("{e:#}"))),
+            });
+            let remember = settings.disk_cache && !left.0.location.is_empty() && !right.0.location.is_empty();
+            let cmp =
+                Self::pairs([left.0, right.0], [left.1, right.1], &filters, remember, stats, started, job)?;
+            Ok((cmp, [left.2, right.2]))
+        })
+    }
+
     pub fn compare_paths(
         hub: &Hub,
         session: &Session,
@@ -397,17 +433,34 @@ impl Comparison {
         }
         let keys: BTreeSet<_> = l.keys().chain(r.keys()).cloned().collect();
         let mut pairs = Vec::with_capacity(keys.len());
+        // 对面目录无法读取时，不能把它下面的文件误判为缺失。
+        let mut blocked = BTreeMap::new();
         for key in keys {
             let items = [l.remove(&key), r.remove(&key)];
-            if !filters.keep(&items) {
+            let path = items.iter().flatten().next().unwrap().path.clone();
+            let mut issues = vec![];
+            for side in Side::BOTH {
+                if let Some(issue) = items[side.index()].as_ref().and_then(|it| it.stamp.issue.as_ref()) {
+                    issues.push(format!("{side} · {issue}"));
+                }
+            }
+            if let Some(side) = blocked.get(parent(&key)).copied() {
+                issues.push(format!("{side}上级目录无法访问"));
+                blocked.insert(key.clone(), side);
+            } else if let Some(side) = Side::BOTH
+                .into_iter()
+                .find(|s| items[s.index()].as_ref().is_some_and(|it| it.stamp.issue.is_some()))
+            {
+                blocked.insert(key.clone(), side);
+            }
+            if issues.is_empty() && !filters.keep(&items) {
                 continue;
             }
-            let path = items.iter().flatten().next().unwrap().path.clone();
             pairs.push(Row {
                 path,
                 items,
-                status: Status::Same,
-                detail: String::new(),
+                status: if issues.is_empty() { Status::Same } else { Status::Error },
+                detail: issues.join(" · "),
                 basis: Basis::Other,
                 since: Since::Unknown,
                 tolerance: opts.time_slop.saturating_mul(1000),
@@ -417,6 +470,10 @@ impl Comparison {
         job.start(pairs.len(), "正在核对文件");
         pairs.par_iter_mut().try_for_each(|row| -> Result<()> {
             job.check()?;
+            if row.status == Status::Error {
+                job.advance();
+                return Ok(());
+            }
             row.since = history.since(row);
             match compare_row(row, &stores, opts, &normalizer, job) {
                 Ok((status, detail)) => {
@@ -602,6 +659,11 @@ pub fn single_tree(
 ) -> Result<BTreeMap<String, Item>> {
     let f = Filters::new(opts)?;
     let mut tree = scan_tree(store, &f, refresh, &CacheStats::default(), job)?;
+    for item in tree.values() {
+        if let Some(issue) = &item.stamp.issue {
+            bail!("无法完整读取 {} · {issue}", item.path);
+        }
+    }
     tree.retain(|_, v| f.keep(&[Some(v.clone()), None]));
     Ok(tree)
 }
@@ -619,7 +681,14 @@ fn scan_tree(
         job.scanned.fetch_add(objects.len(), Relaxed);
         for (path, stamp) in objects.iter() {
             job.check()?;
-            ensure!(path.matches('/').count() < 256, "存储桶中的目录层级过多");
+            if path.matches('/').count() >= 256 {
+                let top = path.split('/').take(256).collect::<Vec<_>>().join("/");
+                tree.insert(
+                    canonical(&top, filters.opts.match_case),
+                    Item { path: top, stamp: Stamp::unavailable(true, "存储桶中的目录层级过多") },
+                );
+                continue;
+            }
             let mut skip = false;
             for (pos, _) in path.match_indices('/') {
                 let dir = &path[..pos];
@@ -630,21 +699,22 @@ fn scan_tree(
                 let key = canonical(dir, filters.opts.match_case);
                 let existing =
                     tree.entry(key).or_insert_with(|| Item { path: dir.into(), stamp: Stamp::dir() });
-                ensure!(
-                    existing.stamp.is_dir() && existing.path == dir,
-                    "遇到同名文件和目录或大小写冲突「{dir}」"
-                );
+                if !existing.stamp.is_dir() || existing.path != dir {
+                    existing.stamp.issue = Some(format!("遇到同名文件和目录或大小写冲突「{dir}」"));
+                    skip = true;
+                    break;
+                }
             }
             if skip || filters.excluded(leaf(path), path) {
                 continue;
             }
             let key = canonical(path, filters.opts.match_case);
-            if let Some(before) = tree.insert(key, Item { path: path.clone(), stamp: stamp.clone() }) {
-                ensure!(
-                    before.path == *path && before.stamp.is_dir() && stamp.is_dir(),
-                    "「{}」与「{path}」冲突，请检查文件名或启用区分大小写",
-                    before.path
-                );
+            if let Some(before) = tree.get_mut(&key) {
+                if before.path != *path || !before.stamp.is_dir() || !stamp.is_dir() {
+                    before.stamp.issue = Some(format!("与「{path}」冲突，请检查文件名或启用区分大小写"));
+                }
+            } else {
+                tree.insert(key, Item { path: path.clone(), stamp: stamp.clone() });
             }
         }
         return Ok(tree);
@@ -659,27 +729,42 @@ fn scan_tree(
             .par_iter()
             .map(|dir| {
                 job.check()?;
-                let list = store
-                    .list(dir, refresh, stats)
-                    .with_context(|| format!("无法列出 {}", store.path(dir)))?;
-                job.scanned.fetch_add(list.len(), Relaxed);
-                Ok(list)
+                store.list(dir, refresh, stats)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let mut next = vec![];
         for (dir, page) in dirs.into_iter().zip(pages) {
+            job.check()?;
+            let page = match page {
+                Ok(list) => list,
+                Err(e) => {
+                    if let Some(item) = tree.get_mut(&canonical(&dir, filters.opts.match_case)) {
+                        item.stamp.issue = Some(format!("{e:#}"));
+                        continue;
+                    }
+                    return Err(e).with_context(|| format!("无法列出 {}", store.path(&dir)));
+                }
+            };
+            job.scanned.fetch_add(page.len(), Relaxed);
             for (name, stamp) in page.iter() {
                 let path = combine(&dir, name);
                 if filters.excluded(name, &path) {
                     continue;
                 }
-                if stamp.is_dir() && filters.opts.recursive {
-                    next.push(path.clone());
-                }
                 let key = canonical(&path, filters.opts.match_case);
-                if let Some(before) = tree.insert(key, Item { path: path.clone(), stamp: stamp.clone() }) {
-                    bail!("「{}」与「{path}」会被视为同名，请启用区分大小写", before.path);
+                if let Some(before) = tree.get_mut(&key) {
+                    before.stamp.issue = Some(format!("与「{path}」同名，请启用区分大小写"));
+                    continue;
                 }
+                let mut stamp = stamp.clone();
+                if stamp.is_dir() && filters.opts.recursive && stamp.issue.is_none() {
+                    if depth == 256 {
+                        stamp.issue = Some("目录过深，可能存在循环".into());
+                    } else {
+                        next.push(path.clone());
+                    }
+                }
+                tree.insert(key, Item { path, stamp });
             }
         }
         dirs = next;
@@ -698,15 +783,15 @@ fn bytes_equal(a: &Store, left: &Item, b: &Store, right: &Item, job: &Job) -> Re
     if left.stamp.size != right.stamp.size {
         return Ok(false);
     }
-    let mut a = Metered::new(a.read(&left.path)?, job);
-    let mut b = Metered::new(b.read(&right.path)?, job);
+    let mut a = Metered::new(a.read(&left.path).context("左侧无法读取")?, job);
+    let mut b = Metered::new(b.read(&right.path).context("右侧无法读取")?, job);
     let mut left_size = left.stamp.size;
     let len = left_size.clamp(1, 256 * 1024) as usize;
     let (mut va, mut vb) = (vec![0; len], vec![0; len]);
     while left_size > 0 {
         let n = left_size.min(len as u64) as usize;
-        a.read_exact(&mut va[..n])?;
-        b.read_exact(&mut vb[..n])?;
+        a.read_exact(&mut va[..n]).context("左侧读取失败")?;
+        b.read_exact(&mut vb[..n]).context("右侧读取失败")?;
         if va[..n] != vb[..n] {
             return Ok(false);
         }
@@ -909,7 +994,10 @@ impl Comparison {
             let name = canonical(&name, case);
             let same = |key: &str| if case { key == name } else { key.to_lowercase() == name };
             for row in &self.rows {
-                if row.is_dir() || row.status == Status::Skipped {
+                if row.is_dir()
+                    || row.status == Status::Skipped
+                    || row.items.iter().flatten().any(|it| it.stamp.issue.is_some())
+                {
                     continue;
                 }
                 if same(row.item(side).map_or(&row.path, |i| &i.path)) {
@@ -950,7 +1038,10 @@ impl Comparison {
             .iter()
             .enumerate()
             .filter_map(|(index, row)| {
-                if row.is_dir() || row.status == Status::Skipped {
+                if row.is_dir()
+                    || row.status == Status::Skipped
+                    || row.items.iter().flatten().any(|it| it.stamp.issue.is_some())
+                {
                     return None;
                 }
                 let chosen = selection.contains(&index)
@@ -983,7 +1074,12 @@ impl Comparison {
                     for side in Side::BOTH {
                         let i = side.index();
                         let path = row.item(side).map_or_else(|| row.path.clone(), |it| it.path.clone());
-                        row.items[i] = self.stores[i].stat(&path)?.map(|stamp| Item { path, stamp });
+                        if !self.stores[i].location.is_empty() {
+                            row.items[i] = self.stores[i]
+                                .stat(&path)
+                                .with_context(|| format!("{side}无法读取"))?
+                                .map(|stamp| Item { path, stamp });
+                        }
                     }
                     ensure!(row.items.iter().any(Option::is_some), "两侧文件都已不存在，请重新比较");
                     ensure!(!row.is_dir(), "文件已变为目录，请重新比较");

@@ -130,6 +130,12 @@ impl Tab {
         self.fetch_dir(dir.into(), false, w, cx);
     }
 
+    pub(super) fn refresh_browser(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dialog::Browser(b)) = &self.modal {
+            self.fetch_dir(b.dir.clone(), true, w, cx);
+        }
+    }
+
     fn fetch_dir(&mut self, dir: String, refresh: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.working() {
             return;
@@ -147,17 +153,34 @@ impl Tab {
                 }
                 let store = hub.folder(&root, &cfg)?;
                 let stats = CacheStats::default();
-                let list = store.list(&dir, refresh, &stats)?;
+                let list = match store.list(&dir, refresh, &stats) {
+                    Ok(list) => list,
+                    Err(error) => return Ok((dir, Err(format!("{error:#}")), 0, false)),
+                };
                 let mut entries = list.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
                 entries.sort_by_cached_key(|(k, v)| (!v.is_dir(), k.to_lowercase()));
                 job.check()?;
                 store.flush();
-                Ok((dir, entries, stats.counts().0, store.virtual_dirs()))
+                Ok((dir, Ok(entries), stats.counts().0, store.virtual_dirs()))
             },
             move |s, (dir, entries, hits, virtual_dirs), w, cx| {
                 if let Some(Dialog::Browser(b)) = &mut s.modal
                     && b.address.entity_id() == id
                 {
+                    let entries = match entries {
+                        Ok(entries) => entries,
+                        Err(reason) => {
+                            if parent(&dir) == b.dir
+                                && let Some((_, stamp)) =
+                                    b.entries.iter_mut().find(|(name, _)| name == leaf(&dir))
+                            {
+                                stamp.issue = Some(reason.clone());
+                                b.selected = None;
+                            }
+                            s.fail(format!("无法打开目录 · {reason}"), cx);
+                            return;
+                        }
+                    };
                     b.note = format!(
                         "{} 项    ·    {}",
                         entries.len(),
@@ -170,6 +193,7 @@ impl Tab {
                     set_input(&b.address, &b.dir, w, cx);
                     set_input(&b.filter, "", w, cx);
                     b.rebuild(cx);
+                    s.preview_motion.stop();
                     s.preview_scroll = UniformListScrollHandle::new();
                     s.status = b.note.clone();
                 } else {
@@ -187,6 +211,11 @@ impl Tab {
         let Some((name, stamp)) = b.entries.get(i) else {
             return;
         };
+        if let Some(issue) = &stamp.issue {
+            b.note = format!("{name} · {issue}");
+            cx.notify();
+            return;
+        }
         if stamp.kind == Kind::Link {
             self.fail("已跳过链接", cx);
             return;
@@ -312,13 +341,10 @@ impl Tab {
                 },
             )))
             .child(flex().child(Input::new(&b.address).prefix(text(format!("{}/", b.root), 12., p.accent))))
-            .child(btn("browse-refresh", "refresh-cw", "", Tone::Border, p).on_click(cx.listener(
-                |s, _, w, cx| {
-                    if let Some(Dialog::Browser(b)) = &s.modal {
-                        s.fetch_dir(b.dir.clone(), true, w, cx);
-                    }
-                },
-            )));
+            .child(
+                btn("browse-refresh", "refresh-cw", "强制刷新", Tone::Border, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.refresh_browser(w, cx))),
+            );
         let list = uniform_list(
             "browse-list",
             b.visible.len(),
@@ -350,13 +376,26 @@ impl Tab {
                                 )
                                 .child(
                                     text(
-                                        if dir { "文件夹".into() } else { format_size(stamp.size) },
+                                        if stamp.issue.is_some() {
+                                            "读取失败".into()
+                                        } else if dir {
+                                            "文件夹".into()
+                                        } else {
+                                            format_size(stamp.size)
+                                        },
                                         12.,
-                                        p.muted,
+                                        if stamp.issue.is_some() { p.red } else { p.muted },
                                     )
                                     .w(px(84.)),
                                 )
-                                .child(text(format_time(stamp.modified), 12., p.muted).w(px(147.)))
+                                .child(
+                                    cut(
+                                        stamp.issue.clone().unwrap_or_else(|| format_time(stamp.modified)),
+                                        12.,
+                                        if stamp.issue.is_some() { p.red } else { p.muted },
+                                    )
+                                    .w(px(147.)),
+                                )
                                 .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                                     s.browse_click(i, e.click_count() > 1, w, cx)
                                 })),
@@ -407,7 +446,9 @@ impl Tab {
                             ))
                         })
                         .when(!b.visible.is_empty(), |s| {
-                            s.child(list).child(Scrollbar::vertical(&self.preview_scroll))
+                            s.child(list)
+                                .child(self.preview_motion.list(&self.preview_scroll, cx))
+                                .child(Scrollbar::vertical(&self.preview_scroll))
                         }),
                 );
         if b.new_dir || b.slot == Slot::Output && !b.folder {

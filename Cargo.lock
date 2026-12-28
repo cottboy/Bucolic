@@ -1034,6 +1034,7 @@ dependencies = [
  "lofty",
  "lzma-rust2",
  "mediainfo-rust",
+ "memchr",
  "native-tls",
  "opendal",
  "pdf-extract",

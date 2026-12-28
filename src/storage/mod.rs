@@ -27,6 +27,12 @@ use std::{
 pub type Reader = Box<dyn Read + Send>;
 pub type Listing = BTreeMap<String, Stamp>;
 
+/// 对无法安全作为路径使用的名称，仅生成一条错误说明，绝不将原名称交给文件操作。
+fn listing_issue(out: &mut Listing, reason: String) {
+    let label = format!("无法读取的项目 [{}]", &digest(&reason)[..12]);
+    out.insert(label, Stamp::unavailable(false, reason));
+}
+
 /// 每个存储只接收已检查的相对路径。列目录必须同时带上大小和时间。
 trait Backend: Send + Sync {
     fn list(&self, key: &str) -> Result<Listing>;
@@ -96,6 +102,22 @@ impl Hub {
     pub fn disconnect(&self) {
         self.connections.lock().unwrap().clear();
         self.cache.clear_memory();
+    }
+
+    /// 单栏浏览的空位永远不能读写，不指向磁盘上的任何真实目录。
+    pub(crate) fn vacant(&self) -> Store {
+        Store {
+            backend: Arc::new(Snapshot { created: 0, files: Default::default() }),
+            location: String::new(),
+            prefix: String::new(),
+            id: "empty".into(),
+            identity: PathBuf::from("empty"),
+            local_root: None,
+            remote: false,
+            cache: self.cache.clone(),
+            ttl: Duration::ZERO,
+            disk: false,
+        }
     }
 
     pub fn folder(&self, location: &str, settings: &Settings) -> Result<Store> {
@@ -355,9 +377,14 @@ impl Store {
     pub fn list(&self, dir: &str, refresh: bool, stats: &CacheStats) -> Result<Arc<Listing>> {
         let key = if dir.is_empty() { self.prefix.clone() } else { self.key(dir)? };
         let fetch = || {
-            let result = self.backend.list(&key)?;
-            for name in result.keys() {
-                validate_name(name)?;
+            let mut result = self.backend.list(&key)?;
+            let invalid: Vec<_> = result
+                .keys()
+                .filter_map(|name| validate_name(name).err().map(|e| (name.clone(), e.to_string())))
+                .collect();
+            for (name, reason) in invalid {
+                result.remove(&name);
+                listing_issue(&mut result, reason);
             }
             Ok(result)
         };

@@ -155,8 +155,10 @@ impl Backend for Cloud {
             let name = full.strip_prefix(&prefix).context("服务器返回了其他目录的文件")?;
             ensure!(!name.contains('/'), "目录层级不符，请检查连接");
             let s = stamp(entry.metadata());
-            if let Some(before) = out.insert(name.to_owned(), s.clone()) {
-                ensure!(s.is_dir() && before.is_dir(), "远端存在同名文件和文件夹，请先改名");
+            if let Some(before) = out.insert(name.to_owned(), s.clone())
+                && (!s.is_dir() || !before.is_dir())
+            {
+                out.insert(name.to_owned(), Stamp::unavailable(false, "远端存在同名文件和文件夹"));
             }
         }
         Ok(out)
@@ -174,9 +176,14 @@ impl Backend for Cloud {
                 continue;
             }
             let name = full.strip_prefix(&prefix).context("存储桶返回了其他位置的内容")?;
-            validate_key(name)?;
+            if let Err(e) = validate_key(name) {
+                super::listing_issue(&mut out, format!("无法使用路径 {name:?} · {e}"));
+                continue;
+            }
             let info = stamp(entry.metadata());
-            ensure!(out.insert(name.into(), info).is_none(), "存储桶中有同名文件和目录「{name}」");
+            if out.insert(name.into(), info).is_some() {
+                out.insert(name.into(), Stamp::unavailable(false, "存储桶中有同名文件和目录"));
+            }
         }
         Ok(out)
     }

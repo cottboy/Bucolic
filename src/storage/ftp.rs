@@ -181,19 +181,23 @@ impl Backend for Ftp {
                         }) {
                             continue;
                         }
-                        ListParser::parse_mlsd(&line)?
+                        ListParser::parse_mlsd(&line)
                     } else {
                         if line.trim().is_empty() || line.starts_with("total ") {
                             continue;
                         }
-                        ListParser::parse_posix(&line)
-                            .or_else(|_| ListParser::parse_dos(&line))
-                            .context("无法识别 FTP 文件信息")?
+                        ListParser::parse_posix(&line).or_else(|_| ListParser::parse_dos(&line))
                     };
+                let Ok(f) = f else {
+                    super::listing_issue(&mut entries, format!("无法识别 FTP 文件信息 · {line:?}"));
+                    continue;
+                };
                 if matches!(f.name(), "." | "..") {
                     continue;
                 }
-                ensure!(entries.insert(f.name().to_owned(), stamp(&f)).is_none(), "FTP 目录中有重名项");
+                if entries.insert(f.name().to_owned(), stamp(&f)).is_some() {
+                    entries.insert(f.name().to_owned(), Stamp::unavailable(false, "FTP 目录中有重名项"));
+                }
             }
             Ok(entries)
         })

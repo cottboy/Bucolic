@@ -37,8 +37,21 @@ pub(super) struct Receipt {
     lines: Vec<String>,
     retry: Option<Plan>,
 }
+struct FoldRow {
+    index: usize,
+    from: f32,
+    to: f32,
+    fade: i8,
+}
+
+struct Fold {
+    start: Instant,
+    rows: Vec<FoldRow>,
+}
+
 #[derive(Default)]
 pub(super) struct FolderUi {
+    fold: Option<Fold>,
     pub cmp: Option<Arc<Comparison>>,
     merge: Option<FolderMerge>,
     pub receipt: Option<Arc<Receipt>>,
@@ -57,6 +70,17 @@ pub(super) struct FolderUi {
 }
 
 impl FolderUi {
+    pub fn reset_view(&mut self, current: &Session) {
+        if self
+            .cmp
+            .as_ref()
+            .is_none_or(|c| c.stores.iter().zip(&current.paths).any(|(store, path)| store.location != *path))
+        {
+            self.filter = Filter::All;
+            self.collapsed.clear();
+        }
+    }
+
     pub fn set(&mut self, cmp: Comparison, merge: Option<FolderMerge>, query: &str) {
         self.cmp = Some(Arc::new(cmp));
         self.merge = merge;
@@ -73,6 +97,7 @@ impl FolderUi {
         self.filter != Filter::All || !self.query.is_empty() || !self.ignored.is_empty()
     }
     pub fn rebuild(&mut self, query: &str) {
+        self.fold = None;
         self.query = query.trim().to_lowercase();
         let Some(cmp) = &self.cmp else { return };
         self.visible.clear();
@@ -144,6 +169,12 @@ impl FolderUi {
     pub fn summary(&self) -> String {
         let Some(cmp) = &self.cmp else { return String::new() };
         let s = &cmp.summary;
+        if cmp.stores.iter().any(|s| s.location.is_empty()) {
+            return format!(
+                "{} 个文件，{} 个文件夹　·　{} 项无法读取　·　复用 {} 个目录",
+                s.files, s.folders, s.errors, s.cached
+            );
+        }
         format!("{}   ·   {:.2} 秒   ·   复用 {} 个目录", s.describe(), s.elapsed_ms as f64 / 1000., s.cached)
     }
     fn select(&mut self, pos: usize, shift: bool, control: bool) {
@@ -276,6 +307,10 @@ impl Tab {
             return;
         }
         self.dismiss(w, cx);
+        if self.single.is_some() || self.issues.iter().any(Option::is_some) {
+            self.fail("同步前请先打开两侧的文件夹", cx);
+            return;
+        }
         if self.mode == Mode::FolderMerge {
             self.fail("合并会保留两份输入，请使用合并预览输出到独立位置", cx);
             return;
@@ -414,6 +449,7 @@ impl Tab {
                     .border_color(p.line)
                     .rounded(px(5.))
                     .child(list)
+                    .child(self.preview_motion.list(&self.preview_scroll, cx))
                     .child(Scrollbar::vertical(&self.preview_scroll)),
             )
             .when(receipt.retry.is_some(), |b| {
@@ -551,13 +587,19 @@ impl Tab {
     fn open_row(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(cmp) = self.folders.cmp.as_ref() else { return };
         let r = &cmp.rows[idx];
-        if matches!(r.status, Status::Skipped | Status::Error | Status::Conflict) {
+        if matches!(r.status, Status::Skipped | Status::Conflict)
+            || r.status == Status::Error && !r.items.iter().flatten().any(|i| i.stamp.issue.is_none())
+        {
             self.show(Dialog::Details(r.path.clone(), vec![r.detail.clone()]), cx);
             return;
         }
         if r.is_dir() {
-            if !cmp.options.recursive && r.items.iter().all(Option::is_some) {
-                let paths = Side::BOTH.map(|side| cmp.stores[side.index()].path(&r.item(side).unwrap().path));
+            if !cmp.options.recursive || self.folders.filtered() || self.folders.sort != Sort::Tree {
+                let paths = Side::BOTH.map(|side| {
+                    r.item(side)
+                        .filter(|i| i.stamp.issue.is_none())
+                        .map_or_else(String::new, |i| cmp.stores[side.index()].path(&i.path))
+                });
                 cx.emit(TabEvent::Open(Session {
                     mode: Mode::Folders,
                     paths,
@@ -570,25 +612,18 @@ impl Tab {
             if !self.folders.collapsed.remove(&key) {
                 self.folders.collapsed.insert(key);
             }
-            self.folders.rebuild(&value(&self.search, cx));
-            cx.notify();
+            self.animate_fold(Some(idx), cx);
             return;
         }
-        let mut paths =
-            Side::BOTH.map(|s| r.item(s).map_or_else(String::new, |i| cmp.stores[s.index()].path(&i.path)));
+        let paths = Side::BOTH.map(|s| {
+            r.item(s)
+                .filter(|i| i.stamp.issue.is_none())
+                .map_or_else(String::new, |i| cmp.stores[s.index()].path(&i.path))
+        });
         let mut mode = Mode::for_path(&r.path);
         let mut base = String::new();
-        if paths.iter().any(|v| v.is_empty()) {
-            if mode == Mode::Text {
-                if paths[0].is_empty() {
-                    paths.swap(0, 1);
-                }
-                mode = Mode::Edit;
-            } else {
-                self.info("另一侧没有同名文件，可以先选择复制方向", cx);
-                return;
-            }
-        } else if let Some(merge) = &self.folders.merge
+        if paths.iter().all(|p| !p.is_empty())
+            && let Some(merge) = &self.folders.merge
             && mode == Mode::Text
         {
             mode = Mode::Merge;
@@ -650,7 +685,7 @@ impl Tab {
         for offset in 1..=n {
             let pos = if prev { (start + n - offset) % n } else { (start + offset) % n };
             let row = &cmp.rows[f.visible[pos]];
-            if !row.is_dir() && row.status.different() {
+            if row.status == Status::Error || !row.is_dir() && row.status.different() {
                 f.select(pos, false, false);
                 self.scroll.scroll_to_item(pos, ScrollStrategy::Center);
                 self.focus.focus(w, cx);
@@ -686,6 +721,16 @@ impl Tab {
                 };
                 f.select(pos, k.modifiers.shift, false);
                 self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+            }
+            (false, "left" | "right") if !f.filtered() && f.sort == Sort::Tree && self.options.recursive => {
+                if let (Some(pos), Some(cmp)) = (f.cursor, &f.cmp) {
+                    let index = f.visible[pos];
+                    let row = &cmp.rows[index];
+                    let folded = f.collapsed.contains(&canonical(&row.path, cmp.options.match_case));
+                    if row.is_dir() && folded == (k.key == "right") {
+                        self.open_row(index, w, cx);
+                    }
+                }
             }
             (false, "enter") => {
                 if let Some(pos) = f.cursor {
@@ -747,6 +792,24 @@ impl Tab {
             .bg(p.panel)
             .border_b_1()
             .border_color(p.line);
+        if let Some(side) = self.single {
+            return bar
+                .child(strong(format!("{side}预览"), 13., p.accent))
+                .child(
+                    btn("add-other", "folder-open", format!("打开{}进行比较", side.other()), Tone::Border, p)
+                        .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side.other()), w, cx))),
+                )
+                .child(
+                    btn("more", "ellipsis", "更多操作", Tone::Ghost, p)
+                        .on_click(cx.listener(|s, _, _, cx| s.show(Dialog::More, cx))),
+                )
+                .child(flex())
+                .child(
+                    div()
+                        .w(px(210.))
+                        .child(Input::new(&self.search).prefix(icon("search", 14., p.muted)).cleanable(true)),
+                );
+        }
         if self.mode == Mode::FolderMerge {
             let n = self.folders.merge.as_ref().map_or(0, FolderMerge::conflicts);
             bar = bar
@@ -843,6 +906,9 @@ impl Tab {
             .into_iter()
             .enumerate()
             {
+                if self.single.is_some() && !matches!(filter, Filter::All | Filter::Issues) {
+                    continue;
+                }
                 if filter == Filter::Issues && n == 0 && self.mode != Mode::FolderMerge {
                     continue;
                 }
@@ -890,8 +956,7 @@ impl Tab {
                                     .map(|r| canonical(&r.path, cmp.options.match_case))
                                     .collect();
                             }
-                            f.rebuild(&value(&s.search, cx));
-                            cx.notify();
+                            s.animate_fold(None, cx);
                         })),
                     )
                 });
@@ -928,11 +993,11 @@ impl Tab {
                     cx,
                 ))
         };
-        h().bg(p.subtle)
-            .border_y_1()
-            .border_color(p.line)
-            .h(px(33.))
-            .flex_shrink_0()
+        let header = h().bg(p.subtle).border_y_1().border_color(p.line).h(px(33.)).flex_shrink_0();
+        if let Some(active) = self.single {
+            return header.child(side(active, cx));
+        }
+        header
             .child(side(Side::Left, cx))
             .child(
                 sortable(
@@ -951,17 +1016,30 @@ impl Tab {
             .child(side(Side::Right, cx))
     }
 
-    fn folder_row(&self, pos: usize, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn folder_row(
+        &self,
+        index: usize,
+        pos: usize,
+        p: Palette,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let f = &self.folders;
-        let index = f.visible[pos];
         let cmp = f.cmp.as_ref().unwrap();
         let row = &cmp.rows[index];
         let selected = f.selected.contains(&index);
         let flat = f.sort != Sort::Tree || f.filtered();
         let depth = if flat { 0 } else { row.path.matches('/').count().min(8) };
         let size = self.shared.settings.borrow().font_size as f32;
-        let (fg, bg) = p.status(row.status);
-        let status = if let Some(m) = &f.merge { m.choices[index].label() } else { row.status_label() };
+        let issue = row.status == Status::Error;
+        let (fg, bg) = if self.single.is_some() && !issue { (p.text, p.panel) } else { p.status(row.status) };
+        let status = if issue {
+            "读取失败"
+        } else if let Some(m) = &f.merge {
+            m.choices[index].label()
+        } else {
+            row.status_label()
+        };
         let collapsed = row.is_dir() && f.collapsed.contains(&canonical(&row.path, cmp.options.match_case));
         let cell = |side: Side| {
             let item = row.item(side);
@@ -1023,6 +1101,27 @@ impl Tab {
                     cut(name.to_string(), size, if row.status == Status::Same { p.text } else { fg })
                         .font_weight(if is_dir { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }),
                 );
+                if issue
+                    && (self.single.is_some()
+                        || item.stamp.issue.is_some()
+                        || row.detail.starts_with(side.label()))
+                {
+                    let message = item.stamp.issue.as_ref().unwrap_or(&row.detail);
+                    return line.child(title).child(
+                        h().id("read-error")
+                            .gap(px(4.))
+                            .child(icon("circle-alert", 14., p.red))
+                            .child(cut(format!("无法读取 · {message}"), 12., p.red))
+                            .w(px(if narrow { 160. } else { 230. }))
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(row) = s.folders.cmp.as_ref().and_then(|c| c.rows.get(index)) {
+                                    s.show(Dialog::Details(row.path.clone(), vec![row.detail.clone()]), cx);
+                                }
+                            })),
+                    );
+                }
                 let mut time = format_time(item.stamp.modified);
                 if narrow {
                     time.truncate(time.len().min(10));
@@ -1049,6 +1148,9 @@ impl Tab {
                     );
             } else {
                 line = line.when(!selected, |b| b.bg(p.bg));
+                if issue {
+                    line = line.child(cut(row.detail.clone(), 12., p.red));
+                }
             }
             line
         };
@@ -1065,26 +1167,39 @@ impl Tab {
             .border_b_1()
             .border_color(if selected { p.line } else { p.subtle })
             .hover(move |s| s.bg(if selected { p.active } else { p.subtle }))
-            .child(cell(Side::Left))
-            .child(
-                h().id("row-state")
-                    .w(px(MIDDLE))
-                    .flex_shrink_0()
-                    .h_full()
-                    .justify_center()
-                    .bg(if selected { p.active } else { bg })
-                    .border_x_1()
-                    .border_color(p.line)
-                    .cursor_pointer()
-                    .child(strong(status, 12., center_color))
-                    .on_click(cx.listener(move |s, e, w, cx| s.activate_row(pos, s.side, e, w, cx))),
-            )
-            .child(cell(Side::Right))
+            .child(cell(self.single.unwrap_or(Side::Left)))
+            .when(self.single.is_none(), |line| {
+                line.child(
+                    h().id("row-state")
+                        .w(px(MIDDLE))
+                        .flex_shrink_0()
+                        .h_full()
+                        .justify_center()
+                        .bg(if selected { p.active } else { bg })
+                        .border_x_1()
+                        .border_color(p.line)
+                        .cursor_pointer()
+                        .child(strong(status, 12., center_color))
+                        .on_click(cx.listener(move |s, e, w, cx| {
+                            if issue {
+                                if let Some(row) = s.folders.cmp.as_ref().and_then(|c| c.rows.get(index)) {
+                                    s.show(Dialog::Details(row.path.clone(), vec![row.detail.clone()]), cx);
+                                }
+                            } else {
+                                s.activate_row(pos, s.side, e, w, cx);
+                            }
+                        })),
+                )
+                .child(cell(Side::Right))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                    s.side =
-                        if e.position.x < w.viewport_size().width / 2. { Side::Left } else { Side::Right };
+                    s.side = s.single.unwrap_or(if e.position.x < w.viewport_size().width / 2. {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    });
                     if !s.folders.selected.contains(&index) {
                         s.folders.select(pos, false, false);
                     }
@@ -1093,10 +1208,70 @@ impl Tab {
             )
     }
 
-    pub(super) fn folder_view(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
+    // 只为前后两屏能看到的行记录坐标，大目录展开时也不用为几万行逐一播放动画。
+    fn animate_fold(&mut self, anchor: Option<usize>, cx: &mut Context<Self>) {
+        self.motion.stop();
+        let f = &mut self.folders;
+        let old = std::mem::take(&mut f.visible);
+        f.rebuild(&value(&self.search, cx));
+        if let Some(pos) = anchor.and_then(|i| f.visible.iter().position(|v| *v == i)) {
+            f.select(pos, false, false);
+        }
+        cx.notify();
+        if old == f.visible || cx.reduce_motion() {
+            return;
+        }
+        let scroll = self.scroll.0.borrow();
+        let view = f32::from(scroll.base_handle.bounds().size.height);
+        if view <= 0. {
+            return;
+        }
+        let height = (self.shared.settings.borrow().font_size as f32 + 16.).max(30.);
+        let start = f32::from(scroll.base_handle.offset().y);
+        let end = start.max((view - height * f.visible.len() as f32).min(0.));
+        let visible = |items: &[usize], offset: f32| {
+            let first = (-offset / height).floor() as usize;
+            let count = (view / height).ceil() as usize + 1;
+            items
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(count)
+                .map(|(n, &index)| (index, offset + n as f32 * height))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = visible(&old, start);
+        let after = visible(&f.visible, end);
+        let mut rows = Vec::new();
+        let expanding = old.len() < f.visible.len();
+        let slide = (height * 1.6).min(54.);
+        for (&index, &from) in &before {
+            if !after.contains_key(&index) {
+                rows.push(FoldRow {
+                    index,
+                    from,
+                    to: from + if expanding { slide } else { -slide },
+                    fade: -1,
+                });
+            }
+        }
+        for (&index, &to) in &after {
+            if !before.contains_key(&index) {
+                rows.push(FoldRow { index, from: to + if expanding { -slide } else { slide }, to, fade: 1 });
+            }
+        }
+        for (&index, &to) in &after {
+            if let Some(&from) = before.get(&index) {
+                rows.push(FoldRow { index, from, to, fade: 0 });
+            }
+        }
+        f.fold = Some(Fold { start: Instant::now(), rows });
+    }
+
+    pub(super) fn folder_view(&mut self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
         let narrow = w.viewport_size().width < px(1150.);
         let mut root = v().flex_1().size_full().overflow_hidden().bg(p.panel);
-        if self.folders.cmp.is_none() {
+        if self.folders.cmp.is_none() || self.single.is_none() && self.issues.iter().any(Option::is_some) {
             let mut row = h().flex_1().items_stretch().min_h_0();
             for side in Side::BOTH {
                 let left = side == Side::Left;
@@ -1127,7 +1302,9 @@ impl Tab {
                             p.text,
                         ))
                         .child(text(
-                            if shown {
+                            if self.issues[side.index()].is_some() {
+                                "请检查访问权限或更换位置"
+                            } else if shown {
                                 "已选择，准备比较"
                             } else {
                                 "也可以拖入文件夹，或使用远端连接"
@@ -1177,19 +1354,49 @@ impl Tab {
                 p,
             ));
         }
+        if let Some(fold) = &self.folders.fold {
+            let t = (fold.start.elapsed().as_secs_f32() / 0.185).min(1.);
+            if t < 1. {
+                w.request_animation_frame();
+                let eased = 1. - (1. - t).powi(3);
+                let mut layer = v().flex_1().relative().overflow_hidden();
+                for row in &fold.rows {
+                    let opacity = match row.fade {
+                        1 => t,
+                        -1 => 1. - t,
+                        _ => 1.,
+                    };
+                    layer = layer.child(
+                        self.folder_row(row.index, 0, p, narrow, cx)
+                            .absolute()
+                            .top(px(row.from + (row.to - row.from) * eased))
+                            .opacity(opacity),
+                    );
+                }
+                // 过渡中的旧行只用于绘制，避免按旧下标误操作新列表。
+                return root.child(layer.child(div().absolute().inset_0().occlude()));
+            }
+            self.folders.fold = None;
+        }
         let list = uniform_list(
             "folder-list",
             self.folders.visible.len(),
             cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                 range
                     .filter(|&i| i < s.folders.visible.len())
-                    .map(|i| s.folder_row(i, p, narrow, cx))
+                    .map(|i| s.folder_row(s.folders.visible[i], i, p, narrow, cx))
                     .collect()
             }),
         )
         .track_scroll(&self.scroll)
         .size_full();
-        root.child(v().relative().flex_1().child(list).child(Scrollbar::vertical(&self.scroll)))
+        root.child(
+            v().relative()
+                .flex_1()
+                .child(list)
+                .child(self.motion.list(&self.scroll, cx))
+                .child(Scrollbar::vertical(&self.scroll)),
+        )
     }
 }
 
@@ -1332,6 +1539,7 @@ impl Tab {
                     .border_color(p.line)
                     .rounded(px(6.))
                     .child(list)
+                    .child(self.preview_motion.list(&self.preview_scroll, cx))
                     .child(Scrollbar::vertical(&self.preview_scroll)),
             )
             .child(text(
@@ -1400,6 +1608,7 @@ impl Tab {
                         .flex_shrink_0()
                         .relative()
                         .child(list)
+                        .child(self.preview_motion.list(&self.preview_scroll, cx))
                         .child(Scrollbar::vertical(&self.preview_scroll)),
                 ),
             h().gap(px(9.)).child(self.cancel("取消", p, cx)).child(
@@ -1483,6 +1692,10 @@ impl Tab {
         }
         let Some(cmp) = &self.folders.cmp else { return };
         let idx = *self.folders.selected.first().unwrap();
+        if cmp.rows[idx].status == Status::Error {
+            self.fail("无法访问的项目不能重命名", cx);
+            return;
+        }
         let Some(item) = cmp.rows[idx].item(self.side) else {
             self.fail("这一侧没有文件", cx);
             return;
@@ -1535,7 +1748,9 @@ impl Tab {
     pub(super) fn folder_menu(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let side = self.side;
         let mut body = v().flex_shrink_0().gap(px(10.));
-        let editing = self.mode != Mode::FolderMerge;
+        let editing = self.mode != Mode::FolderMerge
+            && self.single.is_none()
+            && self.issues.iter().all(Option::is_none);
         if editing {
             body = body.child(strong("同步方式", 14., p.text));
             let mut index = 0usize;
@@ -1691,6 +1906,45 @@ impl Tab {
 }
 
 impl Tab {
+    // 单侧预览只读文件清单。用户实际打开文件时才发现的错误，也要回填到原来的行。
+    pub(in crate::ui) fn mark_unreadable(&mut self, path: &str, reason: &str, cx: &mut Context<Self>) {
+        if self.working() || self.modal.is_some() || self.folders.merge.is_some() {
+            return;
+        }
+        let Some(cmp) = &mut self.folders.cmp else {
+            return;
+        };
+        let mut found = Vec::new();
+        for side in Side::BOTH {
+            let store = &cmp.stores[side.index()];
+            if store.location.is_empty() || !path.starts_with(&store.location) {
+                continue;
+            }
+            if let Some(index) = cmp.rows.iter().position(|row| {
+                row.item(side).is_some_and(|item| {
+                    item.stamp.file()
+                        && (store.location.contains("://") || leaf(&item.path) == leaf(path))
+                        && store.path(&item.path) == path
+                })
+            }) {
+                found.push((index, side));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let cmp = Arc::make_mut(cmp);
+        for (index, side) in found {
+            let row = &mut cmp.rows[index];
+            row.status = Status::Error;
+            row.detail = format!("{side}无法读取 · {reason}");
+        }
+        cmp.summarize();
+        self.folders.receipt = None;
+        self.folders.rebuild(&value(&self.search, cx));
+        self.info(self.folders.summary(), cx);
+    }
+
     pub(in crate::ui) fn mark_written(&mut self, file: &bucolic::storage::FileRef) {
         if !matches!(self.mode, Mode::Folders | Mode::Sync) {
             return;

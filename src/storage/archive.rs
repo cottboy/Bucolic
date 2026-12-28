@@ -423,6 +423,7 @@ pub fn pack_zip(path: &Path, store: &Store, contents: &BTreeMap<String, Stamp>) 
     let mut zip = ZipWriter::new(&mut tmp);
     for (key, stamp) in contents {
         validate_key(key)?;
+        ensure!(stamp.issue.is_none(), "无法完整打包「{key}」，请先确认访问权限");
         if stamp.kind == Kind::Link {
             continue;
         }

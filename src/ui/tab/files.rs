@@ -14,12 +14,13 @@ use gpui::component::{
 };
 
 mod actions;
+mod binary;
+pub(super) use binary::Panel;
 mod display;
 mod live;
 mod viewer;
 
 pub(super) enum EditData {
-    Hex(Side, usize, Field),
     Cell(Side, usize, usize, Field),
     Replace(Field, Field, bool, bool),
     Table(Field, Field, Field, bool, bool),
@@ -33,6 +34,7 @@ pub(super) struct SaveAs {
 
 pub(super) struct FileUi {
     pub loaded: Option<Loaded>,
+    binary: binary::BinaryUi,
     editors: [Entity<EditorState>; 3],
     dirty: [bool; 3],
     pub(super) editing: bool,
@@ -89,6 +91,7 @@ impl FileUi {
         Self {
             horizontal,
             loaded: None,
+            binary: binary::BinaryUi::new(w, cx),
             live: live::Live::new(),
             editors,
             dirty: [false; 3],
@@ -109,7 +112,7 @@ impl FileUi {
         }
     }
     pub fn dirty(&self, _: &App) -> bool {
-        self.dirty.iter().any(|v| *v)
+        self.dirty.iter().any(|v| *v) || self.binary.cursor.pending()
     }
     fn data(&self) -> Option<&Data> {
         self.loaded.as_ref().map(|l| &l.data)
@@ -148,13 +151,6 @@ impl FileUi {
                 .enumerate()
                 .filter_map(|(i, r)| (!only || r.hunk.is_some()).then_some(i))
                 .collect(),
-            Some(Data::Hex(h)) => {
-                if only {
-                    h.different.clone()
-                } else {
-                    (0..h.len()).collect()
-                }
-            }
             Some(Data::Table(t)) => t
                 .rows
                 .iter()
@@ -171,7 +167,7 @@ impl FileUi {
     fn changed(&self, i: usize) -> bool {
         match self.data() {
             Some(Data::Text(t)) => t.diff.rows[i].hunk.is_some(),
-            Some(Data::Hex(h)) => h.different.binary_search(&i).is_ok(),
+            Some(Data::Hex(_)) => false,
             Some(Data::Table(t)) => !t.rows[i].changed.is_empty(),
             Some(Data::Properties(props)) => props[i].different(),
             _ => false,
@@ -208,15 +204,19 @@ impl FileUi {
         self.pair()?.diff.rows.get(self.cursor?)?.hunk
     }
     fn picture_data(p: &Pictures) -> Vec<Arc<RenderImage>> {
-        [&p.images[0], &p.images[1], &p.result]
-            .map(|img| {
-                let mut frame = (**img).clone();
-                for px in frame.as_chunks_mut::<4>().0 {
-                    px.swap(0, 2);
-                }
-                Arc::new(RenderImage::new([image::Frame::new(frame)]))
-            })
-            .to_vec()
+        let render = |image: &image::RgbaImage| {
+            let mut frame = image.clone();
+            for px in frame.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            Arc::new(RenderImage::new([image::Frame::new(frame)]))
+        };
+        if p.single.is_some() {
+            let image = render(&p.result);
+            vec![image; 3]
+        } else {
+            vec![render(&p.images[0]), render(&p.images[1]), render(&p.result)]
+        }
     }
 }
 
@@ -233,7 +233,10 @@ impl Tab {
         let f = &mut self.file;
         f.live.invalidate();
         self.mode = loaded.mode;
-        f.editing = self.mode == Mode::Edit;
+        f.editing = self.mode == Mode::Edit || self.single.is_some() && matches!(loaded.data, Data::Text(_));
+        if self.single.is_some() {
+            f.clear_marks(cx);
+        }
         f.dirty = [false; 3];
         f.only_diff = false;
         f.pictures.clear();
@@ -241,6 +244,8 @@ impl Tab {
         f.zoom = 0.;
         f.col = 0;
         f.marked.clear();
+        f.binary.cursor = Default::default();
+        f.binary.panel = None;
         f.original_merge = None;
         f.conflicts = 0;
         if let Data::Text(t) = &loaded.data {
@@ -250,7 +255,7 @@ impl Tab {
                 f.set_editor(i, t.docs[i].text.to_string(), w, cx);
             }
             f.choices = vec![Choice::Left; t.diff.hunks.len()];
-            if self.mode == Mode::Merge {
+            if self.mode == Mode::Merge && self.single.is_none() {
                 let (out, n) = if let Some(base) = &t.base {
                     text::auto_merge(&base.text, &t.docs[0].text, &t.docs[1].text)
                 } else {
@@ -277,8 +282,8 @@ impl Tab {
         self.scroll = UniformListScrollHandle::new();
         if let Some((side, line, col)) = self.jump.take() {
             self.side = side;
-            if self.mode == Mode::Edit {
-                f.editors[0].update(cx, |e, cx| {
+            if f.editing {
+                f.editors[side.index()].update(cx, |e, cx| {
                     e.set_cursor_position(
                         gpui::component::input::Position::new(line as u32, col as u32),
                         w,
@@ -294,7 +299,34 @@ impl Tab {
                 self.scroll.scroll_to_item(pos, ScrollStrategy::Center);
             }
         }
-        self.info(self.file.summary(), cx);
+        if let Some(side) = self.single {
+            if f.editing {
+                f.editors[side.index()].update(cx, |e, cx| e.focus(w, cx));
+            }
+            self.info(self.single_summary(side), cx);
+        } else {
+            self.info(self.file.summary(), cx);
+        }
+    }
+
+    fn single_summary(&self, side: Side) -> String {
+        let size = self
+            .file
+            .loaded
+            .as_ref()
+            .and_then(|f| f.sources[side.index()].stamp.as_ref())
+            .map(|v| format_size(v.size))
+            .unwrap_or_default();
+        let extra = match self.file.data() {
+            Some(Data::Image(pic)) => pic.description(),
+            Some(Data::Text(t)) => {
+                format!("{} 行 · {}", t.docs[side.index()].count(), t.docs[side.index()].codec.label())
+            }
+            Some(Data::Table(t)) => format!("{} 行 · {} 列", t.rows.len(), t.columns.len()),
+            Some(Data::Hex(_)) => "点击字节或右侧文字即可编辑".into(),
+            _ => "单栏查看".into(),
+        };
+        format!("{side} · {size} · {extra}")
     }
 
     pub(super) fn recompare_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -332,6 +364,14 @@ impl Tab {
     }
 
     pub(super) fn file_next(&mut self, prev: bool, search: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.file.data(), Some(Data::Hex(_))) {
+            if search {
+                self.hex_find(prev, cx);
+            } else {
+                self.hex_difference(prev, cx);
+            }
+            return;
+        }
         let f = &mut self.file;
         let total = f.rows.len();
         if total == 0 {
@@ -403,9 +443,6 @@ impl Tab {
                         v[idx].key.to_lowercase().contains(&query)
                             || v[idx].values.iter().flatten().any(|v| v.to_lowercase().contains(&query))
                     }
-                    Some(Data::Hex(h)) => {
-                        Side::BOTH.iter().any(|s| hex_text(h.row(*s, idx)).to_lowercase().contains(&query))
-                    }
                     Some(Data::Table(t)) => (0..t.columns.len()).any(|c| {
                         Side::BOTH
                             .iter()
@@ -460,6 +497,10 @@ impl Tab {
     }
 
     pub(super) fn file_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.file.data(), Some(Data::Hex(_))) {
+            self.hex_key(k, w, cx);
+            return;
+        }
         let ctrl = k.modifiers.control || k.modifiers.platform;
         match (ctrl, k.key.as_str()) {
             (false, "up" | "down") if !self.file.rows.is_empty() => {
@@ -552,24 +593,31 @@ impl Tab {
             }
             return v().flex_1().child(panes);
         };
+        if let Data::Hex(_) = data {
+            return self.hex_view(p, w, cx);
+        }
         let mut root = v().flex_1().bg(p.panel).overflow_hidden().child(self.file_toolbar(p, w, cx));
         if let Data::Image(pic) = data {
             return root.child(self.picture_view(pic, p, w, cx));
         }
         if self.file.editing || self.mode == Mode::Edit {
-            if self.mode == Mode::Text {
+            if self.mode == Mode::Text || self.single.is_some() {
                 root = root.child(self.file_columns(p, cx));
             }
             let mut editors = h().flex_1().min_h_0().items_stretch();
             for side in Side::BOTH {
-                if side == Side::Right && self.mode == Mode::Edit {
-                    break;
+                if self.single.is_some_and(|active| side != active)
+                    || self.mode == Mode::Edit && side == Side::Right
+                {
+                    continue;
                 }
-                if side == Side::Right {
+                if side == Side::Right && self.single.is_none() {
                     editors = editors.child(div().w_px().bg(p.line));
                 }
                 editors = editors.child(
                     v().id(("editor-pane", side.index()))
+                        .relative()
+                        .child(self.motion.editor(&self.file.editors[side.index()], cx))
                         .flex_1()
                         .on_hover(cx.listener(move |s, over: &bool, _, _| {
                             if *over {
@@ -599,7 +647,11 @@ impl Tab {
         let content = if self.file.rows.is_empty() {
             empty("circle-check", "没有要显示的差异", "可切换到全部内容查看。", p)
         } else {
-            v().relative().flex_1().child(list).child(Scrollbar::vertical(&self.scroll))
+            v().relative()
+                .flex_1()
+                .child(list)
+                .child(self.motion.list(&self.scroll, cx))
+                .child(Scrollbar::vertical(&self.scroll))
         };
         root = root.child(content);
         let cols = self.file.last_column() + 1;
@@ -630,7 +682,7 @@ impl Tab {
                     .child(text(format!("第 {} / {cols} 列", self.file.col + 1), 12., p.muted)),
             );
         }
-        if self.mode == Mode::Merge {
+        if self.mode == Mode::Merge && self.single.is_none() {
             root = root.child(self.output_view(p, w, cx));
         }
         root

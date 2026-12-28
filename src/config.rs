@@ -278,6 +278,14 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn single_side(&self) -> Option<crate::model::Side> {
+        let [l, r] = self.paths.each_ref().map(|s| !s.is_empty());
+        match (l, r) {
+            (true, false) => Some(crate::model::Side::Left),
+            (false, true) => Some(crate::model::Side::Right),
+            _ => None,
+        }
+    }
     pub fn same_setup(&self, other: &Self) -> bool {
         self.mode == other.mode
             && self.paths == other.paths

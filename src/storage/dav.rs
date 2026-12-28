@@ -1,7 +1,7 @@
 use super::{Backend, Listing, Reader};
 use crate::{
     config::Profile,
-    model::{Kind, Stamp, combine, parent, validate_name},
+    model::{Kind, Stamp, combine, parent},
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
@@ -96,7 +96,6 @@ fn segments(url: &Url) -> Result<Vec<String>> {
         .filter(|s| !s.is_empty())
         .map(|s| {
             let name = percent_encoding::percent_decode_str(s).decode_utf8()?.into_owned();
-            validate_name(&name)?;
             Ok(name)
         })
         .collect()
@@ -229,7 +228,12 @@ impl Dav {
                 "远端返回了当前目录之外的路径"
             );
             let name = parts.last().context("缺少文件名")?;
-            ensure!(list.insert(name.clone(), item.stamp()?).is_none(), "远端返回了重名文件 {name}");
+            let stamp = item
+                .stamp()
+                .unwrap_or_else(|e| Stamp::unavailable(item.href.ends_with('/'), format!("{e:#}")));
+            if list.insert(name.clone(), stamp).is_some() {
+                list.insert(name.clone(), Stamp::unavailable(false, "远端返回了重名文件"));
+            }
         }
         ensure!(own.is_some() || children && !list.is_empty(), "未收到请求位置的信息，无法确认目录内容");
         Ok(Some((own, list)))

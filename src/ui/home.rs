@@ -22,7 +22,6 @@ impl Shell {
     pub(super) fn sidebar(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
         let narrow = w.viewport_size().width < px(1120.);
         let width = if narrow { 190. } else { 226. };
-        let settings = self.shared.settings.borrow();
         let nav = |page: Page, name: &'static str, label: &'static str| {
             let selected = self.page == page;
             let color = if selected { p.accent } else { p.muted };
@@ -43,26 +42,6 @@ impl Shell {
                 }))
                 .on_click(cx.listener(move |s, _, w, cx| s.page(page, w, cx)))
         };
-        let mut recent = v().id("sidebar-recent").flex_1().overflow_y_scroll().gap(px(3.));
-        if settings.recent.is_empty() {
-            recent = recent.child(text("打开文件后会显示在这里", 12., p.faint).px(px(13.)).mt(px(3.)));
-        }
-        for (index, session) in settings.recent.iter().take(9).enumerate() {
-            let session = session.clone();
-            recent = recent.child(
-                h().id(("quick", index))
-                    .px(px(12.))
-                    .h(px(34.))
-                    .flex_shrink_0()
-                    .gap(px(9.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.hover))
-                    .child(icon(icon_name(session.mode), 14., p.faint))
-                    .child(cut(session.label(), 12.5, p.muted).flex_1())
-                    .on_click(cx.listener(move |s, _, w, cx| s.open(session.clone(), true, w, cx))),
-            );
-        }
         v().w(px(width))
             .h_full()
             .flex_shrink_0()
@@ -82,9 +61,7 @@ impl Shell {
             .child(nav(Page::Remote, "cloud", "远端连接"))
             .child(nav(Page::Favorites, "star", "收藏会话"))
             .child(nav(Page::Recent, "clock", "最近打开"))
-            .child(div().h_px().bg(p.line).mx(px(10.)).my(px(14.)))
-            .child(strong("最近会话", 12., p.faint).px(px(12.)).mb(px(4.)))
-            .child(recent)
+            .child(flex())
             .child(rule(p).mb(px(7.)))
             .child(nav(Page::Backups, "archive-restore", "本地备份"))
             .child(nav(Page::Help, "circle-question-mark", "使用指南"))
@@ -104,7 +81,7 @@ impl Shell {
             .gap(px(6.))
             .flex_1()
             .child(strong("新建会话", if narrow { 25. } else { 28. }, p.text))
-            .child(text("选择一种比较方式，或将两个文件、文件夹拖到这里", 13.5, p.muted));
+            .child(text("拖入一个文件或文件夹直接打开，拖入两个进行比较", 13.5, p.muted));
         main = main.child(
             h().gap(px(9.))
                 .child(title)
@@ -316,7 +293,7 @@ impl Shell {
         for (title, desc) in [
             (
                 "快速比较",
-                "直接把两个文件或两个文件夹拖进窗口。也可以新建会话，分别选择左侧与右侧，再按“开始比较”。双击目录可展开，双击文件可以查看具体差异。",
+                "拖入一个文件或文件夹即可单独打开，补选另一侧就能比较。双击文件夹可展开或收起，双击文件查看内容。遇到无法访问的项目，点击红色提示查看原因，其他项目仍可操作。",
             ),
             (
                 "只传一个文件",
@@ -328,7 +305,7 @@ impl Shell {
             ),
             (
                 "连接远端",
-                "先在“远端连接”里保存服务器。比较时点击地址旁的云朵，或者填写 @连接名/子目录。首次会读取目录，再次查看可以复用列表。刷新会强制重读。电脑上的映射盘和共享路径也能直接使用。",
+                "先在“远端连接”里保存服务器。比较时点击地址旁的云朵，或者填写 @连接名/子目录。列表默认保留 120 秒。按 F5 或点“强制刷新”立即重读。设置中把保留时间改为 0 可停用列表缓存。",
             ),
             (
                 "合并两份修改",
@@ -347,8 +324,12 @@ impl Shell {
                 "表格用 F7 / F8 跳到差异单元格。更多操作里可以只复制当前格。另存 XLSX 会写出各工作表的文字，不含原来的公式和格式。图片可用 Ctrl 加滚轮缩放，按住左键拖动，悬停查看颜色。",
             ),
             (
+                "二进制编辑",
+                "点左边的字节或右边的文字直接输入。按 Tab 切换区域，按 Insert 切换覆盖与插入。可以拖动跨行选择，也可以用 Ctrl + G 跳到指定位置。Ctrl + H 可以按字节或文字查找替换，Ctrl + Z 撤销。改动在保存后写入文件。",
+            ),
+            (
                 "键盘操作",
-                "Ctrl + N  回到主页　　Ctrl + T  新建文件夹比较　　Ctrl + Tab  切换标签　　Ctrl + W  关闭标签\nF5  重新比较　　F7 / F8  上一处 / 下一处差异　　Ctrl + F  查找　　Ctrl + S  保存　　Esc  关闭弹窗",
+                "Ctrl + N  回到主页　　Ctrl + T  新建文件夹比较　　Ctrl + Tab  切换标签　　Ctrl + W  关闭标签\nF5  强制刷新　　F7 / F8  上一处 / 下一处差异　　Ctrl + F  查找　　Ctrl + S  保存　　Esc  关闭弹窗",
             ),
             (
                 "关于 Bucolic",

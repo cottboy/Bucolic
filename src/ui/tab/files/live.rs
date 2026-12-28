@@ -105,9 +105,26 @@ impl Live {
     }
 }
 
+impl FileUi {
+    pub(super) fn clear_marks(&mut self, cx: &mut App) {
+        for i in 0..2 {
+            if let Some(handle) = self.live.lines[i].take() {
+                handle.dispose(cx);
+            }
+            if let Some(handle) = self.live.ruler[i].take() {
+                handle.dispose(cx);
+            }
+            if let Some(handle) = &self.live.parts[i] {
+                handle.set(Vec::new(), cx);
+            }
+            self.editors[i].update(cx, |e, cx| e.set_spacer_provider(None, cx));
+        }
+    }
+}
+
 impl Tab {
     pub(in crate::ui::tab) fn align_wrapped(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.file.editing || self.mode != Mode::Text || self.file.live.pending {
+        if self.single.is_some() || !self.file.editing || self.mode != Mode::Text || self.file.live.pending {
             return;
         }
         let current = [0, 1].map(|i| self.file.editors[i].read(cx).display_map().version());
@@ -126,7 +143,7 @@ impl Tab {
             self.file.conflicts =
                 self.file.editor_text(2, cx).lines().filter(|l| l.starts_with("<<<<<<< ")).count();
         }
-        if self.mode != Mode::Text || !self.file.editing || index >= 2 {
+        if self.single.is_some() || self.mode != Mode::Text || !self.file.editing || index >= 2 {
             return;
         }
         let live = &mut self.file.live;
@@ -182,7 +199,7 @@ impl Tab {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mode != Mode::Text || !self.file.editing || i > 1 {
+        if self.single.is_some() || self.mode != Mode::Text || !self.file.editing || i > 1 {
             return;
         }
         let state = editor.read(cx);
@@ -225,7 +242,7 @@ impl Tab {
     }
 
     pub(in crate::ui::tab) fn mark_editors(&mut self, cx: &mut Context<Self>) {
-        if !self.file.editing || self.mode != Mode::Text {
+        if self.single.is_some() || !self.file.editing || self.mode != Mode::Text {
             return;
         }
         let p = self.shared.palette();

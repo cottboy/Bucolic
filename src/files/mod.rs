@@ -12,10 +12,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use picture::Pictures;
 use quick_xml::{Reader, events::Event};
-use std::{
-    io::{Cursor, Read},
-    sync::Arc,
-};
+use std::io::{Cursor, Read};
 use table::{Book, Grid};
 
 #[derive(Clone, Default)]
@@ -49,95 +46,8 @@ impl TextPair {
     }
 }
 
-#[derive(Clone)]
-struct ByteChange {
-    side: Side,
-    at: usize,
-    before: Vec<u8>,
-    after: Vec<u8>,
-}
-
-#[derive(Clone)]
-pub struct HexPair {
-    pub bytes: [Arc<Vec<u8>>; 2],
-    pub different: Vec<usize>,
-    undo: Vec<ByteChange>,
-    redo: Vec<ByteChange>,
-}
-
-impl HexPair {
-    pub fn new(bytes: [Vec<u8>; 2]) -> Self {
-        let mut pair = Self { bytes: bytes.map(Arc::new), different: vec![], undo: vec![], redo: vec![] };
-        pair.refresh();
-        pair
-    }
-    pub fn row(&self, side: Side, index: usize) -> &[u8] {
-        let bytes = &self.bytes[side.index()];
-        let start = (index * 16).min(bytes.len());
-        &bytes[start..(start + 16).min(bytes.len())]
-    }
-    pub fn len(&self) -> usize {
-        self.bytes[0].len().max(self.bytes[1].len()).div_ceil(16)
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    pub fn refresh(&mut self) {
-        self.different =
-            (0..self.len()).filter(|&i| self.row(Side::Left, i) != self.row(Side::Right, i)).collect();
-    }
-    pub fn edit(&mut self, side: Side, index: usize, data: &[u8]) -> Result<()> {
-        ensure!(data.len() <= 16, "每行最多 16 字节");
-        let bytes = Arc::make_mut(&mut self.bytes[side.index()]);
-        let start = index.checked_mul(16).context("位置超出范围")?;
-        ensure!(start <= bytes.len(), "两行之间还有缺失的数据，请先复制前面的内容");
-        let end = (start + 16).min(bytes.len());
-        let before = bytes.splice(start..end, data.iter().copied()).collect();
-        if self.undo.len() == 500 {
-            self.undo.remove(0);
-        }
-        self.undo.push(ByteChange { side, at: start, before, after: data.to_vec() });
-        self.redo.clear();
-        self.refresh();
-        Ok(())
-    }
-    pub fn history(&mut self, redo: bool) -> Result<Side> {
-        let stack = if redo { &mut self.redo } else { &mut self.undo };
-        let delta = stack.pop().context("没有可恢复的修改")?;
-        let side = delta.side;
-        let bytes = Arc::make_mut(&mut self.bytes[side.index()]);
-        let (old, new) = if redo { (&delta.before, &delta.after) } else { (&delta.after, &delta.before) };
-        bytes.splice(delta.at..delta.at + old.len(), new.iter().copied());
-        if redo {
-            self.undo.push(delta);
-        } else {
-            self.redo.push(delta);
-        }
-        self.refresh();
-        Ok(side)
-    }
-    pub fn find(&self, side: Side, needle: &[u8], from: usize) -> Option<usize> {
-        if needle.is_empty() {
-            return None;
-        }
-        let data = &self.bytes[side.index()];
-        data.get(from..)
-            .and_then(|s| s.windows(needle.len()).position(|v| v == needle).map(|n| n + from))
-            .or_else(|| data.windows(needle.len()).position(|v| v == needle))
-    }
-}
-
-pub fn hex_text(data: &[u8]) -> String {
-    data.iter().map(|v| format!("{v:02X}")).collect::<Vec<_>>().join(" ")
-}
-pub fn parse_hex(s: &str) -> Result<Vec<u8>> {
-    let digits = s.split_whitespace().collect::<String>();
-    ensure!(
-        digits.len().is_multiple_of(2) && digits.bytes().all(|b| b.is_ascii_hexdigit()),
-        "请每两位填写一个字节，例如 48 65 6C 6C 6F"
-    );
-    (0..digits.len()).step_by(2).map(|i| Ok(u8::from_str_radix(&digits[i..i + 2], 16)?)).collect()
-}
+mod binary;
+pub use binary::{HexPair, hex_text, parse_hex};
 
 #[derive(Clone)]
 pub enum Data {
@@ -155,8 +65,37 @@ pub struct Loaded {
     pub mode: Mode,
 }
 
+/// 每侧只读取一次。把出错的一侧留空，另一侧直接复用已读的数据。
+fn usable<T>(results: [Result<T>; 2], issues: &mut [Option<String>; 2], blank: impl Fn() -> T) -> [T; 2] {
+    let [left, right] = results;
+    let mut resolve = |i: usize, result: Result<T>| {
+        result.unwrap_or_else(|e| {
+            issues[i].get_or_insert_with(|| format!("{e:#}"));
+            blank()
+        })
+    };
+    [resolve(0, left), resolve(1, right)]
+}
+
 impl Loaded {
     pub fn open(hub: &Hub, session: &Session, settings: &Settings, job: &Job) -> Result<Self> {
+        let (loaded, issues) = Self::preview(hub, session, settings, job)?;
+        for (side, issue) in Side::BOTH.into_iter().zip(issues) {
+            if let Some(issue) = issue {
+                bail!("无法读取{side} · {issue}");
+            }
+        }
+        loaded.context("请选择文件")
+    }
+
+    pub fn preview(
+        hub: &Hub,
+        session: &Session,
+        settings: &Settings,
+        job: &Job,
+    ) -> Result<(Option<Self>, [Option<String>; 2])> {
+        let mut issues = [None, None];
+        let mut current = session.clone();
         let mode = session.mode;
         let paths = &session.paths;
         job.start(0, "正在读取文件");
@@ -164,7 +103,7 @@ impl Loaded {
             let path = &paths[side.index()];
             if mode == Mode::Edit && side == Side::Right
                 || mode == Mode::Registry && info::live_registry(path)
-                || path.is_empty() && matches!(mode, Mode::Text | Mode::Edit | Mode::Merge)
+                || path.is_empty()
             {
                 return Ok((Source::default(), vec![]));
             }
@@ -176,7 +115,7 @@ impl Loaded {
             }
             let limit = match mode {
                 Mode::Text | Mode::Merge | Mode::Edit => MAX_TEXT,
-                Mode::Hex => 256 * 1024 * 1024,
+                Mode::Hex => binary::MAX_BINARY as u64,
                 _ => 384 * 1024 * 1024,
             };
             ensure!(
@@ -191,16 +130,33 @@ impl Loaded {
             Ok((Source { file: Some(file), stamp: Some(stamp), converted: false }, data))
         };
         let (a, b) = rayon::join(|| read(Side::Left), || read(Side::Right));
-        let ((left, l), (right, r)) = (a.context("无法读取左侧")?, b.context("无法读取右侧")?);
+        let [(left, l), (right, r)] = usable([a, b], &mut issues, Default::default);
         let mut sources = [left, right];
         job.check()?;
+        for (path, issue) in current.paths.iter_mut().zip(&issues) {
+            if issue.is_some() {
+                path.clear();
+            }
+        }
+        let paths = &current.paths;
+        if paths.iter().all(String::is_empty) {
+            return Ok((None, issues));
+        }
         job.start(0, "正在分析内容");
+        let single = current.single_side();
         let data = match mode {
             Mode::Text | Mode::Merge | Mode::Edit => {
                 if mode == Mode::Text
                     && [&l, &r].iter().any(|bytes| bytes.starts_with(b"MZ") || bytes.starts_with(b"\x89PNG"))
                 {
-                    return Ok(Self { sources, data: Data::Hex(HexPair::new([l, r])), mode: Mode::Hex });
+                    return Ok((
+                        Some(Self {
+                            sources,
+                            data: Data::Hex(HexPair::open([l, r], single)),
+                            mode: Mode::Hex,
+                        }),
+                        issues,
+                    ));
                 }
                 let docs = [
                     document(&paths[0], &l, &session.options.text),
@@ -211,61 +167,90 @@ impl Loaded {
                     && [&l, &r].iter().any(|v| v.contains(&0))
                     && paths.iter().all(|v| !converted(&extension(v)))
                 {
-                    return Ok(Self { sources, data: Data::Hex(HexPair::new([l, r])), mode: Mode::Hex });
+                    return Ok((
+                        Some(Self {
+                            sources,
+                            data: Data::Hex(HexPair::open([l, r], single)),
+                            mode: Mode::Hex,
+                        }),
+                        issues,
+                    ));
                 }
-                let [a, b] = docs;
-                let (left, c0) = a?;
-                let (mut right, c1) = b?;
+                let [(left, c0), (mut right, c1)] = usable(docs, &mut issues, || (Document::new(""), false));
+                let paired = single.is_none() && issues.iter().all(Option::is_none);
                 sources[0].converted = c0;
                 sources[1].converted = c1;
-                if matches!(extension(&paths[1]).as_str(), "patch" | "diff") && !left.text.is_empty() {
+                if paired
+                    && matches!(extension(&paths[1]).as_str(), "patch" | "diff")
+                    && !left.text.is_empty()
+                {
                     right = left.with_text(text::apply_patch(&left.text, &right.text)?);
                     sources[1].converted = true;
                 }
-                let base = if mode == Mode::Merge && !session.base.is_empty() {
+                let base = if mode == Mode::Merge && paired && !session.base.is_empty() {
                     let bytes = hub.file(&session.base, settings)?.read(MAX_TEXT)?;
                     Some(document(&session.base, &bytes, &session.options.text)?.0)
                 } else {
                     None
                 };
-                let pair = if mode == Mode::Edit {
+                let pair = if mode == Mode::Edit || !paired {
                     TextPair { docs: [left, right], diff: Alignment::default(), base: None }
                 } else {
                     TextPair::new([left, right], base, &session.options.text)?
                 };
                 Data::Text(pair)
             }
-            Mode::Hex => Data::Hex(HexPair::new([l, r])),
-            Mode::Image => Data::Image(Pictures::parse([&l, &r])?),
+            Mode::Hex => Data::Hex(HexPair::open([l, r], single)),
+            Mode::Image => {
+                let read = |i: usize, data: &[u8]| {
+                    if paths[i].is_empty() { Ok(None) } else { picture::load(data).map(Some) }
+                };
+                let (a, b) = rayon::join(|| read(0, &l), || read(1, &r));
+                let images = usable([a, b], &mut issues, || None);
+                Data::Image(match images {
+                    [Some(l), Some(r)] => Pictures::pair(l, r)?,
+                    [Some(l), None] => Pictures::single(l, Side::Left),
+                    [None, Some(r)] => Pictures::single(r, Side::Right),
+                    _ => return Ok((None, issues)),
+                })
+            }
             Mode::Table => {
                 let (a, b) = rayon::join(|| Book::parse(&paths[0], &l), || Book::parse(&paths[1], &r));
-                Data::Table(Grid::new([a?, b?])?)
+                Data::Table(Grid::new(usable([a, b], &mut issues, || Book {
+                    sheets: vec![Default::default()],
+                    delimiter: b',',
+                    ..Default::default()
+                }))?)
             }
             Mode::Media => {
-                let (a, b) = rayon::join(
-                    || info::media_properties(&sources[0], l),
-                    || info::media_properties(&sources[1], r),
-                );
-                Data::Properties(info::align([
-                    a.context("无法读取左侧媒体")?,
-                    b.context("无法读取右侧媒体")?,
-                ]))
+                let media = |i: usize, bytes| {
+                    if paths[i].is_empty() {
+                        Ok(Default::default())
+                    } else {
+                        info::media_properties(&sources[i], bytes)
+                    }
+                };
+                let (a, b) = rayon::join(|| media(0, l), || media(1, r));
+                Data::Properties(info::align(usable([a, b], &mut issues, Default::default)))
             }
             Mode::Version | Mode::Registry => {
                 let props = |s: usize, bytes: &[u8]| {
-                    if mode == Mode::Registry && info::live_registry(&paths[s]) {
+                    if paths[s].is_empty() {
+                        Ok(Default::default())
+                    } else if mode == Mode::Registry && info::live_registry(&paths[s]) {
                         info::registry(&paths[s])
                     } else {
                         info::properties(mode, bytes, sources[s].stamp.as_ref().context("请先选择文件")?)
                     }
                 };
                 let (a, b) = rayon::join(|| props(0, &l), || props(1, &r));
-                Data::Properties(info::align([a?, b?]))
+                Data::Properties(info::align(usable([a, b], &mut issues, Default::default)))
             }
             _ => bail!("请先选择文件比较方式"),
         };
         job.check()?;
-        Ok(Self { sources, data, mode })
+        let opened = paths.iter().zip(&issues).any(|(p, issue)| !p.is_empty() && issue.is_none());
+        Ok((opened.then_some(Self { sources, data, mode }), issues))
     }
 }
 

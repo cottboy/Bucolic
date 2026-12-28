@@ -27,6 +27,7 @@ pub enum Transform {
 
 #[derive(Clone)]
 pub struct Pictures {
+    pub single: Option<Side>,
     pub images: [Arc<RgbaImage>; 2],
     pub result: Arc<RgbaImage>,
     pub changed: u64,
@@ -35,7 +36,7 @@ pub struct Pictures {
     pub mode: View,
 }
 
-fn load(bytes: &[u8]) -> Result<RgbaImage> {
+pub(super) fn load(bytes: &[u8]) -> Result<RgbaImage> {
     let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format();
     let (w, h) = reader()?.into_dimensions().context("无法识别图片尺寸")?;
     ensure!(
@@ -52,10 +53,28 @@ fn load(bytes: &[u8]) -> Result<RgbaImage> {
 }
 
 impl Pictures {
+    pub(super) fn single(image: RgbaImage, side: Side) -> Self {
+        let image = Arc::new(image);
+        Self {
+            single: Some(side),
+            images: [image.clone(), image.clone()],
+            result: image,
+            changed: 0,
+            tolerance: 0,
+            alpha: 50,
+            mode: View::Pair,
+        }
+    }
+
     pub fn parse(bytes: [&[u8]; 2]) -> Result<Self> {
         let (left, right) = rayon::join(|| load(bytes[0]), || load(bytes[1]));
+        Self::pair(left?, right?)
+    }
+
+    pub(super) fn pair(left: RgbaImage, right: RgbaImage) -> Result<Self> {
         let mut p = Self {
-            images: [Arc::new(left?), Arc::new(right?)],
+            single: None,
+            images: [Arc::new(left), Arc::new(right)],
             result: Arc::default(),
             changed: 0,
             tolerance: 0,
@@ -83,6 +102,12 @@ impl Pictures {
         self.process()
     }
     pub fn process(&mut self) -> Result<()> {
+        if let Some(side) = self.single {
+            let current = self.images[side.index()].clone();
+            self.images[side.other().index()] = current.clone();
+            self.result = current;
+            return Ok(());
+        }
         let [left, right] = &self.images;
         let w = left.width().max(right.width());
         let h = left.height().max(right.height());
@@ -125,6 +150,9 @@ impl Pictures {
         Ok(())
     }
     pub fn description(&self) -> String {
+        if self.single.is_some() {
+            return format!("{} × {} 像素", self.result.width(), self.result.height());
+        }
         let n = u64::from(self.result.width()) * u64::from(self.result.height());
         format!(
             "{} 个像素不同  ·  {:.3}%   ·  容差 {}",

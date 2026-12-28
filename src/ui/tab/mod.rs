@@ -51,6 +51,7 @@ pub(super) enum TabEvent {
     Recent(Session),
     Favorite(Session),
     Written(Arc<bucolic::storage::FileRef>),
+    Unreadable(String, String),
     Settings,
     Refresh,
 }
@@ -103,6 +104,10 @@ pub(super) struct Tab {
     modal: Option<Dialog>,
     confirm: Option<Confirm<Self>>,
     side: Side,
+    single: Option<Side>,
+    issues: [Option<String>; 2],
+    motion: super::motion::Smooth,
+    preview_motion: super::motion::Smooth,
     scroll: UniformListScrollHandle,
     preview_scroll: UniformListScrollHandle,
     pub(super) jump: Option<(Side, usize, usize)>,
@@ -197,8 +202,12 @@ impl Tab {
             modal: None,
             confirm: None,
             side: Side::Left,
+            single: None,
+            issues: [None, None],
             jump: None,
             merge_link: None,
+            motion: Default::default(),
+            preview_motion: Default::default(),
             scroll: UniformListScrollHandle::new(),
             preview_scroll: UniformListScrollHandle::new(),
         };
@@ -259,11 +268,13 @@ impl Tab {
         cx.notify();
     }
     fn show(&mut self, dialog: Dialog, cx: &mut Context<Self>) {
+        self.preview_motion.stop();
         self.preview_scroll = UniformListScrollHandle::new();
         self.modal = Some(dialog);
         cx.notify();
     }
     fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.preview_motion.stop();
         self.modal = None;
         self.focus.focus(w, cx);
         cx.notify();
@@ -360,9 +371,33 @@ impl Tab {
 
     pub fn load_if_ready(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let session = self.session(cx);
-        if !session.paths[0].is_empty() && (self.mode == Mode::Edit || !session.paths[1].is_empty()) {
+        if self.ready(&session) {
             self.load(false, w, cx);
         }
+    }
+
+    fn ready(&self, session: &Session) -> bool {
+        match self.mode {
+            Mode::Transfer => session.paths.iter().all(|path| !path.is_empty()),
+            Mode::Edit => !session.paths[0].is_empty(),
+            _ => session.paths.iter().any(|path| !path.is_empty()),
+        }
+    }
+
+    fn select_loaded(&mut self, session: &Session, issues: [Option<String>; 2]) {
+        self.issues = issues;
+        let available =
+            Side::BOTH.map(|s| !session.paths[s.index()].is_empty() && self.issues[s.index()].is_none());
+        self.single = match available {
+            [true, false] => Some(Side::Left),
+            [false, true] => Some(Side::Right),
+            _ => None,
+        };
+        if let Some(side) = self.single {
+            self.side = side;
+        }
+        self.motion.stop();
+        self.loaded = Some(session.clone());
     }
 
     fn load(&mut self, refresh: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -370,16 +405,16 @@ impl Tab {
             return;
         }
         let session = self.session(cx);
-        if session.paths[0].is_empty() || self.mode != Mode::Edit && session.paths[1].is_empty() {
+        if !self.ready(&session) {
             if self.mode == Mode::Text && self.file.loaded.is_some() {
                 self.recompare_text(w, cx);
                 return;
             }
             self.fail(
-                if self.mode == Mode::Edit {
-                    "请先选择文件"
+                if self.mode == Mode::Transfer {
+                    "请选择来源文件和目标文件夹"
                 } else {
-                    "请分别选择左侧和右侧的位置"
+                    "请先选择要打开的位置"
                 },
                 cx,
             );
@@ -411,20 +446,28 @@ impl Tab {
                 w,
                 cx,
                 move |hub, settings, job| {
-                    let cmp = Comparison::compare_paths(&hub, &session, &settings, refresh, &job)?;
-                    let merge = if session.mode == Mode::FolderMerge {
+                    let (cmp, issues) = Comparison::preview_paths(&hub, &session, &settings, refresh, &job)?;
+                    let merge = if session.mode == Mode::FolderMerge
+                        && session.single_side().is_none()
+                        && issues.iter().all(Option::is_none)
+                    {
                         Some(FolderMerge::prepare(&cmp, &session, &hub, &settings, &job)?)
                     } else {
                         None
                     };
-                    Ok((cmp, merge))
+                    Ok((cmp, merge, issues))
                 },
-                move |s, (cmp, merge), _, cx| {
-                    s.loaded = Some(current.clone());
+                move |s, (cmp, merge, issues), _, cx| {
+                    s.select_loaded(&current, issues);
+                    s.folders.reset_view(&current);
                     s.folders.set(cmp, merge, &value(&s.search, cx));
                     s.scroll = UniformListScrollHandle::new();
-                    s.info(s.folders.summary(), cx);
-                    cx.emit(TabEvent::Recent(current));
+                    if s.single.is_none() && s.issues.iter().any(Option::is_some) {
+                        s.fail("未能打开文件夹，请查看地址栏下方的原因", cx);
+                    } else {
+                        s.info(s.folders.summary(), cx);
+                        cx.emit(TabEvent::Recent(current));
+                    }
                 },
             );
         } else {
@@ -432,11 +475,21 @@ impl Tab {
                 "正在打开文件",
                 w,
                 cx,
-                move |hub, settings, job| Loaded::open(&hub, &session, &settings, &job),
-                move |s, loaded, w, cx| {
-                    s.install(loaded, w, cx);
-                    s.loaded = Some(current.clone());
-                    cx.emit(TabEvent::Recent(current));
+                move |hub, settings, job| Loaded::preview(&hub, &session, &settings, &job),
+                move |s, (loaded, issues), w, cx| {
+                    for (path, error) in current.paths.iter().zip(&issues) {
+                        if let Some(reason) = error {
+                            cx.emit(TabEvent::Unreadable(path.clone(), reason.clone()));
+                        }
+                    }
+                    s.select_loaded(&current, issues);
+                    if let Some(loaded) = loaded {
+                        s.install(loaded, w, cx);
+                        cx.emit(TabEvent::Recent(current));
+                    } else {
+                        s.file = FileUi::new(w, cx);
+                        s.fail("未能打开文件，请查看地址栏下方的原因", cx);
+                    }
                 },
             );
         }
@@ -558,6 +611,8 @@ impl Tab {
             "传输预览"
         } else if self.mode == Mode::Edit {
             "打开文件"
+        } else if s.single_side().is_some() {
+            "打开"
         } else if self.mode == Mode::FolderMerge {
             "分析合并"
         } else {
@@ -625,7 +680,7 @@ impl Tab {
         bar = bar
             .child(flex())
             .child(
-                btn("reload", "refresh-cw", "刷新", Tone::Ghost, p)
+                btn("reload", "refresh-cw", "强制刷新", Tone::Ghost, p)
                     .on_click(cx.listener(|s, _, w, cx| s.load(true, w, cx))),
             )
             .child(
@@ -633,6 +688,31 @@ impl Tab {
                     .on_click(cx.listener(|s, _, w, cx| s.load(false, w, cx))),
             );
         root = root.child(bar).child(paths);
+        if self.issues.iter().any(Option::is_some) {
+            let mut errors = h().gap(px(16.));
+            for side in Side::BOTH {
+                let mut slot = h().flex_1().min_w_0();
+                if let Some(issue) = &self.issues[side.index()] {
+                    let detail = issue.clone();
+                    slot = slot.child(
+                        h().id(("path-issue", side.index()))
+                            .w_full()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .child(icon("circle-alert", 15., p.red))
+                            .child(cut(format!("{side}无法打开 · {issue}"), 12.5, p.red))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.show(Dialog::Details(format!("{side}无法打开"), vec![detail.clone()]), cx)
+                            })),
+                    );
+                }
+                errors = errors.child(slot);
+                if self.mode == Mode::Edit {
+                    break;
+                }
+            }
+            root = root.child(errors);
+        }
         if self.mode.merge() {
             root = root.child(
                 h().gap(px(9.))
@@ -751,18 +831,43 @@ impl Tab {
             return;
         }
         if self.modal.is_some() {
-            if k.key == "escape" {
+            if k.key == "f5" && matches!(self.modal, Some(Dialog::Browser(_))) {
+                self.refresh_browser(w, cx);
+                cx.stop_propagation();
+            } else if k.key == "escape" {
                 self.dismiss(w, cx);
                 cx.stop_propagation();
             }
             return;
+        }
+        if self.mode == Mode::Hex && self.file.loaded.is_some() {
+            let panel = match (ctrl, k.key.as_str()) {
+                (true, "f") => Some(files::Panel::Find),
+                (true, "h") => Some(files::Panel::Replace),
+                (true, "g") => Some(files::Panel::Go),
+                _ => None,
+            };
+            if panel.is_some() || k.key == "f3" || k.key == "escape" {
+                if k.key == "escape" {
+                    self.hex_escape(w, cx);
+                } else if k.key == "f3" {
+                    self.hex_find(k.modifiers.shift, cx);
+                } else {
+                    self.hex_panel(panel, w, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
         }
         match (ctrl, k.key.as_str()) {
             (_, "f5") => self.load(true, w, cx),
             (_, "f7") => self.next(true, false, w, cx),
             (_, "f8") => self.next(false, false, w, cx),
             (true, "f") if self.mode.folder() && k.modifiers.shift => self.find_form(w, cx),
-            (true, "f") if self.mode != Mode::Edit => self.search.update(cx, |s, cx| s.focus(w, cx)),
+            (true, "h") if self.mode == Mode::Text || self.mode == Mode::Edit => self.prepare_replace(w, cx),
+            (true, "f") if self.mode != Mode::Edit && !self.file.editing => {
+                self.search.update(cx, |s, cx| s.focus(w, cx))
+            }
             (true, "s") if !self.mode.folder() => self.save_current(k.modifiers.shift, w, cx),
             (true, "o") => self.pick(Slot::Path(self.side), w, cx),
             (false, "escape") => {
@@ -821,6 +926,7 @@ impl Render for Tab {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.shared.palette();
         if self.file.editing
+            && self.single.is_none()
             && self.mode == Mode::Text
             && (self.file.live.width != w.viewport_size().width || self.file.live.theme != p.dark)
         {
