@@ -1,0 +1,597 @@
+mod home;
+mod preferences;
+pub mod style;
+mod tab;
+
+use bucolic::{
+    config::{Session, Settings},
+    model::{Mode, Side},
+    storage::Hub,
+};
+use gpui::{prelude::*, *};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+use style::*;
+use tab::{Slot, Tab, TabEvent};
+
+#[derive(Clone)]
+struct Shared {
+    settings: Rc<RefCell<Settings>>,
+    hub: Arc<Hub>,
+}
+impl Shared {
+    fn palette(&self) -> Palette {
+        Palette::new(self.settings.borrow().dark)
+    }
+    fn config(&self) -> Settings {
+        self.settings.borrow().clone()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Remote,
+    Recent,
+    Favorites,
+    Settings,
+    Help,
+    Backups,
+}
+
+pub struct Shell {
+    shared: Shared,
+    focus: FocusHandle,
+    tabs: Vec<Entity<Tab>>,
+    active: Option<usize>,
+    page: Page,
+    message: Option<String>,
+    prefs: preferences::Preferences,
+    editing_favorite: Option<(Session, Field)>,
+    confirm: Option<Confirm<Self>>,
+    target: Option<(Entity<Tab>, Slot)>,
+}
+
+type OnAccept<T> = Box<dyn FnOnce(&mut T, &mut Window, &mut Context<T>)>;
+
+struct Confirm<T: 'static> {
+    title: String,
+    detail: String,
+    accept: String,
+    action: OnAccept<T>,
+}
+
+trait Confirmable: Sized + 'static {
+    fn pending(&mut self) -> &mut Option<Confirm<Self>>;
+    fn focus_handle(&self) -> FocusHandle;
+    fn confirm(
+        &mut self,
+        title: &str,
+        detail: impl Into<String>,
+        accept: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.focus_handle().focus(w, cx);
+        *self.pending() = Some(Confirm {
+            title: title.into(),
+            detail: detail.into(),
+            accept: accept.into(),
+            action: Box::new(action),
+        });
+        cx.notify();
+    }
+}
+
+impl<T: Confirmable> Confirm<T> {
+    fn render(&self, p: Palette, cx: &mut Context<T>) -> Stateful<Div> {
+        let footer = h()
+            .gap(px(10.))
+            .child(btn("keep-working", "", "取消", Tone::Border, p).on_click(cx.listener(|s, _, _, cx| {
+                s.pending().take();
+                cx.notify();
+            })))
+            .child(btn("confirm-action", "check", self.accept.clone(), Tone::Destructive, p).on_click(
+                cx.listener(|s, _, w, cx| {
+                    if let Some(pending) = s.pending().take() {
+                        (pending.action)(s, w, cx);
+                    }
+                    cx.notify();
+                }),
+            ));
+        modal(485., &self.title, p, text(self.detail.clone(), 14., p.muted).line_height(px(24.)), footer)
+    }
+}
+
+impl Confirmable for Shell {
+    fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+    fn pending(&mut self) -> &mut Option<Confirm<Self>> {
+        &mut self.confirm
+    }
+}
+
+enum Picker {
+    File,
+    Folder,
+    Save,
+}
+
+/// 系统选择框在独立线程上等待，避免光标和进度更新在同一次界面回调里重入。
+fn picker<T: 'static>(
+    dialog: rfd::AsyncFileDialog,
+    mode: Picker,
+    w: &mut Window,
+    cx: &mut Context<T>,
+    apply: impl FnOnce(&mut T, std::path::PathBuf, &mut Window, &mut Context<T>) + 'static,
+) {
+    let dialog = dialog.set_parent(w);
+    cx.spawn_in(w, async move |this, cx| {
+        let chosen = match mode {
+            Picker::File => dialog.pick_file().await,
+            Picker::Folder => dialog.pick_folder().await,
+            Picker::Save => dialog.save_file().await,
+        };
+        if let Some(chosen) = chosen {
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |s, cx| {
+                    apply(s, chosen.path().to_owned(), w, cx);
+                    cx.notify();
+                });
+            });
+        }
+    })
+    .detach();
+}
+
+impl Shell {
+    pub fn new(
+        config: Settings,
+        error: Option<String>,
+        start: Option<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let restore = if start.is_none() && config.restore { config.workspace.clone() } else { vec![] };
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let prefs = preferences::Preferences::new(&config, window, cx);
+        let mut state = Self {
+            shared: Shared { settings: Rc::new(RefCell::new(config)), hub: Hub::new() },
+            focus,
+            tabs: vec![],
+            active: None,
+            page: Page::Home,
+            message: error,
+            prefs,
+            editing_favorite: None,
+            target: None,
+            confirm: None,
+        };
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |w, cx| {
+            weak.update(cx, |this, cx| this.can_quit(w, cx)).unwrap_or(true)
+        });
+        for session in restore.into_iter().take(30) {
+            state.open(session, false, window, cx);
+        }
+        if let Some(session) = start {
+            state.open(session, true, window, cx);
+        }
+        state
+    }
+
+    fn can_quit(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.confirm.is_some() {
+            return false;
+        }
+        if self.prefs.restoring.is_some() || self.tabs.iter().any(|t| t.read(cx).working()) {
+            self.message = Some("仍有任务正在运行，请先停止或等它完成".into());
+            cx.notify();
+            return false;
+        }
+        if self.tabs.iter().any(|t| t.read(cx).dirty(cx)) {
+            self.confirm(
+                "仍有未保存的更改",
+                "关闭后将丢失未保存的修改。要放弃这些修改并退出吗？",
+                "放弃修改并退出",
+                w,
+                cx,
+                |s, w, cx| {
+                    if s.save_workspace(w, cx) {
+                        w.remove_window();
+                    }
+                },
+            );
+            return false;
+        }
+        self.save_workspace(w, cx)
+    }
+
+    fn save_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut cfg = self.shared.settings.borrow_mut();
+        cfg.workspace = if cfg.restore {
+            self.tabs.iter().map(|t| t.read(cx).session(cx)).filter(Session::safe_to_save).collect()
+        } else {
+            vec![]
+        };
+        if let Err(e) = cfg.save() {
+            drop(cfg);
+            self.confirm(
+                "设置保存失败",
+                format!("{e:#}\n仍要退出吗？"),
+                "退出",
+                w,
+                cx,
+                |_, w, _| w.remove_window(),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.shared.settings.borrow().save() {
+            self.message = Some(format!("未能保存设置，{e:#}"));
+        }
+        cx.notify();
+    }
+
+    fn page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page != Page::Remote {
+            self.target = None;
+        }
+        self.page = page;
+        self.active = None;
+        self.message = None;
+        self.prefs.remote = None;
+        self.editing_favorite = None;
+        self.focus.focus(window, cx);
+        if page == Page::Backups {
+            self.load_backups(window, cx);
+        }
+        if page == Page::Settings {
+            self.prefs.refresh(&self.shared.config(), window, cx);
+        }
+        window.set_window_title("Bucolic");
+        cx.notify();
+    }
+
+    fn select(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(index) {
+            self.target = None;
+            self.active = Some(index);
+            self.message = None;
+            tab.read(cx).focus.clone().focus(w, cx);
+            tab.update(cx, |s, cx| s.refresh_written(w, cx));
+            w.set_window_title(&format!("{}  —  Bucolic", tab.read(cx).label(cx)));
+            cx.notify();
+        }
+    }
+
+    fn close(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(index) {
+            if tab.read(cx).working() {
+                self.message = Some("请先停止这个标签里的任务".into());
+                cx.notify();
+                return;
+            }
+            if tab.read(cx).dirty(cx) {
+                self.confirm(
+                    "放弃未保存的更改",
+                    "确认关闭这个标签并放弃修改吗？",
+                    "放弃并关闭",
+                    w,
+                    cx,
+                    move |s, w, cx| s.close_now(index, w, cx),
+                );
+            } else {
+                self.close_now(index, w, cx);
+            }
+        }
+    }
+
+    fn close_now(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(index) {
+            if self.target.as_ref().is_some_and(|t| t.0 == *tab) {
+                self.target = None;
+            }
+            self.tabs.remove(index);
+            if self.tabs.is_empty() {
+                self.page(Page::Home, w, cx);
+            } else if let Some(active) = self.active {
+                self.select(if active > index { active - 1 } else { active.min(self.tabs.len() - 1) }, w, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn open_mode(&mut self, mode: Mode, w: &mut Window, cx: &mut Context<Self>) {
+        let session = Session {
+            mode,
+            options: self.shared.settings.borrow().default_options.clone(),
+            ..Default::default()
+        };
+        self.open(session, false, w, cx);
+    }
+
+    fn open(&mut self, session: Session, run: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let tab = cx.new(|cx| Tab::new(session, self.shared.clone(), w, cx));
+        cx.subscribe_in(&tab, w, |this, tab, event, w, cx| match event {
+            TabEvent::Open(session) => this.open(session.clone(), true, w, cx),
+            TabEvent::MergeText(session, link) => {
+                this.open(session.clone(), false, w, cx);
+                if let Some(child) = this.tabs.last() {
+                    child.update(cx, |s, cx| {
+                        s.merge_link = Some(*link.clone());
+                        s.load_if_ready(w, cx);
+                    });
+                }
+            }
+            TabEvent::Activate(weak) => {
+                if let Some(parent) = weak.upgrade()
+                    && let Some(i) = this.tabs.iter().position(|t| *t == parent)
+                {
+                    this.select(i, w, cx);
+                }
+            }
+            TabEvent::OpenText(session, side, line, column) => {
+                this.open(session.clone(), false, w, cx);
+                if let Some(tab) = this.tabs.last() {
+                    tab.update(cx, |t, cx| {
+                        t.jump = Some((*side, *line, *column));
+                        t.load_if_ready(w, cx);
+                    });
+                }
+            }
+            TabEvent::Connect(side) => {
+                this.target = Some((tab.clone(), *side));
+                this.page(Page::Remote, w, cx);
+            }
+            TabEvent::Recent(session) => {
+                this.shared.settings.borrow_mut().record(session);
+                this.save(cx);
+                if this.active.and_then(|i| this.tabs.get(i)) == Some(tab) {
+                    w.set_window_title(&format!("{}  —  Bucolic", session.label()));
+                }
+            }
+            TabEvent::Favorite(session) => {
+                if !session.safe_to_save() {
+                    this.message = Some("请先移除地址中的密码和查询参数".to_string());
+                    cx.notify();
+                    return;
+                }
+                let mut s = this.shared.settings.borrow_mut();
+                let found = s.favorites.iter().position(|v| v.same_setup(session));
+                if let Some(index) = found {
+                    s.favorites.remove(index);
+                } else {
+                    s.favorites.insert(0, session.clone());
+                }
+                drop(s);
+                this.save(cx);
+                tab.update(cx, |_, cx| cx.notify());
+            }
+            TabEvent::Written(file) => {
+                for (index, other) in this.tabs.iter().enumerate() {
+                    if *other == *tab || !other.read(cx).mode().folder() {
+                        continue;
+                    }
+                    other.update(cx, |target, cx| {
+                        target.mark_written(file);
+                        if this.active == Some(index) {
+                            target.refresh_written(w, cx);
+                        }
+                    });
+                }
+            }
+            TabEvent::Settings => this.page(Page::Settings, w, cx),
+            TabEvent::Refresh => cx.notify(),
+        })
+        .detach();
+        self.tabs.push(tab.clone());
+        self.select(self.tabs.len() - 1, w, cx);
+        if run {
+            tab.update(cx, |tab, cx| tab.load_if_ready(w, cx));
+        }
+    }
+
+    fn dropped(&mut self, paths: &ExternalPaths, w: &mut Window, cx: &mut Context<Self>) {
+        if paths.paths().is_empty() {
+            return;
+        }
+        if let Some(tab) = self.active.and_then(|i| self.tabs.get(i)) {
+            tab.update(cx, |tab, cx| tab.dropped(paths, None, w, cx));
+            return;
+        }
+        let first = &paths.paths()[0];
+        let mut session = Session {
+            mode: if first.is_dir() { Mode::Folders } else { Mode::for_path(&first.to_string_lossy()) },
+            ..Default::default()
+        };
+        for (i, p) in paths.paths().iter().take(2).enumerate() {
+            session.paths[i] = p.to_string_lossy().into_owned();
+        }
+        self.open(session, true, w, cx);
+    }
+
+    fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        if self.confirm.is_some() {
+            if k.key == "escape" {
+                self.confirm = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.editing_favorite.is_some() {
+            if k.key == "escape" {
+                self.editing_favorite = None;
+                self.focus.focus(w, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let ctrl = k.modifiers.control || k.modifiers.platform;
+        match (ctrl, k.key.as_str()) {
+            (true, "n") => self.page(Page::Home, w, cx),
+            (true, "t") => self.open_mode(Mode::Folders, w, cx),
+            (true, "w") => {
+                if let Some(i) = self.active {
+                    self.close(i, w, cx);
+                }
+            }
+            (true, "tab") if !self.tabs.is_empty() => {
+                let n = self.tabs.len();
+                let i = self.active.map_or(0, |i| (i + if k.modifiers.shift { n - 1 } else { 1 }) % n);
+                self.select(i, w, cx);
+            }
+            (true, ",") => self.page(Page::Settings, w, cx),
+            (false, "f1") => self.page(Page::Help, w, cx),
+            (false, "escape") if self.active.is_none() => {
+                if self.prefs.remote.take().is_none() {
+                    self.page(Page::Home, w, cx);
+                }
+                cx.notify();
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn tabs_bar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let mut tabs = h().id("tabs").gap(px(4.)).flex_1().h_full().overflow_x_scroll();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let selected = self.active == Some(index);
+            let t = tab.read(cx);
+            let name = t.label(cx);
+            let modified = t.dirty(cx);
+            tabs = tabs.child(
+                h().id(("tab", index))
+                    .gap(px(8.))
+                    .h(px(34.))
+                    .w(px(188.))
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .bg(if selected { p.panel } else { transparent_black() })
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if selected { p.line } else { transparent_black() })
+                    .hover(move |s| s.bg(if selected { p.panel } else { p.hover }))
+                    .cursor_pointer()
+                    .child(icon(
+                        if t.working() { "loader-circle" } else { icon_name(t.mode()) },
+                        15.,
+                        if selected { p.accent } else { p.muted },
+                    ))
+                    .child(cut(name, 13., if selected { p.text } else { p.muted }).flex_1())
+                    .when(modified, |d| d.child(div().size(px(6.)).bg(p.amber).rounded_full()))
+                    .child(
+                        h().id(("close-tab", index))
+                            .justify_center()
+                            .size(px(19.))
+                            .rounded(px(5.))
+                            .hover(move |s| s.bg(p.hover))
+                            .child(icon("x", 13., p.muted))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                cx.stop_propagation();
+                                s.close(index, w, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.select(index, w, cx))),
+            );
+        }
+        h().h(px(47.))
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .px(px(12.))
+            .bg(p.side)
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                h().id("home")
+                    .gap(px(6.))
+                    .h(px(33.))
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .hover(move |s| s.bg(p.hover))
+                    .child(logo(24.))
+                    .child(strong("主页", 13., p.text))
+                    .on_click(cx.listener(|s, _, w, cx| s.page(Page::Home, w, cx))),
+            )
+            .child(sep(p))
+            .child(tabs)
+            .child(
+                btn("plus", "plus", "新建", Tone::Ghost, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.page(Page::Home, w, cx))),
+            )
+            .child(
+                btn("settings", "settings", "", Tone::Ghost, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx))),
+            )
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.shared.palette();
+        let mut root = v()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(p.bg)
+            .text_color(p.text)
+            .font_family(font_name())
+            .text_size(px(14.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::keys))
+            .on_drop(cx.listener(Self::dropped));
+        if !self.tabs.is_empty() {
+            root = root.child(self.tabs_bar(p, cx));
+        }
+        if let Some(message) = self.message.clone() {
+            root = root.child(
+                h().bg(p.amber_bg)
+                    .px(px(20.))
+                    .gap(px(10.))
+                    .min_h(px(40.))
+                    .flex_shrink_0()
+                    .child(icon("info", 16., p.amber))
+                    .child(text(message, 13., p.amber).flex_1())
+                    .child(btn("dismiss", "x", "", Tone::Ghost, p).on_click(cx.listener(|s, _, _, cx| {
+                        s.message = None;
+                        cx.notify();
+                    }))),
+            );
+        }
+        if let Some(index) = self.active {
+            root = root.child(v().flex_1().relative().child(self.tabs[index].clone()));
+        } else {
+            let body = match self.page {
+                Page::Home => self.welcome(p, w, cx),
+                Page::Recent | Page::Favorites => self.sessions(p, cx),
+                Page::Remote => self.remotes(p, cx),
+                Page::Settings => self.settings(p, cx),
+                Page::Help => self.guide(p, cx),
+                Page::Backups => self.backups(p, cx),
+            };
+            root = root.child(h().items_start().flex_1().min_h_0().child(self.sidebar(p, w, cx)).child(body));
+            if self.confirm.is_none()
+                && let Some(form) = &self.prefs.remote
+            {
+                root = root.child(self.remote_editor(form, p, cx));
+            }
+        }
+        if let Some(confirm) = &self.confirm {
+            root = root.child(confirm.render(p, cx));
+        } else if let Some((session, field)) = &self.editing_favorite {
+            root = root.child(self.favorite_name(session, field, p, cx));
+        }
+        root
+    }
+}

@@ -1,0 +1,74 @@
+[package]
+name = "bucolic"
+version = "0.1.0"
+edition = "2024"
+description = "Bucolic 双栏文件比较、合并与远程同步"
+license = "GPL-3.0-only"
+default-run = "bucolic-desktop"
+
+[[bin]]
+name = "bucolic-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+blake3 = "1"
+bzip2 = "0.6"
+flate2 = "1"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std","xz"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2","deflate","ppmd","zstd"] }
+tar = "0.4"
+zstd = "0.14"
+calamine = "0.41"
+rust_xlsxwriter = "0.107"
+scraper = { version = "0.29", default-features = false }
+chardetng = "0.1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+diffy = "0.5"
+directories = "6"
+encoding_rs = "0.8"
+pdf-extract = "0.12"
+pelite = { version = "0.10", default-features = false, features = ["std", "derive_pod"] }
+rtf-parser = "0.5"
+globset = "0.4"
+gpui-kit = { version = "=1.2.0", features = ["syntect"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico"] }
+lofty = "0.22"
+mediainfo = { package = "mediainfo-rust", version = "0.1" }
+native-tls = "0.2"
+opendal = { version = "0.60", features = ["blocking", "services-sftp", "services-s3", "services-azblob", "services-dropbox", "services-onedrive", "services-gdrive"] }
+suppaftp = { version = "13.1", features = ["native-tls"] }
+percent-encoding = "2"
+quick-xml = { version = "0.39", features = ["serialize"] }
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.12", features = ["blocking"], default-features = false }
+rfd = "0.17"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+similar = { version = "2.7", features = ["inline"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "zstd"] }
+
+[target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_Security_Credentials", "Win32_System_Memory", "Win32_System_Registry", "Win32_Globalization"] }
+winreg = "0.56"
+
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

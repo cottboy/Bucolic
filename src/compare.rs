@@ -1,0 +1,1078 @@
+pub mod search;
+use crate::{
+    config::{CompareBy, Options, Session, Settings, app_dir, atomic_file},
+    job::{Job, Metered, workers},
+    model::{Kind, Side, Stamp, combine, digest, leaf, millis, parent},
+    storage::{CacheStats, Hub, Snapshot, Store},
+    text::{Document, MAX_TEXT, Normalizer},
+};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{Local, NaiveDate, TimeZone};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    io::Read,
+    path::PathBuf,
+    sync::atomic::Ordering::Relaxed,
+    time::{Instant, SystemTime},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Hash)]
+pub enum Status {
+    Same,
+    Changed,
+    LeftOnly,
+    RightOnly,
+    Conflict,
+    Skipped,
+    Error,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Same => "相同",
+            Self::Changed => "不同",
+            Self::LeftOnly => "仅左侧",
+            Self::RightOnly => "仅右侧",
+            Self::Conflict => "冲突",
+            Self::Skipped => "已跳过",
+            Self::Error => "读取失败",
+        }
+    }
+    pub fn different(self) -> bool {
+        !matches!(self, Self::Same | Self::Skipped)
+    }
+    pub fn single(self) -> Option<Side> {
+        match self {
+            Self::LeftOnly => Some(Side::Left),
+            Self::RightOnly => Some(Side::Right),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Item {
+    pub path: String,
+    pub stamp: Stamp,
+}
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Basis {
+    #[default]
+    Other,
+    Bytes,
+    Size,
+    Time,
+    Text,
+    Previous,
+    Synced,
+}
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Since {
+    #[default]
+    Unknown,
+    Unchanged,
+    One(Side),
+    Both,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Row {
+    pub path: String,
+    pub items: [Option<Item>; 2],
+    pub status: Status,
+    pub detail: String,
+    pub basis: Basis,
+    pub since: Since,
+    pub tolerance: u64,
+}
+
+impl Row {
+    pub fn item(&self, side: Side) -> Option<&Item> {
+        self.items[side.index()].as_ref()
+    }
+    pub fn stamp(&self, side: Side) -> Option<&Stamp> {
+        self.item(side).map(|v| &v.stamp)
+    }
+    pub fn name(&self, side: Side) -> &str {
+        self.item(side).map_or("", |v| leaf(&v.path))
+    }
+    pub fn display_path(&self) -> String {
+        if let [Some(a), Some(b)] = &self.items
+            && a.path != b.path
+        {
+            return format!("{} ↔ {}", a.path, b.path);
+        }
+        self.path.clone()
+    }
+    pub fn is_dir(&self) -> bool {
+        self.items.iter().flatten().any(|it| it.stamp.is_dir())
+    }
+    pub fn newer(&self) -> Option<Side> {
+        let a = self.stamp(Side::Left)?.modified;
+        let b = self.stamp(Side::Right)?.modified;
+        if a.abs_diff(b) <= self.tolerance || a == 0 || b == 0 {
+            None
+        } else if a > b {
+            Some(Side::Left)
+        } else {
+            Some(Side::Right)
+        }
+    }
+    pub fn status_label(&self) -> &'static str {
+        if !self.is_dir() {
+            match self.status {
+                Status::Same => {
+                    return match self.basis {
+                        Basis::Time => "大小时间相同",
+                        Basis::Size => "大小相同",
+                        Basis::Text => "规则相同",
+                        Basis::Bytes => "内容相同",
+                        Basis::Previous => "上次已核对",
+                        Basis::Synced => "已同步",
+                        _ => "相同",
+                    };
+                }
+                Status::Changed => {
+                    return match self.since {
+                        Since::Both => "两侧都修改",
+                        Since::One(Side::Left) => "左侧修改",
+                        Since::One(Side::Right) => "右侧修改",
+                        _ => match self.newer() {
+                            Some(Side::Left) => "左侧较新",
+                            Some(Side::Right) => "右侧较新",
+                            None => "不同",
+                        },
+                    };
+                }
+                _ => {}
+            }
+        }
+        self.status.label()
+    }
+}
+
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct Summary {
+    pub files: usize,
+    pub folders: usize,
+    pub same: usize,
+    pub changed: usize,
+    pub left: usize,
+    pub right: usize,
+    pub conflicts: usize,
+    pub errors: usize,
+    pub skipped: usize,
+    pub sizes: [u64; 2],
+    pub fetched: usize,
+    pub cached: usize,
+    pub elapsed_ms: u128,
+    pub estimated: usize,
+}
+
+impl Summary {
+    pub fn different(&self) -> usize {
+        self.changed + self.left + self.right + self.conflicts + self.errors
+    }
+    pub fn describe(&self) -> String {
+        format!(
+            "{} 个文件，{} 个目录    相同 {}    不同 {}    仅左 {}    仅右 {}    冲突 {}    失败 {}    跳过 {}",
+            self.files,
+            self.folders,
+            self.same,
+            self.changed,
+            self.left,
+            self.right,
+            self.conflicts,
+            self.errors,
+            self.skipped
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct Comparison {
+    pub stores: [Store; 2],
+    pub rows: Vec<Row>,
+    pub summary: Summary,
+    pub options: Options,
+    pub history: History,
+}
+
+impl Comparison {
+    pub fn snapshot(&self, side: Side) -> Snapshot {
+        Snapshot {
+            created: millis(SystemTime::now()),
+            files: self
+                .rows
+                .iter()
+                .filter_map(|r| r.item(side))
+                .map(|i| (i.path.clone(), i.stamp.clone()))
+                .collect(),
+        }
+    }
+
+    pub fn summarize(&mut self) {
+        let mut s = Summary {
+            fetched: self.summary.fetched,
+            cached: self.summary.cached,
+            elapsed_ms: self.summary.elapsed_ms,
+            ..Default::default()
+        };
+        let mut changed_dirs = BTreeSet::new();
+        for row in self.rows.iter_mut().rev() {
+            let dir = row.is_dir();
+            if dir
+                && row.items.iter().all(|i| i.as_ref().is_some_and(|i| i.stamp.is_dir()))
+                && matches!(row.status, Status::Changed | Status::Same)
+            {
+                row.status = if changed_dirs.contains(&canonical(&row.path, self.options.match_case)) {
+                    Status::Changed
+                } else {
+                    Status::Same
+                };
+            }
+            if row.status.different() && !parent(&row.path).is_empty() {
+                changed_dirs.insert(canonical(parent(&row.path), self.options.match_case));
+            }
+            if dir {
+                s.folders += 1;
+            } else {
+                s.files += 1;
+            }
+            for (i, item) in row.items.iter().enumerate() {
+                if let Some(v) = item {
+                    s.sizes[i] = s.sizes[i].saturating_add(v.stamp.size);
+                }
+            }
+            if matches!(row.basis, Basis::Time | Basis::Size) && row.status == Status::Same && !dir {
+                s.estimated += 1;
+            }
+            match row.status {
+                Status::Same => s.same += 1,
+                Status::Changed => s.changed += 1,
+                Status::LeftOnly => s.left += 1,
+                Status::RightOnly => s.right += 1,
+                Status::Conflict => s.conflicts += 1,
+                Status::Skipped => s.skipped += 1,
+                Status::Error => s.errors += 1,
+            }
+        }
+        self.summary = s;
+    }
+
+    pub fn compare_paths(
+        hub: &Hub,
+        session: &Session,
+        settings: &Settings,
+        refresh: bool,
+        job: &Job,
+    ) -> Result<Self> {
+        job.start(0, "正在连接两侧");
+        let pool = workers(settings.workers)?;
+        let (l, r) = pool.install(|| {
+            rayon::join(
+                || hub.folder(&session.paths[0], settings),
+                || hub.folder(&session.paths[1], settings),
+            )
+        });
+        let stores = [l.context("无法打开左侧")?, r.context("无法打开右侧")?];
+        pool.install(|| Self::scan(stores, &session.options, settings.disk_cache, refresh, job))
+    }
+
+    pub fn scan(
+        stores: [Store; 2],
+        opts: &Options,
+        remember: bool,
+        refresh: bool,
+        job: &Job,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        let filters = Filters::new(opts)?;
+        let stats = CacheStats::default();
+        job.start(0, "正在读取文件列表");
+        let (l, r) = rayon::join(
+            || scan_tree(&stores[0], &filters, refresh, &stats, job),
+            || scan_tree(&stores[1], &filters, refresh, &stats, job),
+        );
+        let trees = [l.context("读取左侧失败")?, r.context("读取右侧失败")?];
+        Self::pairs(stores, trees, &filters, remember, stats, started, job)
+    }
+
+    /// 少量指定文件直接查各自的状态，只在需要展开文件夹或核实大小写时列目录。
+    pub fn selected_paths(
+        hub: &Hub,
+        session: &Session,
+        settings: &Settings,
+        refresh: bool,
+        paths: &[String],
+        job: &Job,
+    ) -> Result<Self> {
+        if paths.is_empty() || paths.len() > 128 || !session.options.pairing[0].is_empty() {
+            return Self::compare_paths(hub, session, settings, refresh, job);
+        }
+        let opts = &session.options;
+        let started = Instant::now();
+        let filters = Filters::new(opts)?;
+        let mut keys = BTreeSet::new();
+        let mut selected = BTreeSet::new();
+        for path in paths {
+            let path = path.replace('\\', "/");
+            crate::model::validate_key(&path)?;
+            ensure!(opts.recursive || !path.contains('/'), "未启用子目录比较，无法选择 {path}");
+            let mut part = path.as_str();
+            while !part.is_empty() {
+                ensure!(!filters.excluded(leaf(part), part), "已被规则排除的项目「{part}」");
+                keys.insert(part.to_owned());
+                part = parent(part);
+            }
+            selected.insert(path);
+        }
+        let pool = workers(settings.workers)?;
+        let (a, b) = pool.install(|| {
+            rayon::join(
+                || hub.folder(&session.paths[0], settings),
+                || hub.folder(&session.paths[1], settings),
+            )
+        });
+        let stores = [a.context("无法打开左侧")?, b.context("无法打开右侧")?];
+        job.start(keys.len(), "正在查询所选文件");
+        pool.install(|| {
+            let candidates = keys
+                .par_iter()
+                .map(|path| -> Result<_> {
+                    job.check()?;
+                    let fetch = |i: usize| stores[i].stat(path);
+                    let (l, r) = rayon::join(|| fetch(0), || fetch(1));
+                    job.advance();
+                    Ok((path, [l?, r?]))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut trees: [BTreeMap<String, Item>; 2] = Default::default();
+            for (path, pair) in candidates {
+                if pair.iter().all(Option::is_none)
+                    || selected.contains(path) && pair.iter().flatten().any(Stamp::is_dir)
+                    || pair
+                        .iter()
+                        .enumerate()
+                        .any(|(i, v)| v.is_none() && stores[i].remote && !opts.match_case)
+                {
+                    return Self::scan(stores, opts, settings.disk_cache, refresh, job);
+                }
+                for (i, stamp) in pair.into_iter().enumerate() {
+                    if let Some(stamp) = stamp {
+                        let key = canonical(path, opts.match_case);
+                        ensure!(
+                            trees[i].insert(key, Item { path: path.clone(), stamp }).is_none(),
+                            "同一文件不能按多个名称重复选择"
+                        );
+                    }
+                }
+            }
+            Self::pairs(stores, trees, &filters, settings.disk_cache, CacheStats::default(), started, job)
+        })
+    }
+
+    fn pairs(
+        stores: [Store; 2],
+        trees: [BTreeMap<String, Item>; 2],
+        filters: &Filters<'_>,
+        remember: bool,
+        stats: CacheStats,
+        started: Instant,
+        job: &Job,
+    ) -> Result<Self> {
+        let [mut l, mut r] = trees;
+        let opts = filters.opts;
+        let normalizer = Normalizer::new(&opts.text)?;
+        job.check()?;
+        if let Some(rule) = Pairing::new(opts)? {
+            rule.apply(&l, &mut r, opts.match_case)?;
+        }
+        let keys: BTreeSet<_> = l.keys().chain(r.keys()).cloned().collect();
+        let mut pairs = Vec::with_capacity(keys.len());
+        for key in keys {
+            let items = [l.remove(&key), r.remove(&key)];
+            if !filters.keep(&items) {
+                continue;
+            }
+            let path = items.iter().flatten().next().unwrap().path.clone();
+            pairs.push(Row {
+                path,
+                items,
+                status: Status::Same,
+                detail: String::new(),
+                basis: Basis::Other,
+                since: Since::Unknown,
+                tolerance: opts.time_slop.saturating_mul(1000),
+            });
+        }
+        let history = History::open(&stores, remember);
+        job.start(pairs.len(), "正在核对文件");
+        pairs.par_iter_mut().try_for_each(|row| -> Result<()> {
+            job.check()?;
+            row.since = history.since(row);
+            match compare_row(row, &stores, opts, &normalizer, job) {
+                Ok((status, detail)) => {
+                    row.status = status;
+                    row.detail = detail.to_string();
+                }
+                Err(e) => {
+                    row.status = Status::Error;
+                    row.detail = format!("{e:#}");
+                }
+            }
+            job.advance();
+            Ok(())
+        })?;
+        job.check()?;
+        if opts.compare == CompareBy::Content || opts.compare == CompareBy::Smart {
+            let mut history = history;
+            for row in &pairs {
+                if row.status == Status::Same && row.basis == Basis::Bytes {
+                    history.remember(row);
+                }
+            }
+            return Self::finish(stores, pairs, history, stats, opts, started);
+        }
+        Self::finish(stores, pairs, history, stats, opts, started)
+    }
+
+    fn finish(
+        stores: [Store; 2],
+        rows: Vec<Row>,
+        history: History,
+        stats: CacheStats,
+        opts: &Options,
+        started: Instant,
+    ) -> Result<Self> {
+        let (cached, fetched) = stats.counts();
+        let mut result = Self {
+            stores,
+            rows,
+            summary: Summary { cached, fetched, ..Default::default() },
+            options: opts.clone(),
+            history,
+        };
+        result.summarize();
+        result.stores[0].flush();
+        result.history.save();
+        result.summary.elapsed_ms = started.elapsed().as_millis();
+        Ok(result)
+    }
+
+    pub fn duplicates(&self, job: &Job) -> Result<Vec<Vec<(Side, String)>>> {
+        let mut sizes: BTreeMap<u64, Vec<(Side, &Item)>> = BTreeMap::new();
+        for row in &self.rows {
+            for side in Side::BOTH {
+                if let Some(i) = row.item(side)
+                    && i.stamp.file()
+                    && i.stamp.size > 0
+                {
+                    sizes.entry(i.stamp.size).or_default().push((side, i));
+                }
+            }
+        }
+        let candidates: Vec<_> = sizes.into_values().filter(|v| v.len() > 1).flatten().collect();
+        job.start(candidates.len(), "正在核对重复文件");
+        let hashed = candidates
+            .par_iter()
+            .map(|(side, item)| -> Result<_> {
+                let code = hash(&self.stores[side.index()], &item.path, job)?;
+                job.advance();
+                Ok((code, (*side, item.path.clone())))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut groups: BTreeMap<String, Vec<(Side, String)>> = BTreeMap::new();
+        for (h, v) in hashed {
+            groups.entry(h).or_default().push(v);
+        }
+        Ok(groups
+            .into_values()
+            .filter(|g| {
+                g.len() > 1
+                    && g.iter().skip(1).any(|(_, path)| {
+                        canonical(path, self.options.match_case)
+                            != canonical(&g[0].1, self.options.match_case)
+                    })
+            })
+            .collect())
+    }
+}
+
+pub fn canonical(path: &str, case: bool) -> String {
+    if case { path.into() } else { path.to_lowercase() }
+}
+
+fn masks(input: &str, case: bool) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in input.split([';', '\n', '；']).map(str::trim).filter(|p| !p.is_empty()) {
+        let pattern = pattern.replace('\\', "/");
+        builder.add(
+            GlobBuilder::new(pattern.trim_end_matches('/'))
+                .case_insensitive(!case)
+                .build()
+                .with_context(|| format!("请检查文件筛选条件 {pattern}"))?,
+        );
+    }
+    Ok(builder.build()?)
+}
+
+fn date(input: &str, end: bool) -> Result<i64> {
+    if input.is_empty() {
+        return Ok(if end { i64::MAX } else { i64::MIN });
+    }
+    let d = NaiveDate::parse_from_str(input, "%Y-%m-%d").context("日期请按 2026-12-28 这样的格式填写")?;
+    let d = if end { d.succ_opt().context("截止日期超出范围")? } else { d };
+    Ok(Local
+        .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .context("日期无效")?
+        .timestamp_millis())
+}
+
+struct Filters<'a> {
+    opts: &'a Options,
+    include: GlobSet,
+    exclude: GlobSet,
+    since: i64,
+    until: i64,
+}
+
+impl<'a> Filters<'a> {
+    fn new(opts: &'a Options) -> Result<Self> {
+        ensure!(opts.max_size == 0 || opts.min_size <= opts.max_size, "最小文件不能大于最大文件");
+        let since = date(&opts.since, false)?;
+        let until = date(&opts.until, true)?;
+        ensure!(since < until, "开始日期应在结束日期之前");
+        Ok(Self {
+            opts,
+            include: masks(&opts.include, opts.match_case)?,
+            exclude: masks(&opts.exclude, opts.match_case)?,
+            since,
+            until,
+        })
+    }
+    fn excluded(&self, name: &str, path: &str) -> bool {
+        self.exclude.is_match(name)
+            || self.exclude.is_match(path)
+            || (self.opts.skip_hidden && name.starts_with('.'))
+    }
+    fn keep(&self, items: &[Option<Item>; 2]) -> bool {
+        let mut any = false;
+        for item in items.iter().flatten() {
+            if self.opts.skip_hidden && item.stamp.attributes & 2 != 0 {
+                return false;
+            }
+            if item.stamp.is_dir() {
+                any = true;
+                continue;
+            }
+            if !self.include.is_empty()
+                && !self.include.is_match(&item.path)
+                && !self.include.is_match(leaf(&item.path))
+            {
+                return false;
+            }
+            if item.stamp.size < self.opts.min_size
+                || self.opts.max_size > 0 && item.stamp.size > self.opts.max_size
+            {
+                return false;
+            }
+            if item.stamp.modified < self.since || item.stamp.modified >= self.until {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+}
+
+pub fn single_tree(
+    store: &Store,
+    opts: &Options,
+    refresh: bool,
+    job: &Job,
+) -> Result<BTreeMap<String, Item>> {
+    let f = Filters::new(opts)?;
+    let mut tree = scan_tree(store, &f, refresh, &CacheStats::default(), job)?;
+    tree.retain(|_, v| f.keep(&[Some(v.clone()), None]));
+    Ok(tree)
+}
+
+fn scan_tree(
+    store: &Store,
+    filters: &Filters<'_>,
+    refresh: bool,
+    stats: &CacheStats,
+    job: &Job,
+) -> Result<BTreeMap<String, Item>> {
+    let mut tree = BTreeMap::new();
+    if filters.opts.recursive && store.virtual_dirs() {
+        let objects = store.list_tree(refresh, stats, job)?;
+        job.scanned.fetch_add(objects.len(), Relaxed);
+        for (path, stamp) in objects.iter() {
+            job.check()?;
+            ensure!(path.matches('/').count() < 256, "存储桶中的目录层级过多");
+            let mut skip = false;
+            for (pos, _) in path.match_indices('/') {
+                let dir = &path[..pos];
+                if filters.excluded(leaf(dir), dir) {
+                    skip = true;
+                    break;
+                }
+                let key = canonical(dir, filters.opts.match_case);
+                let existing =
+                    tree.entry(key).or_insert_with(|| Item { path: dir.into(), stamp: Stamp::dir() });
+                ensure!(
+                    existing.stamp.is_dir() && existing.path == dir,
+                    "遇到同名文件和目录或大小写冲突「{dir}」"
+                );
+            }
+            if skip || filters.excluded(leaf(path), path) {
+                continue;
+            }
+            let key = canonical(path, filters.opts.match_case);
+            if let Some(before) = tree.insert(key, Item { path: path.clone(), stamp: stamp.clone() }) {
+                ensure!(
+                    before.path == *path && before.stamp.is_dir() && stamp.is_dir(),
+                    "「{}」与「{path}」冲突，请检查文件名或启用区分大小写",
+                    before.path
+                );
+            }
+        }
+        return Ok(tree);
+    }
+    let mut dirs = vec![String::new()];
+    let mut depth = 0;
+    while !dirs.is_empty() {
+        job.check()?;
+        ensure!(depth < 256, "目录层级过多，可能存在循环，请排除相关目录");
+        depth += 1;
+        let pages = dirs
+            .par_iter()
+            .map(|dir| {
+                job.check()?;
+                let list = store
+                    .list(dir, refresh, stats)
+                    .with_context(|| format!("无法列出 {}", store.path(dir)))?;
+                job.scanned.fetch_add(list.len(), Relaxed);
+                Ok(list)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut next = vec![];
+        for (dir, page) in dirs.into_iter().zip(pages) {
+            for (name, stamp) in page.iter() {
+                let path = combine(&dir, name);
+                if filters.excluded(name, &path) {
+                    continue;
+                }
+                if stamp.is_dir() && filters.opts.recursive {
+                    next.push(path.clone());
+                }
+                let key = canonical(&path, filters.opts.match_case);
+                if let Some(before) = tree.insert(key, Item { path: path.clone(), stamp: stamp.clone() }) {
+                    bail!("「{}」与「{path}」会被视为同名，请启用区分大小写", before.path);
+                }
+            }
+        }
+        dirs = next;
+    }
+    Ok(tree)
+}
+
+pub fn hash(store: &Store, key: &str, job: &Job) -> Result<String> {
+    let mut input = Metered::new(store.read(key)?, job);
+    let mut h = blake3::Hasher::new();
+    h.update_reader(&mut input)?;
+    Ok(h.finalize().to_hex().to_string())
+}
+
+fn bytes_equal(a: &Store, left: &Item, b: &Store, right: &Item, job: &Job) -> Result<bool> {
+    if left.stamp.size != right.stamp.size {
+        return Ok(false);
+    }
+    let mut a = Metered::new(a.read(&left.path)?, job);
+    let mut b = Metered::new(b.read(&right.path)?, job);
+    let mut left_size = left.stamp.size;
+    let len = left_size.clamp(1, 256 * 1024) as usize;
+    let (mut va, mut vb) = (vec![0; len], vec![0; len]);
+    while left_size > 0 {
+        let n = left_size.min(len as u64) as usize;
+        a.read_exact(&mut va[..n])?;
+        b.read_exact(&mut vb[..n])?;
+        if va[..n] != vb[..n] {
+            return Ok(false);
+        }
+        left_size -= n as u64;
+    }
+    ensure!(a.read(&mut [0])? == 0 && b.read(&mut [0])? == 0, "内容长度已变化，请刷新");
+    Ok(true)
+}
+
+fn compare_row(
+    row: &mut Row,
+    stores: &[Store; 2],
+    opts: &Options,
+    norm: &Normalizer,
+    job: &Job,
+) -> Result<(Status, &'static str)> {
+    if row.items.iter().flatten().any(|v| v.stamp.kind == Kind::Link) {
+        return Ok((Status::Skipped, "跳过链接或特殊文件"));
+    }
+    let (a, b) = match &row.items {
+        [Some(a), Some(b)] => (a, b),
+        [Some(_), None] => return Ok((Status::LeftOnly, "只在左侧找到")),
+        [None, Some(_)] => return Ok((Status::RightOnly, "只在右侧找到")),
+        _ => unreachable!(),
+    };
+    let (x, y) = (&a.stamp, &b.stamp);
+    if x.kind != y.kind {
+        return Ok((Status::Conflict, "文件与文件夹同名"));
+    }
+    if x.is_dir() {
+        return Ok((Status::Same, "文件夹"));
+    }
+    if opts.attributes && x.attributes != y.attributes {
+        return Ok((Status::Changed, "文件属性不同"));
+    }
+    if opts.compare == CompareBy::Text {
+        let read = |i: usize, item: &Item| -> Result<Document> {
+            ensure!(item.stamp.size <= MAX_TEXT, "文件过大");
+            Document::parse(&stores[i].read_bytes(&item.path, MAX_TEXT)?)
+        };
+        if let (Ok(l), Ok(r)) = (read(0, a), read(1, b)) {
+            row.basis = Basis::Text;
+            return Ok(if norm.equal(&l, &r) {
+                (Status::Same, "按文本规则一致")
+            } else {
+                (Status::Changed, "文本不同")
+            });
+        }
+    }
+    if x.size != y.size {
+        return Ok((Status::Changed, "文件大小不同"));
+    }
+    let smart = opts.compare == CompareBy::Smart;
+    if opts.compare == CompareBy::Size {
+        row.basis = Basis::Size;
+        return Ok((Status::Same, "大小一致，未核对内容"));
+    }
+    if smart && row.since == Since::Unchanged && (stores.iter().any(|s| s.remote) || x.size > 8 * 1024 * 1024)
+    {
+        row.basis = Basis::Previous;
+        return Ok((Status::Same, "与上次同步或核对记录一致"));
+    }
+    if matches!(opts.compare, CompareBy::Text | CompareBy::Content)
+        || (smart && x.size <= 8 * 1024 * 1024 && stores.iter().all(|s| !s.remote && s.writable()))
+    {
+        row.basis = Basis::Bytes;
+        return Ok(if bytes_equal(&stores[0], a, &stores[1], b, job)? {
+            (Status::Same, "内容一致")
+        } else {
+            (Status::Changed, "实际内容不同")
+        });
+    }
+    if smart && matches!(row.since, Since::One(_) | Since::Both) {
+        return Ok((Status::Changed, "上次同步后发生修改"));
+    }
+    if x.modified == 0 || y.modified == 0 {
+        return Ok((Status::Changed, "缺少修改时间，请核对内容"));
+    }
+    row.basis = Basis::Time;
+    if x.modified.abs_diff(y.modified) <= opts.time_slop.saturating_mul(1000) {
+        Ok((Status::Same, "大小和时间一致，未核对内容"))
+    } else {
+        Ok((Status::Changed, "修改时间不同"))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct History {
+    path: Option<PathBuf>,
+    pairs: HashMap<String, [String; 2]>,
+    pending: BTreeSet<String>,
+    reversed: bool,
+}
+
+impl History {
+    fn open(stores: &[Store; 2], remember: bool) -> Self {
+        if !remember {
+            return Self::default();
+        }
+        let mut sides = [stores[0].id(), stores[1].id()];
+        let reversed = sides[0] > sides[1];
+        if reversed {
+            sides.swap(0, 1);
+        }
+        let file = digest(sides.join("\0"));
+        let path = app_dir().ok().map(|p| p.join("pairs").join(format!("{file}.json")));
+        let pairs = path.as_ref().and_then(Self::read).unwrap_or_default();
+        Self { path, pairs, pending: BTreeSet::new(), reversed }
+    }
+
+    fn read(path: &PathBuf) -> Option<HashMap<String, [String; 2]>> {
+        if fs::metadata(path).ok()?.len() > 128 * 1024 * 1024 {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    fn proof(&self, row: &Row) -> Option<[String; 2]> {
+        let [Some(l), Some(r)] = &row.items else { return None };
+        if [l, r].iter().any(|i| !i.stamp.file() || (i.stamp.modified == 0 && i.stamp.tag.is_empty())) {
+            return None;
+        }
+        let mut proof = [digest(serde_json::to_vec(l).ok()?), digest(serde_json::to_vec(r).ok()?)];
+        if self.reversed {
+            proof.swap(0, 1);
+        }
+        Some(proof)
+    }
+
+    fn key(&self, row: &Row) -> String {
+        digest(
+            row.item(if self.reversed { Side::Right } else { Side::Left })
+                .map_or(row.path.as_str(), |i| i.path.as_str()),
+        )
+    }
+
+    fn since(&self, row: &Row) -> Since {
+        if self.pairs.is_empty() {
+            return Since::Unknown;
+        }
+        let Some(before) = self.pairs.get(&self.key(row)) else { return Since::Unknown };
+        let Some(now) = self.proof(row) else { return Since::Unknown };
+        let l = usize::from(self.reversed);
+        match [before[l] != now[l], before[1 - l] != now[1 - l]] {
+            [true, true] => Since::Both,
+            [true, false] => Since::One(Side::Left),
+            [false, true] => Since::One(Side::Right),
+            _ => Since::Unchanged,
+        }
+    }
+    pub fn remember(&mut self, row: &Row) {
+        if self.path.is_some()
+            && let Some(proof) = self.proof(row)
+        {
+            let key = self.key(row);
+            if self.pairs.get(&key) == Some(&proof) {
+                return;
+            }
+            self.pairs.insert(key.clone(), proof);
+            self.pending.insert(key);
+        }
+    }
+
+    /// 只合入本次实际核对过的项目，避免不同标签或命令行任务相互覆盖。
+    pub fn save(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let Some(path) = &self.path else { return };
+        let update = || -> Result<()> {
+            fs::create_dir_all(path.parent().context("核对记录位置无效")?)?;
+            let lock = fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .read(true)
+                .open(path.with_extension("lock"))?;
+            lock.lock()?;
+            let mut pairs = Self::read(path).unwrap_or_default();
+            for key in &self.pending {
+                if let Some(pair) = self.pairs.get(key) {
+                    pairs.insert(key.clone(), pair.clone());
+                }
+            }
+            atomic_file(path, &serde_json::to_vec(&pairs)?)
+        };
+        if update().is_ok() {
+            self.pending.clear();
+        }
+    }
+}
+
+impl Comparison {
+    pub fn affected_paths(&self, file: &crate::storage::FileRef) -> Vec<String> {
+        let mut affected = vec![];
+        for side in Side::BOTH {
+            let store = &self.stores[side.index()];
+            let Some(name) = file.relative_to(store) else { continue };
+            let case = self.options.match_case && (!cfg!(windows) || store.local_root.is_none());
+            let name = canonical(&name, case);
+            let same = |key: &str| if case { key == name } else { key.to_lowercase() == name };
+            for row in &self.rows {
+                if row.is_dir() || row.status == Status::Skipped {
+                    continue;
+                }
+                if same(row.item(side).map_or(&row.path, |i| &i.path)) {
+                    affected.push(row.path.clone());
+                    break;
+                }
+            }
+        }
+        affected
+    }
+
+    /// 只刷新并核对所选项目。目录展开基于比较结果，不重新列远程目录。
+    pub fn verify_rows(
+        &self,
+        selection: &BTreeSet<usize>,
+        expand: bool,
+        job: &Job,
+    ) -> Result<Vec<(usize, Row)>> {
+        self.refresh_rows(selection, expand, true, job)
+    }
+
+    pub fn refresh_rows(
+        &self,
+        selection: &BTreeSet<usize>,
+        expand: bool,
+        force: bool,
+        job: &Job,
+    ) -> Result<Vec<(usize, Row)>> {
+        ensure!(!selection.is_empty(), "请先选择要核对的文件或文件夹");
+        let dirs: BTreeSet<_> = selection
+            .iter()
+            .filter_map(|&i| self.rows.get(i))
+            .filter(|r| r.is_dir())
+            .map(|r| canonical(&r.path, self.options.match_case))
+            .collect();
+        let indices: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                if row.is_dir() || row.status == Status::Skipped {
+                    return None;
+                }
+                let chosen = selection.contains(&index)
+                    || expand
+                        && row.path.match_indices('/').any(|(pos, _)| {
+                            dirs.contains(&canonical(&row.path[..pos], self.options.match_case))
+                        });
+                chosen.then_some(index)
+            })
+            .collect();
+        ensure!(!indices.is_empty(), "所选范围没有可核对的文件");
+        job.start(
+            indices.len(),
+            if force {
+                "正在逐字节核对所选文件"
+            } else {
+                "正在更新其他标签中保存的文件"
+            },
+        );
+        let mut opts = self.options.clone();
+        opts.compare = CompareBy::Content;
+        let normalizer = Normalizer::new(&opts.text)?;
+        let rows = indices
+            .par_iter()
+            .map(|&index| -> Result<_> {
+                job.check()?;
+                let mut row = self.rows[index].clone();
+                row.basis = Basis::Other;
+                let result = (|| -> Result<_> {
+                    for side in Side::BOTH {
+                        let i = side.index();
+                        let path = row.item(side).map_or_else(|| row.path.clone(), |it| it.path.clone());
+                        row.items[i] = self.stores[i].stat(&path)?.map(|stamp| Item { path, stamp });
+                    }
+                    ensure!(row.items.iter().any(Option::is_some), "两侧文件都已不存在，请重新比较");
+                    ensure!(!row.is_dir(), "文件已变为目录，请重新比较");
+                    row.since = self.history.since(&row);
+                    let small_auto = self.options.compare == CompareBy::Smart
+                        && row.items.iter().flatten().all(|i| i.stamp.size <= 8 * 1024 * 1024);
+                    let rules = if force || small_auto { &opts } else { &self.options };
+                    compare_row(&mut row, &self.stores, rules, &normalizer, job)
+                })();
+                match result {
+                    Ok((status, detail)) => {
+                        row.status = status;
+                        row.detail = detail.into();
+                    }
+                    Err(e) => {
+                        row = self.rows[index].clone();
+                        row.status = Status::Error;
+                        row.detail = format!("{e:#}");
+                    }
+                }
+                job.advance();
+                Ok((index, row))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        job.check()?;
+        Ok(rows)
+    }
+
+    pub fn update_verified(&mut self, updated: Vec<(usize, Row)>) {
+        for (i, row) in updated {
+            if row.status == Status::Same && row.basis == Basis::Bytes {
+                self.history.remember(&row);
+            }
+            self.rows[i] = row;
+        }
+        self.summarize();
+        self.history.save();
+    }
+}
+
+/// 在同一目录中先配对实际同名的项目，再尝试用户指定的名称变换。只配对现有文件。
+pub struct Pairing {
+    matcher: regex::Regex,
+    replacement: String,
+}
+impl Pairing {
+    pub fn new(opts: &Options) -> Result<Option<Self>> {
+        let [a, b] = &opts.pairing;
+        if a.is_empty() && b.is_empty() {
+            return Ok(None);
+        }
+        for pattern in [a, b] {
+            ensure!(!pattern.is_empty() && pattern.len() <= 512, "请同时填写左右配对名称，或将两侧都留空");
+            crate::model::validate_name(&pattern.replace('*', "样例"))?;
+            ensure!(pattern.matches('*').count() <= 1, "配对名称里最多使用一个星号");
+        }
+        ensure!(a.contains('*') == b.contains('*'), "配对名称中的星号需要左右对应");
+        let (before, after) = a.split_once('*').unwrap_or((a.as_str(), ""));
+        let capture = if a.contains('*') { "(.*)" } else { "()" };
+        let pattern = format!(r"\A{}{capture}{}\z", regex::escape(before), regex::escape(after));
+        let matcher = regex::RegexBuilder::new(&pattern).case_insensitive(!opts.match_case).build()?;
+        Ok(Some(Self { matcher, replacement: b.clone() }))
+    }
+    fn apply(
+        &self,
+        left: &BTreeMap<String, Item>,
+        right: &mut BTreeMap<String, Item>,
+        case: bool,
+    ) -> Result<()> {
+        let mut moves = vec![];
+        let mut used = BTreeSet::new();
+        for (key, it) in left {
+            if right.contains_key(key) || !it.stamp.file() {
+                continue;
+            }
+            let Some(parts) = self.matcher.captures(leaf(&it.path)) else { continue };
+            let filename = self.replacement.replace('*', &parts[1]);
+            let candidate = canonical(&combine(parent(&it.path), &filename), case);
+            if left.contains_key(&candidate) || !right.get(&candidate).is_some_and(|item| item.stamp.file()) {
+                continue;
+            }
+            ensure!(used.insert(candidate.clone()), "配对规则让多个文件对应同一目标，请缩小匹配范围");
+            moves.push((key.clone(), candidate));
+        }
+        for (key, previous) in moves {
+            if let Some(item) = right.remove(&previous) {
+                right.insert(key, item);
+            }
+        }
+        Ok(())
+    }
+}

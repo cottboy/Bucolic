@@ -1,0 +1,638 @@
+use super::*;
+use bucolic::{
+    files::{
+        hex_text, parse_hex,
+        picture::{Pictures, Transform, View},
+        table::GridOptions,
+    },
+    model::{Stamp, extension},
+    text::{self, Choice, Codec},
+};
+use gpui::component::{
+    input::{Editor, EditorState},
+    slider::{Slider, SliderEvent, SliderState, SliderValue},
+};
+
+mod actions;
+mod display;
+mod live;
+mod viewer;
+
+pub(super) enum EditData {
+    Hex(Side, usize, Field),
+    Cell(Side, usize, usize, Field),
+    Replace(Field, Field, bool, bool),
+    Table(Field, Field, Field, bool, bool),
+}
+pub(super) struct SaveAs {
+    target: bucolic::storage::FileRef,
+    old: Option<Stamp>,
+    bytes: Arc<Vec<u8>>,
+    index: usize,
+}
+
+pub(super) struct FileUi {
+    pub loaded: Option<Loaded>,
+    editors: [Entity<EditorState>; 3],
+    dirty: [bool; 3],
+    pub(super) editing: bool,
+    pub(super) live: live::Live,
+    only_diff: bool,
+    rows: Vec<usize>,
+    cursor: Option<usize>,
+    choices: Vec<Choice>,
+    conflicts: usize,
+    pictures: Vec<Arc<RenderImage>>,
+    zoom: f32,
+    viewer: viewer::Viewer,
+    col: usize,
+    horizontal: Entity<SliderState>,
+    pub(super) wrap: bool,
+    marked: BTreeSet<usize>,
+    last_query: String,
+    original_merge: Option<String>,
+}
+
+impl FileUi {
+    pub fn new(w: &mut Window, cx: &mut Context<Tab>) -> Self {
+        let editors = std::array::from_fn(|i| {
+            let editor =
+                cx.new(|cx| EditorState::new(w, cx).line_number(true).soft_wrap(false).searchable(true));
+            cx.subscribe_in(&editor, w, move |s, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    s.file.dirty[i] = true;
+                    s.live_changed(i, cx);
+                    cx.emit(TabEvent::Refresh);
+                    cx.notify();
+                }
+                InputEvent::Focus if i < 2 => {
+                    s.side = Side::BOTH[i];
+                    s.file.live.master = i;
+                    cx.notify();
+                }
+                _ => {}
+            })
+            .detach();
+            if i < 2 {
+                cx.observe_in(&editor, w, move |s, editor, w, cx| s.track_editor(i, editor, w, cx)).detach();
+            }
+            editor
+        });
+        let horizontal = cx.new(|_| SliderState::new().min(0.).max(100.).step(0.01));
+        cx.subscribe(&horizontal, |s, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(SliderValue::Single(n)) = event {
+                s.file.col = (*n / 100. * s.file.last_column() as f32).round() as usize;
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            horizontal,
+            loaded: None,
+            live: live::Live::new(),
+            editors,
+            dirty: [false; 3],
+            editing: false,
+            only_diff: false,
+            rows: vec![],
+            cursor: None,
+            choices: vec![],
+            conflicts: 0,
+            pictures: vec![],
+            viewer: viewer::Viewer::default(),
+            zoom: 0.,
+            col: 0,
+            wrap: false,
+            marked: BTreeSet::new(),
+            last_query: String::new(),
+            original_merge: None,
+        }
+    }
+    pub fn dirty(&self, _: &App) -> bool {
+        self.dirty.iter().any(|v| *v)
+    }
+    fn data(&self) -> Option<&Data> {
+        self.loaded.as_ref().map(|l| &l.data)
+    }
+    fn pair(&self) -> Option<&TextPair> {
+        if let Some(Data::Text(t)) = self.data() { Some(t) } else { None }
+    }
+    fn editor_text(&self, index: usize, cx: &App) -> String {
+        self.editors[index].read(cx).value().to_string()
+    }
+    fn set_editor(&self, index: usize, text: String, w: &mut Window, cx: &mut App) {
+        self.editors[index].update(cx, |e, cx| e.set_value(text, w, cx));
+    }
+    fn last_column(&self) -> usize {
+        match self.data() {
+            Some(Data::Text(t)) => {
+                t.docs.iter().map(|d| d.longest).max().unwrap_or_default().saturating_sub(1)
+            }
+            Some(Data::Table(t)) => t.columns.len().saturating_sub(1),
+            _ => 0,
+        }
+    }
+    fn set_column(&mut self, col: usize, w: &mut Window, cx: &mut App) {
+        let last = self.last_column();
+        self.col = col.min(last);
+        let value = self.col as f32 * 100. / last.max(1) as f32;
+        self.horizontal.update(cx, |s, cx| s.set_value(value, w, cx));
+    }
+    fn reset_rows(&mut self) {
+        let only = self.only_diff;
+        self.rows = match self.data() {
+            Some(Data::Text(t)) => t
+                .diff
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (!only || r.hunk.is_some()).then_some(i))
+                .collect(),
+            Some(Data::Hex(h)) => {
+                if only {
+                    h.different.clone()
+                } else {
+                    (0..h.len()).collect()
+                }
+            }
+            Some(Data::Table(t)) => t
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (!only || !r.changed.is_empty()).then_some(i))
+                .collect(),
+            Some(Data::Properties(props)) => {
+                props.iter().enumerate().filter_map(|(i, r)| (!only || r.different()).then_some(i)).collect()
+            }
+            _ => vec![],
+        };
+        self.cursor = None;
+    }
+    fn changed(&self, i: usize) -> bool {
+        match self.data() {
+            Some(Data::Text(t)) => t.diff.rows[i].hunk.is_some(),
+            Some(Data::Hex(h)) => h.different.binary_search(&i).is_ok(),
+            Some(Data::Table(t)) => !t.rows[i].changed.is_empty(),
+            Some(Data::Properties(props)) => props[i].different(),
+            _ => false,
+        }
+    }
+    fn summary(&self) -> String {
+        match self.data() {
+            Some(Data::Text(t)) => format!(
+                "共 {} 处差异　·　左侧 {} 行　·　右侧 {} 行",
+                t.diff.hunks.len(),
+                t.docs[0].count(),
+                t.docs[1].count()
+            ),
+            Some(Data::Hex(h)) => format!(
+                "{} 行不同　·　左侧 {} 字节　·　右侧 {} 字节",
+                h.different.len(),
+                h.bytes[0].len(),
+                h.bytes[1].len()
+            ),
+            Some(Data::Properties(props)) => {
+                format!("{} 项信息，{} 项不同", props.len(), props.iter().filter(|p| p.different()).count())
+            }
+            Some(Data::Table(t)) => format!(
+                "{} 行，{} 列，{} 个单元格不同",
+                t.rows.len(),
+                t.columns.len(),
+                t.rows.iter().map(|r| r.changed.len()).sum::<usize>()
+            ),
+            Some(Data::Image(p)) => p.description(),
+            _ => "就绪".into(),
+        }
+    }
+    fn hunk(&self) -> Option<usize> {
+        self.pair()?.diff.rows.get(self.cursor?)?.hunk
+    }
+    fn picture_data(p: &Pictures) -> Vec<Arc<RenderImage>> {
+        [&p.images[0], &p.images[1], &p.result]
+            .map(|img| {
+                let mut frame = (**img).clone();
+                for px in frame.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                Arc::new(RenderImage::new([image::Frame::new(frame)]))
+            })
+            .to_vec()
+    }
+}
+
+impl Tab {
+    pub(super) fn install(&mut self, loaded: Loaded, w: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session(cx);
+        if self
+            .merge_link
+            .as_ref()
+            .is_some_and(|link| session.paths != link.paths || session.base != link.base)
+        {
+            self.merge_link = None;
+        }
+        let f = &mut self.file;
+        f.live.invalidate();
+        self.mode = loaded.mode;
+        f.editing = self.mode == Mode::Edit;
+        f.dirty = [false; 3];
+        f.only_diff = false;
+        f.pictures.clear();
+        f.viewer = viewer::Viewer::default();
+        f.zoom = 0.;
+        f.col = 0;
+        f.marked.clear();
+        f.original_merge = None;
+        f.conflicts = 0;
+        if let Data::Text(t) = &loaded.data {
+            for i in 0..2 {
+                let language = extension(&loaded.sources[i].path());
+                f.editors[i].update(cx, |e, cx| e.set_highlighter(language, cx));
+                f.set_editor(i, t.docs[i].text.to_string(), w, cx);
+            }
+            f.choices = vec![Choice::Left; t.diff.hunks.len()];
+            if self.mode == Mode::Merge {
+                let (out, n) = if let Some(base) = &t.base {
+                    text::auto_merge(&base.text, &t.docs[0].text, &t.docs[1].text)
+                } else {
+                    (t.docs[0].text.to_string(), 0)
+                };
+                f.original_merge = Some(out.clone());
+                if let Some(bytes) = self.merge_link.as_ref().and_then(|link| link.previous.as_deref())
+                    && let Ok(doc) = Document::parse(bytes)
+                {
+                    f.conflicts = 0;
+                    f.set_editor(2, doc.text.to_string(), w, cx);
+                } else {
+                    f.conflicts = n;
+                    f.set_editor(2, out, w, cx);
+                }
+            }
+        }
+        if let Data::Image(p) = &loaded.data {
+            f.pictures = FileUi::picture_data(p);
+        }
+        f.loaded = Some(loaded);
+        f.reset_rows();
+        f.set_column(0, w, cx);
+        self.scroll = UniformListScrollHandle::new();
+        if let Some((side, line, col)) = self.jump.take() {
+            self.side = side;
+            if self.mode == Mode::Edit {
+                f.editors[0].update(cx, |e, cx| {
+                    e.set_cursor_position(
+                        gpui::component::input::Position::new(line as u32, col as u32),
+                        w,
+                        cx,
+                    );
+                    e.focus(w, cx);
+                });
+            } else if let Some(t) = f.pair()
+                && let Some(pos) = t.diff.rows.iter().position(|r| r.lines[side.index()] == Some(line))
+            {
+                f.cursor = Some(pos);
+                f.set_column(col.saturating_sub(15), w, cx);
+                self.scroll.scroll_to_item(pos, ScrollStrategy::Center);
+            }
+        }
+        self.info(self.file.summary(), cx);
+    }
+
+    pub(super) fn recompare_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(pair) = self.file.pair() else {
+            return;
+        };
+        let docs = std::array::from_fn(|i| {
+            let doc = &pair.docs[i];
+            if self.file.dirty[i] {
+                doc.with_text(text::normalize_eol(&self.file.editor_text(i, cx), doc.eol))
+            } else {
+                doc.clone()
+            }
+        });
+        let base = pair.base.clone();
+        let rules = self.options.text.clone();
+        self.file.live.invalidate();
+        self.run(
+            "正在重新比较",
+            w,
+            cx,
+            move |_, _, _| TextPair::new(docs, base, &rules),
+            |s, t, w, cx| {
+                if let Some(loaded) = &mut s.file.loaded {
+                    s.file.choices = vec![Choice::Left; t.diff.hunks.len()];
+                    loaded.data = Data::Text(t);
+                }
+                s.file.editing = false;
+                s.file.reset_rows();
+                s.file.set_column(0, w, cx);
+                s.focus.focus(w, cx);
+                s.info(s.file.summary(), cx);
+            },
+        );
+    }
+
+    pub(super) fn file_next(&mut self, prev: bool, search: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let f = &mut self.file;
+        let total = f.rows.len();
+        if total == 0 {
+            return;
+        }
+        let query = if search { value(&self.search, cx).to_lowercase() } else { String::new() };
+        let start =
+            f.cursor.and_then(|i| f.rows.binary_search(&i).ok()).unwrap_or(if prev { 0 } else { total - 1 });
+        let current = f.hunk();
+        if let Some(Data::Table(t)) = f.data() {
+            let here = f.cursor.map(|r| (r, f.col));
+            let mut next = None;
+            // 按单元格而非整行导航，同一行有多处修改时也能逐个定位。
+            for offset in 0..=total {
+                let pos = if prev { (start + total - offset) % total } else { (start + offset) % total };
+                let row = f.rows[pos];
+                if offset == 0 && here.is_none() {
+                    continue;
+                }
+                let matches = |c: &usize| {
+                    if offset == 0 && (if prev { *c >= f.col } else { *c <= f.col }) {
+                        return false;
+                    }
+                    if query.is_empty() {
+                        t.rows[row].changed.binary_search(c).is_ok()
+                    } else {
+                        Side::BOTH
+                            .into_iter()
+                            .any(|s| t.cell(s, row, *c).is_some_and(|v| v.to_lowercase().contains(&query)))
+                    }
+                };
+                let found = if prev {
+                    (0..t.columns.len()).rev().find(matches)
+                } else {
+                    (0..t.columns.len()).find(matches)
+                };
+                if let Some(col) = found {
+                    next = Some((pos, row, col));
+                    break;
+                }
+            }
+            if let Some((pos, row, col)) = next {
+                f.cursor = Some(row);
+                f.set_column(col, w, cx);
+                f.last_query = query;
+                self.scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                if !search {
+                    self.focus.focus(w, cx);
+                }
+                self.info(format!("第 {} 行，第 {} 列", row + 1, col + 1), cx);
+            } else {
+                self.info(if search { "没有找到匹配单元格" } else { "未发现差异单元格" }, cx);
+            }
+            return;
+        }
+        for n in 1..=total {
+            let pos = if prev { (start + total - n) % total } else { (start + n) % total };
+            let idx = f.rows[pos];
+            let hit = if query.is_empty() {
+                f.changed(idx)
+                    && (current.is_none() || f.pair().is_none_or(|t| t.diff.rows[idx].hunk != current))
+            } else {
+                match f.data() {
+                    Some(Data::Text(t)) => Side::BOTH.iter().any(|s| {
+                        t.diff.rows[idx].lines[s.index()]
+                            .is_some_and(|line| t.docs[s.index()].line(line).to_lowercase().contains(&query))
+                    }),
+                    Some(Data::Properties(v)) => {
+                        v[idx].key.to_lowercase().contains(&query)
+                            || v[idx].values.iter().flatten().any(|v| v.to_lowercase().contains(&query))
+                    }
+                    Some(Data::Hex(h)) => {
+                        Side::BOTH.iter().any(|s| hex_text(h.row(*s, idx)).to_lowercase().contains(&query))
+                    }
+                    Some(Data::Table(t)) => (0..t.columns.len()).any(|c| {
+                        Side::BOTH
+                            .iter()
+                            .any(|s| t.cell(*s, idx, c).is_some_and(|v| v.to_lowercase().contains(&query)))
+                    }),
+                    _ => false,
+                }
+            };
+            if hit {
+                if let Some(t) = f.pair()
+                    && !f.editing
+                {
+                    let lines = [0usize, 1]
+                        .map(|i| t.diff.rows[idx].lines[i].map(|n| t.docs[i].line(n)).unwrap_or_default());
+                    let column = if query.is_empty() {
+                        if lines[0] == lines[1] {
+                            0
+                        } else {
+                            lines[0].chars().zip(lines[1].chars()).take_while(|(a, b)| a == b).count()
+                        }
+                    } else {
+                        lines
+                            .iter()
+                            .find_map(|s| {
+                                let lower = s.to_lowercase();
+                                lower.find(&query).map(|i| lower[..i].chars().count())
+                            })
+                            .unwrap_or_default()
+                    };
+                    let visible = ((f32::from(w.viewport_size().width) * 0.5 - 80.)
+                        / (self.shared.settings.borrow().font_size as f32 * 0.91))
+                        .max(14.) as usize;
+                    f.set_column(
+                        if column > visible.saturating_sub(6) { column.saturating_sub(12) } else { 0 },
+                        w,
+                        cx,
+                    );
+                }
+                f.cursor = Some(idx);
+                f.last_query = query;
+                self.scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                if f.editing {
+                    self.go_to_edit_line(idx, w, cx);
+                } else if !search {
+                    self.focus.focus(w, cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.info(if search { "没有找到匹配内容" } else { "没有其他差异" }, cx);
+    }
+
+    pub(super) fn file_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
+        let ctrl = k.modifiers.control || k.modifiers.platform;
+        match (ctrl, k.key.as_str()) {
+            (false, "up" | "down") if !self.file.rows.is_empty() => {
+                let down = k.key == "down";
+                let pos =
+                    self.file.cursor.and_then(|i| self.file.rows.binary_search(&i).ok()).map_or(0, |i| {
+                        if down { (i + 1).min(self.file.rows.len() - 1) } else { i.saturating_sub(1) }
+                    });
+                self.file.cursor = Some(self.file.rows[pos]);
+                self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+            }
+            (true, "z" | "y") if matches!(self.mode, Mode::Table | Mode::Hex) => {
+                self.data_history(k.key == "y" || k.modifiers.shift, cx)
+            }
+            (false, "left" | "right") if matches!(self.mode, Mode::Text | Mode::Merge) => {
+                let delta = if k.modifiers.shift { 30 } else { 3 };
+                self.file.set_column(
+                    if k.key == "left" { self.file.col.saturating_sub(delta) } else { self.file.col + delta },
+                    w,
+                    cx,
+                );
+            }
+            (false, "left" | "right") if self.mode == Mode::Table => {
+                let last = match self.file.data() {
+                    Some(Data::Table(t)) => t.columns.len().saturating_sub(1),
+                    _ => 0,
+                };
+                self.file.set_column(
+                    if k.key == "left" {
+                        self.file.col.saturating_sub(1)
+                    } else {
+                        (self.file.col + 1).min(last)
+                    },
+                    w,
+                    cx,
+                );
+            }
+            (false, "home" | "end") if matches!(self.mode, Mode::Text | Mode::Merge | Mode::Table) => {
+                self.file.set_column(if k.key == "home" { 0 } else { self.file.last_column() }, w, cx);
+            }
+            (true, "right" | "left") if self.mode == Mode::Table && k.modifiers.shift => {
+                self.copy_cell(if k.key == "right" { Side::Left } else { Side::Right }, cx);
+            }
+            (true, "right") => self.take_side(Side::Left, w, cx),
+            (true, "left") => self.take_side(Side::Right, w, cx),
+            (false, "enter") => self.edit_current(w, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn file_view(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
+        let Some(data) = self.file.data() else {
+            let mut panes = h().flex_1().min_h_0().items_stretch().bg(p.panel);
+            for side in Side::BOTH {
+                if side == Side::Right {
+                    panes = panes.child(div().w_px().bg(p.line));
+                }
+                let path = value(&self.paths[side.index()], cx);
+                let mut panel = v()
+                    .id(("file-pane", side.index()))
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(15.))
+                    .px(px(20.))
+                    .child(art(self.mode, 66.))
+                    .child(strong(
+                        if path.is_empty() { format!("选择{side}文件") } else { compact_path(&path, 33) },
+                        17.,
+                        p.text,
+                    ))
+                    .child(text("拖入文件，或点击下方按钮选择", 13., p.muted));
+                let mut actions = h().gap(px(9.)).child(
+                    btn(("choose-file", side.index()), "folder-open", "打开文件", Tone::Border, p)
+                        .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
+                );
+                if matches!(self.mode, Mode::Text | Mode::Merge) {
+                    actions = actions.child(
+                        btn(("paste", side.index()), "clipboard-paste", "粘贴文本", Tone::Border, p)
+                            .on_click(cx.listener(move |s, _, w, cx| s.paste_text(side, w, cx))),
+                    );
+                }
+                panel = panel.child(actions).on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
+                    cx.stop_propagation();
+                    s.dropped(paths, Some(side), w, cx);
+                }));
+                panes = panes.child(panel);
+            }
+            return v().flex_1().child(panes);
+        };
+        let mut root = v().flex_1().bg(p.panel).overflow_hidden().child(self.file_toolbar(p, w, cx));
+        if let Data::Image(pic) = data {
+            return root.child(self.picture_view(pic, p, w, cx));
+        }
+        if self.file.editing || self.mode == Mode::Edit {
+            if self.mode == Mode::Text {
+                root = root.child(self.file_columns(p, cx));
+            }
+            let mut editors = h().flex_1().min_h_0().items_stretch();
+            for side in Side::BOTH {
+                if side == Side::Right && self.mode == Mode::Edit {
+                    break;
+                }
+                if side == Side::Right {
+                    editors = editors.child(div().w_px().bg(p.line));
+                }
+                editors = editors.child(
+                    v().id(("editor-pane", side.index()))
+                        .flex_1()
+                        .on_hover(cx.listener(move |s, over: &bool, _, _| {
+                            if *over {
+                                s.file.live.master = side.index();
+                            }
+                        }))
+                        .child(
+                            Editor::new(&self.file.editors[side.index()])
+                                .h(relative(1.))
+                                .bordered(false)
+                                .readonly(self.working() || self.modal.is_some() || self.confirm.is_some()),
+                        ),
+                );
+            }
+            return root.child(editors);
+        }
+        root = root.child(self.file_columns(p, cx));
+        let list = uniform_list(
+            "file-list",
+            self.file.rows.len(),
+            cx.processor(move |s, range: std::ops::Range<usize>, w, cx| {
+                range.filter(|&pos| pos < s.file.rows.len()).map(|pos| s.file_line(pos, p, w, cx)).collect()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+        let content = if self.file.rows.is_empty() {
+            empty("circle-check", "没有要显示的差异", "可切换到全部内容查看。", p)
+        } else {
+            v().relative().flex_1().child(list).child(Scrollbar::vertical(&self.scroll))
+        };
+        root = root.child(content);
+        let cols = self.file.last_column() + 1;
+        if (matches!(self.mode, Mode::Text | Mode::Merge) && (cols > 28 || self.file.col > 0))
+            || self.mode == Mode::Table && cols > 3
+        {
+            root = root.child(
+                h().h(px(31.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .bg(p.panel)
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .flex_shrink_0()
+                    .child(btn("first-col", "chevrons-left", "", Tone::Ghost, p).h(px(24.)).on_click(
+                        cx.listener(|s, _, w, cx| {
+                            s.file.set_column(0, w, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().flex_1().child(Slider::new(&self.file.horizontal)))
+                    .child(btn("last-col", "chevrons-right", "", Tone::Ghost, p).h(px(24.)).on_click(
+                        cx.listener(|s, _, w, cx| {
+                            s.file.set_column(s.file.last_column(), w, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(text(format!("第 {} / {cols} 列", self.file.col + 1), 12., p.muted)),
+            );
+        }
+        if self.mode == Mode::Merge {
+            root = root.child(self.output_view(p, w, cx));
+        }
+        root
+    }
+}

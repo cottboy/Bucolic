@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Bucolic" Manufacturer="Bucolic 贡献者" Language="2052" Codepage="936"
+           Version="$(var.ProductVersion)" UpgradeCode="35897A38-BEDF-4A92-AA2E-E19AEBEDAFE2"
+           InstallerVersion="500" Compressed="yes" Scope="perUser">
+    <SummaryInformation Description="Bucolic 文件比较、合并与同步" Codepage="936" />
+    <MajorUpgrade DowngradeErrorMessage="已经安装了更新的 Bucolic，无法安装较旧版本。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="BucolicIcon" SourceFile="assets\bucolic.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BucolicIcon" />
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Generated)\license.rtf" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.Generated)\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.Generated)\welcome.bmp" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="AppsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Bucolic">
+          <Component Id="Program" Guid="3D69000B-51E0-4B4B-B7D6-28BF080F43CA">
+            <File Id="BucolicExe" Source="$(var.Payload)\Bucolic.exe" />
+            <File Id="BucolicCli" Source="$(var.Payload)\bucolic-cli.exe" />
+            <File Id="Manual" Source="$(var.Payload)\使用说明.html" />
+            <File Id="License" Source="$(var.Payload)\LICENSE" />
+            <File Id="ThirdParty" Source="$(var.Payload)\第三方许可.txt" />
+            <RegistryValue Root="HKCU" Key="Software\Bucolic\Installer" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+            <RemoveFolder Id="RemoveAppFolder" On="uninstall" />
+          </Component>
+          <Component Id="Explorer" Guid="241B7149-059B-4A81-911A-89717E7CCB7C">
+            <RegistryValue Root="HKCU" Key="Software\Bucolic\Installer" Name="Explorer" Type="integer" Value="1" KeyPath="yes" />
+            <?foreach Handler in *;Directory ?>
+            <RegistryKey Root="HKCU" Key="Software\Classes\$(var.Handler)\shell\BucolicLeft">
+              <RegistryValue Type="string" Value="Bucolic 选作左侧" />
+              <RegistryValue Name="Icon" Type="string" Value="&quot;[#BucolicExe]&quot;,0" />
+              <RegistryValue Name="MultiSelectModel" Type="string" Value="Single" />
+              <RegistryValue Key="command" Type="string" Value="&quot;[#BucolicExe]&quot; --mark-left &quot;%1&quot;" />
+            </RegistryKey>
+            <RegistryKey Root="HKCU" Key="Software\Classes\$(var.Handler)\shell\BucolicCompare">
+              <RegistryValue Type="string" Value="Bucolic 与左侧比较" />
+              <RegistryValue Name="Icon" Type="string" Value="&quot;[#BucolicExe]&quot;,0" />
+              <RegistryValue Name="MultiSelectModel" Type="string" Value="Single" />
+              <RegistryValue Key="command" Type="string" Value="&quot;[#BucolicExe]&quot; --compare-right &quot;%1&quot;" />
+            </RegistryKey>
+            <?endforeach?>
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="71982AAA-481C-415E-8268-4C20716D2EEE">
+        <Shortcut Id="StartShortcut" Name="Bucolic" Description="文件比较、合并与同步" Target="[#BucolicExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Bucolic\Installer" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="Desktop" Guid="BB70536F-47D0-408E-893C-C1025519ECD0">
+        <Shortcut Id="DesktopShortcut" Name="Bucolic" Description="文件比较、合并与同步" Target="[#BucolicExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Bucolic\Installer" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Bucolic" Title="Bucolic 主程序" Description="安装中文程序、命令行工具、使用说明和开始菜单入口。仅安装到当前用户的个人目录。" Level="1" AllowAbsent="no">
+      <ComponentRef Id="Program" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+    <Feature Id="DesktopIcon" Title="桌面快捷方式" Description="在本人的桌面上添加 Bucolic 图标。" Level="1">
+      <ComponentRef Id="Desktop" />
+    </Feature>
+    <Feature Id="ShellIntegration" Title="文件管理器右键菜单" Description="添加“选作左侧”和“与左侧比较”菜单。Windows 11 可在“显示更多选项”中找到。" Level="2">
+      <ComponentRef Id="Explorer" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,874 @@
+mod browser;
+mod files;
+mod folders;
+mod rules;
+mod transfer;
+use super::{Confirm, Confirmable, Picker, Shared, picker, style::*};
+use anyhow::{Result, anyhow};
+use bucolic::{
+    compare::Comparison,
+    config::{Options, Session, Settings},
+    files::{Data, Loaded, Source, TextPair},
+    job::{Job, Progress},
+    merge::{FolderMerge, MergePlan},
+    model::{Mode, Side, format_size, leaf},
+    storage::Hub,
+    sync::{Plan, Review, Strategy},
+    text::Document,
+};
+use files::FileUi;
+use folders::FolderUi;
+use gpui::{
+    component::{
+        input::{Input, InputEvent},
+        scroll::Scrollbar,
+    },
+    prelude::*,
+    *,
+};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub(super) struct MergeLink {
+    owner: WeakEntity<Tab>,
+    comparison: std::sync::Weak<Comparison>,
+    index: usize,
+    previous: Option<Arc<[u8]>>,
+    paths: [String; 2],
+    base: String,
+}
+
+pub(super) enum TabEvent {
+    Open(Session),
+    OpenText(Session, Side, usize, usize),
+    MergeText(Session, Box<MergeLink>),
+    Activate(WeakEntity<Tab>),
+    Connect(Slot),
+    Recent(Session),
+    Favorite(Session),
+    Written(Arc<bucolic::storage::FileRef>),
+    Settings,
+    Refresh,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Slot {
+    Path(Side),
+    Base,
+    Output,
+}
+
+struct Active {
+    job: Job,
+    started: Instant,
+}
+enum Dialog {
+    Browser(Box<browser::Browser>),
+    Find(folders::FindForm),
+    Found(Arc<bucolic::compare::search::Found>),
+    Moved(Arc<Vec<[usize; 2]>>, usize),
+    Transfer(Arc<bucolic::sync::Transfer>),
+    Receipt(Arc<folders::Receipt>),
+    Plan(Box<Review>),
+    MergePlan(Arc<MergePlan>),
+    Rules(Box<rules::Form>),
+    Details(String, Vec<String>),
+    More,
+    FileTools,
+    Rename(Side, usize, Field),
+    EditData(files::EditData),
+    SaveAs(files::SaveAs),
+}
+
+pub(super) struct Tab {
+    shared: Shared,
+    pub focus: FocusHandle,
+    mode: Mode,
+    paths: [Field; 2],
+    base: Field,
+    output: Field,
+    search: Field,
+    options: Options,
+    title: String,
+    loaded: Option<Session>,
+    busy: Option<Active>,
+    status: String,
+    error: bool,
+    folders: FolderUi,
+    file: FileUi,
+    modal: Option<Dialog>,
+    confirm: Option<Confirm<Self>>,
+    side: Side,
+    scroll: UniformListScrollHandle,
+    preview_scroll: UniformListScrollHandle,
+    pub(super) jump: Option<(Side, usize, usize)>,
+    pub(super) merge_link: Option<MergeLink>,
+}
+
+impl EventEmitter<TabEvent> for Tab {}
+impl Confirmable for Tab {
+    fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+    fn pending(&mut self) -> &mut Option<Confirm<Self>> {
+        &mut self.confirm
+    }
+}
+
+impl Tab {
+    pub fn new(session: Session, shared: Shared, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hint = if session.mode.folder() {
+            r"选择文件夹、压缩包或 @连接名/目录"
+        } else if session.mode == Mode::Registry {
+            r"选择 .reg 或输入 HKCU\Software\子项"
+        } else {
+            "选择文件，或输入 @连接名/文件"
+        };
+        let paths = Side::BOTH.map(|s| {
+            field(
+                &session.paths[s.index()],
+                if session.mode == Mode::Transfer && s == Side::Right {
+                    "选择目标文件夹或输入 @连接名/目录"
+                } else {
+                    hint
+                },
+                w,
+                cx,
+            )
+        });
+        let search = field("", if session.mode.folder() { "筛选文件名" } else { "查找内容" }, w, cx);
+        let base = field(&session.base, "选填，修改前的共同原稿", w, cx);
+        let output = field(
+            &session.output,
+            if session.mode == Mode::Transfer {
+                "留空使用原文件名"
+            } else {
+                "选择合并结果的保存位置"
+            },
+            w,
+            cx,
+        );
+        for current in paths.iter().chain([&base, &output]) {
+            cx.subscribe_in(current, w, |s, _, event: &InputEvent, w, cx| match event {
+                InputEvent::PressEnter { .. } => s.load(false, w, cx),
+                InputEvent::Change => {
+                    cx.emit(TabEvent::Refresh);
+                    cx.notify();
+                }
+                _ => {}
+            })
+            .detach();
+        }
+        cx.subscribe_in(&search, w, |s, _, event: &InputEvent, w, cx| match event {
+            InputEvent::Change => {
+                if s.mode.folder() {
+                    s.folders.rebuild(&value(&s.search, cx));
+                    s.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { shift, .. } => {
+                s.next(*shift, true, w, cx);
+            }
+            _ => {}
+        })
+        .detach();
+        let file = FileUi::new(w, cx);
+        let mut tab = Self {
+            shared,
+            mode: session.mode,
+            paths,
+            search,
+            base,
+            output,
+            focus: cx.focus_handle(),
+            options: session.options,
+            title: session.title,
+            busy: None,
+            loaded: None,
+            status: "就绪".into(),
+            error: false,
+            folders: FolderUi::default(),
+            file,
+            modal: None,
+            confirm: None,
+            side: Side::Left,
+            jump: None,
+            merge_link: None,
+            scroll: UniformListScrollHandle::new(),
+            preview_scroll: UniformListScrollHandle::new(),
+        };
+        if tab.mode == Mode::Edit && session.paths[0].is_empty() {
+            tab.blank(w, cx);
+        }
+        tab
+    }
+
+    pub fn session(&self, cx: &App) -> Session {
+        Session {
+            title: self.title.clone(),
+            mode: self.mode,
+            paths: Side::BOTH.map(|s| value(&self.paths[s.index()], cx).trim().trim_matches('"').to_owned()),
+            base: value(&self.base, cx).trim().to_owned(),
+            output: value(&self.output, cx).trim().to_owned(),
+            options: self.options.clone(),
+        }
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+    pub(super) fn change_label(&mut self, name: String, cx: &mut Context<Self>) {
+        self.title = name.clone();
+        if let Some(session) = &mut self.loaded {
+            session.title = name;
+        }
+        cx.notify();
+    }
+    pub fn label(&self, cx: &App) -> String {
+        self.session(cx).label()
+    }
+    pub fn working(&self) -> bool {
+        self.busy.is_some()
+    }
+    pub fn dirty(&self, cx: &App) -> bool {
+        self.file.dirty(cx) || self.folders.unwritten
+    }
+    pub fn set_path(&mut self, side: Side, path: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.title.clear();
+        self.side = side;
+        set_input(&self.paths[side.index()], path, w, cx);
+        if path.starts_with('@') {
+            self.paths[side.index()].update(cx, |s, cx| s.focus(w, cx));
+        }
+        cx.emit(TabEvent::Refresh);
+        cx.notify();
+    }
+
+    fn info(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status = message.into();
+        self.error = false;
+        cx.notify();
+    }
+    fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status = message.into();
+        self.error = true;
+        cx.notify();
+    }
+    fn show(&mut self, dialog: Dialog, cx: &mut Context<Self>) {
+        self.preview_scroll = UniformListScrollHandle::new();
+        self.modal = Some(dialog);
+        cx.notify();
+    }
+    fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.focus.focus(w, cx);
+        cx.notify();
+    }
+
+    fn run<T: Send + 'static>(
+        &mut self,
+        desc: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        task: impl FnOnce(Arc<Hub>, Settings, Job) -> Result<T> + Send + 'static,
+        complete: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.working() {
+            return;
+        }
+        let job = Progress::new();
+        job.start(0, desc);
+        self.error = false;
+        self.status = String::new();
+        self.busy = Some(Active { job: job.clone(), started: Instant::now() });
+        let settings = self.shared.config();
+        let hub = self.shared.hub.clone();
+        let tick = Arc::downgrade(&job);
+        cx.spawn(async move |this, cx| {
+            while tick.strong_count() > 0 {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if this
+                    .update(cx, |s, cx| {
+                        cx.notify();
+                        s.working()
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(w, async move |this, cx| {
+            let (tx, rx) = async_channel::bounded(1);
+            let spawned = std::thread::Builder::new()
+                .name("Bucolic 工作线程".into())
+                .stack_size(12 * 1024 * 1024)
+                .spawn(move || {
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(hub, settings, job)))
+                            .unwrap_or_else(|_| Err(anyhow!("无法处理这个文件，原文件未主动删除")));
+                    let _ = tx.send_blocking(result);
+                });
+            let result = match spawned {
+                Ok(_) => rx.recv().await.unwrap_or_else(|_| Err(anyhow!("工作线程意外停止"))),
+                Err(e) => Err(e.into()),
+            };
+            let _ = cx.update(move |w, cx| {
+                let _ = this.update(cx, |s, cx| {
+                    s.busy = None;
+                    match result {
+                        Ok(v) => complete(s, v, w, cx),
+                        Err(e) => s.fail(format!("{e:#}"), cx),
+                    }
+                    cx.emit(TabEvent::Refresh);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.emit(TabEvent::Refresh);
+        cx.notify();
+    }
+
+    fn blank(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let pair =
+            TextPair { docs: [Document::new(""), Document::new("")], diff: Default::default(), base: None };
+        self.install(Loaded { sources: Default::default(), data: Data::Text(pair), mode: Mode::Edit }, w, cx);
+    }
+
+    pub fn sample(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.title = "示例 · 旅行清单".into();
+        let docs = [
+            Document::new(
+                "周末旅行清单\n\n出发时间：周六 08:00\n目的地：青山湖\n同行人数：4 人\n\n随身物品\n  相机和备用电池\n  水壶\n  地图\n\n行程安排\n  上午：环湖散步\n  下午：乘船\n  傍晚：返程\n",
+            ),
+            Document::new(
+                "周末旅行清单\n\n出发时间：周六 07:30\n目的地：青山湖\n同行人数：5 人\n\n随身物品\n  相机和备用电池\n  水壶\n  防晒霜\n  雨伞\n\n行程安排\n  上午：环湖骑行\n  下午：乘船\n  傍晚：返程\n",
+            ),
+        ];
+        let pair = TextPair::new(docs, None, &self.options.text).expect("内置示例");
+        self.install(Loaded { sources: Default::default(), data: Data::Text(pair), mode: Mode::Text }, w, cx);
+        self.info("这是可编辑的示例。点击差异行，再选择向左或向右复制。", cx);
+        cx.emit(TabEvent::Refresh);
+    }
+
+    pub fn load_if_ready(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session(cx);
+        if !session.paths[0].is_empty() && (self.mode == Mode::Edit || !session.paths[1].is_empty()) {
+            self.load(false, w, cx);
+        }
+    }
+
+    fn load(&mut self, refresh: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.working() {
+            return;
+        }
+        let session = self.session(cx);
+        if session.paths[0].is_empty() || self.mode != Mode::Edit && session.paths[1].is_empty() {
+            if self.mode == Mode::Text && self.file.loaded.is_some() {
+                self.recompare_text(w, cx);
+                return;
+            }
+            self.fail(
+                if self.mode == Mode::Edit {
+                    "请先选择文件"
+                } else {
+                    "请分别选择左侧和右侧的位置"
+                },
+                cx,
+            );
+            return;
+        }
+        if self.dirty(cx) {
+            self.confirm(
+                "重新载入",
+                "重新载入会放弃尚未保存的修改。仍要继续吗？",
+                "重新载入",
+                w,
+                cx,
+                move |s, w, cx| s.begin_load(session, refresh, w, cx),
+            );
+            return;
+        }
+        self.begin_load(session, refresh, w, cx);
+    }
+    fn begin_load(&mut self, session: Session, refresh: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(w, cx);
+        if self.mode == Mode::Transfer {
+            self.prepare_transfer(session, w, cx);
+            return;
+        }
+        let current = session.clone();
+        if self.mode.folder() {
+            self.run(
+                "正在比较文件夹",
+                w,
+                cx,
+                move |hub, settings, job| {
+                    let cmp = Comparison::compare_paths(&hub, &session, &settings, refresh, &job)?;
+                    let merge = if session.mode == Mode::FolderMerge {
+                        Some(FolderMerge::prepare(&cmp, &session, &hub, &settings, &job)?)
+                    } else {
+                        None
+                    };
+                    Ok((cmp, merge))
+                },
+                move |s, (cmp, merge), _, cx| {
+                    s.loaded = Some(current.clone());
+                    s.folders.set(cmp, merge, &value(&s.search, cx));
+                    s.scroll = UniformListScrollHandle::new();
+                    s.info(s.folders.summary(), cx);
+                    cx.emit(TabEvent::Recent(current));
+                },
+            );
+        } else {
+            self.run(
+                "正在打开文件",
+                w,
+                cx,
+                move |hub, settings, job| Loaded::open(&hub, &session, &settings, &job),
+                move |s, loaded, w, cx| {
+                    s.install(loaded, w, cx);
+                    s.loaded = Some(current.clone());
+                    cx.emit(TabEvent::Recent(current));
+                },
+            );
+        }
+    }
+
+    pub fn dropped(
+        &mut self,
+        paths: &ExternalPaths,
+        to: Option<Side>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working() || paths.paths().is_empty() {
+            return;
+        }
+        if paths.paths().len() > 1 {
+            for (i, path) in paths.paths().iter().take(2).enumerate() {
+                self.set_path(Side::BOTH[i], &path.display().to_string(), w, cx);
+            }
+        } else {
+            let path = &paths.paths()[0];
+            let side = to.unwrap_or_else(|| {
+                if value(&self.paths[0], cx).is_empty() || self.mode == Mode::Edit {
+                    Side::Left
+                } else {
+                    Side::Right
+                }
+            });
+            self.set_path(side, &path.display().to_string(), w, cx);
+        }
+        self.load_if_ready(w, cx);
+    }
+
+    fn pick(&mut self, slot: Slot, w: &mut Window, cx: &mut Context<Self>) {
+        if self.working() {
+            return;
+        }
+        let folder = self.wants_folder(slot);
+        let (title, kind) = if folder {
+            ("选择文件夹", Picker::Folder)
+        } else if slot == Slot::Output {
+            ("选择合并输出文件", Picker::Save)
+        } else {
+            ("选择文件", Picker::File)
+        };
+        picker(rfd::AsyncFileDialog::new().set_title(title), kind, w, cx, move |s, path, w, cx| {
+            let name = path.display().to_string();
+            match slot {
+                Slot::Path(side) => s.set_path(side, &name, w, cx),
+                Slot::Base => set_input(&s.base, name, w, cx),
+                Slot::Output => set_input(&s.output, name, w, cx),
+            }
+            if slot != Slot::Output {
+                s.load_if_ready(w, cx);
+            }
+        });
+    }
+
+    fn swap(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let [a, b] = self.session(cx).paths;
+        if self.dirty(cx) || self.working() {
+            self.fail("请先完成当前操作并保存修改", cx);
+            return;
+        }
+        self.options.pairing.swap(0, 1);
+        self.set_path(Side::Left, &b, w, cx);
+        self.set_path(Side::Right, &a, w, cx);
+        self.load_if_ready(w, cx);
+    }
+
+    fn select_input(&self, side: Side, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let index = side.index();
+        let name = if self.mode == Mode::Transfer {
+            if side == Side::Left { "来源" } else { "目标" }
+        } else if self.mode == Mode::Edit {
+            "文件"
+        } else {
+            side.label()
+        };
+        h().id(("path-row", index))
+            .flex_1()
+            .gap(px(5.))
+            .child(
+                strong(name, 12.5, if side == Side::Left { p.blue } else { p.green })
+                    .mr(px(2.))
+                    .flex_shrink_0(),
+            )
+            .child(flex().child(Input::new(&self.paths[index]).disabled(self.working()).cleanable(true)))
+            .child(
+                btn(("browse", index), "folder-open", "", Tone::Border, p)
+                    .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
+            )
+            .child(
+                btn(("remote", index), "cloud", "", Tone::Border, p)
+                    .on_click(cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx))),
+            )
+            .on_drop(cx.listener(move |s, files: &ExternalPaths, w, cx| {
+                cx.stop_propagation();
+                s.dropped(files, Some(side), w, cx);
+            }))
+    }
+
+    fn header(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let s = self.session(cx);
+        let starred = self.shared.settings.borrow().favorites.iter().any(|item| item.same_setup(&s));
+        let mut paths = h().gap(px(12.)).w_full().child(self.select_input(Side::Left, p, cx));
+        if self.mode != Mode::Edit {
+            paths = paths
+                .when(self.mode == Mode::Transfer, |pnl| pnl.child(icon("arrow-right", 21., p.accent)))
+                .when(self.mode != Mode::Transfer, |pnl| {
+                    pnl.child(
+                        btn("swap", "arrow-left-right", "", Tone::Ghost, p)
+                            .on_click(cx.listener(|s, _, w, cx| s.swap(w, cx))),
+                    )
+                })
+                .child(self.select_input(Side::Right, p, cx));
+        }
+        let title = if self.mode == Mode::Transfer {
+            "传输预览"
+        } else if self.mode == Mode::Edit {
+            "打开文件"
+        } else if self.mode == Mode::FolderMerge {
+            "分析合并"
+        } else {
+            "开始比较"
+        };
+        let mut root = v()
+            .gap(px(10.))
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.line)
+            .px(px(16.))
+            .pt(px(11.))
+            .pb(px(13.))
+            .flex_shrink_0();
+        let mut bar = h()
+            .gap(px(7.))
+            .child(art(self.mode, 28.))
+            .child(strong(self.mode.label(), 16., p.text))
+            .child(btn("star", "star", "", if starred { Tone::On } else { Tone::Ghost }, p).on_click(
+                cx.listener(|s, _, _, cx| {
+                    let session = s.session(cx);
+                    if session.paths.iter().all(String::is_empty) {
+                        s.fail("请先选择要收藏的位置", cx);
+                        return;
+                    }
+                    cx.emit(TabEvent::Favorite(session));
+                }),
+            ))
+            .child(sep(p));
+        if self.mode.folder() || matches!(self.mode, Mode::Text | Mode::Merge) {
+            bar = bar.child(
+                btn(
+                    "rules",
+                    "sliders-horizontal",
+                    if self.mode.folder() { self.options.compare.label() } else { "比较规则" },
+                    Tone::Ghost,
+                    p,
+                )
+                .on_click(cx.listener(|s, _, w, cx| s.edit_rules(w, cx))),
+            );
+        }
+        if self.mode.folder() {
+            bar = bar.child(btn("archive", "archive", "压缩包 / 快照", Tone::Ghost, p).on_click(
+                cx.listener(|s, _, w, cx| {
+                    let side = if value(&s.paths[0], cx).is_empty() { Side::Left } else { Side::Right };
+                    picker(
+                        rfd::AsyncFileDialog::new().set_title("打开压缩包或快照").add_filter(
+                            "压缩包与快照",
+                            &[
+                                "zip", "jar", "apk", "7z", "tar", "tgz", "tbz2", "txz", "gz", "xz", "bz2",
+                                "zst", "bcsnap",
+                            ],
+                        ),
+                        Picker::File,
+                        w,
+                        cx,
+                        move |s, path, w, cx| {
+                            s.set_path(side, &path.display().to_string(), w, cx);
+                            s.load_if_ready(w, cx);
+                        },
+                    );
+                }),
+            ));
+        }
+        bar = bar
+            .child(flex())
+            .child(
+                btn("reload", "refresh-cw", "刷新", Tone::Ghost, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.load(true, w, cx))),
+            )
+            .child(
+                btn("start", "play", title, Tone::Primary, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.load(false, w, cx))),
+            );
+        root = root.child(bar).child(paths);
+        if self.mode.merge() {
+            root = root.child(
+                h().gap(px(9.))
+                    .child(strong("原稿", 12.5, p.muted))
+                    .child(flex().child(Input::new(&self.base).cleanable(true)))
+                    .child(
+                        btn("base", "folder-open", "", Tone::Border, p)
+                            .on_click(cx.listener(|s, _, w, cx| s.pick(Slot::Base, w, cx))),
+                    )
+                    .child(
+                        btn("base-cloud", "cloud", "", Tone::Border, p)
+                            .on_click(cx.listener(|s, _, w, cx| s.remote(Slot::Base, w, cx))),
+                    )
+                    .child(strong("输出", 12.5, p.muted).ml(px(16.)))
+                    .child(flex().child(Input::new(&self.output).cleanable(true)))
+                    .child(
+                        btn("out", "folder-open", "", Tone::Border, p)
+                            .on_click(cx.listener(|s, _, w, cx| s.pick(Slot::Output, w, cx))),
+                    )
+                    .child(
+                        btn("out-cloud", "cloud", "", Tone::Border, p)
+                            .on_click(cx.listener(|s, _, w, cx| s.remote(Slot::Output, w, cx))),
+                    ),
+            );
+        }
+        root
+    }
+
+    fn footer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let base = h()
+            .h(px(37.))
+            .gap(px(9.))
+            .px(px(16.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(p.line)
+            .bg(if self.error { p.red_bg } else { p.panel });
+        if let Some(active) = &self.busy {
+            let paused = active.job.paused.load(Relaxed);
+            let done = active.job.done.load(Relaxed);
+            let total = active.job.total.load(Relaxed);
+            base.child(icon("loader-circle", 15., p.accent))
+                .child(cut(active.job.description(active.started), 12.5, p.text).flex_1())
+                .when(total > 0, |b| {
+                    b.child(div().h(px(5.)).w(px(170.)).rounded_full().overflow_hidden().bg(p.line).child(
+                        div().h_full().bg(p.primary).w(relative((done as f32 / total as f32).min(1.))),
+                    ))
+                })
+                .child(
+                    btn(
+                        "pause",
+                        if paused { "play" } else { "pause" },
+                        if paused { "继续" } else { "暂停" },
+                        Tone::Ghost,
+                        p,
+                    )
+                    .h(px(26.))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(a) = &s.busy {
+                            a.job.pause(!paused);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(btn("cancel", "square", "停止", Tone::Danger, p).h(px(26.)).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        if let Some(a) = &s.busy {
+                            a.job.cancel();
+                        }
+                        cx.notify();
+                    },
+                )))
+        } else {
+            base.child(icon(
+                if self.error { "circle-alert" } else { "circle-check" },
+                15.,
+                if self.error { p.red } else { p.accent },
+            ))
+            .child(
+                h().id("status-detail")
+                    .flex_1()
+                    .cursor_pointer()
+                    .child(cut(self.status.clone(), 12.5, if self.error { p.red } else { p.muted }))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.show(Dialog::Details("任务详情".into(), vec![s.status.clone()]), cx)
+                    })),
+            )
+            .when(self.folders.receipt.is_some(), |b| {
+                b.child(btn("receipt", "list-checks", "同步记录", Tone::Ghost, p).h(px(26.)).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        if let Some(r) = &s.folders.receipt {
+                            s.show(Dialog::Receipt(r.clone()), cx);
+                        }
+                    }),
+                ))
+            })
+            .when(self.mode.folder(), |b| b.child(text(self.folders.selection_label(), 12., p.muted)))
+            .child(sep(p))
+            .child(
+                btn("global-settings", "settings", "", Tone::Ghost, p)
+                    .h(px(26.))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Settings))),
+            )
+        }
+    }
+
+    fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let ctrl = k.modifiers.control || k.modifiers.platform;
+        if self.confirm.is_some() {
+            if k.key == "escape" {
+                self.confirm = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.modal.is_some() {
+            if k.key == "escape" {
+                self.dismiss(w, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        match (ctrl, k.key.as_str()) {
+            (_, "f5") => self.load(true, w, cx),
+            (_, "f7") => self.next(true, false, w, cx),
+            (_, "f8") => self.next(false, false, w, cx),
+            (true, "f") if self.mode.folder() && k.modifiers.shift => self.find_form(w, cx),
+            (true, "f") if self.mode != Mode::Edit => self.search.update(cx, |s, cx| s.focus(w, cx)),
+            (true, "s") if !self.mode.folder() => self.save_current(k.modifiers.shift, w, cx),
+            (true, "o") => self.pick(Slot::Path(self.side), w, cx),
+            (false, "escape") => {
+                self.focus.focus(w, cx);
+                self.folders.selected.clear();
+                cx.notify();
+            }
+            _ if self.focus.is_focused(w) => {
+                if self.mode.folder() {
+                    self.folder_key(k, w, cx);
+                } else {
+                    self.file_key(k, w, cx);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn next(&mut self, prev: bool, search: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.mode.folder() {
+            self.folder_next(prev, w, cx);
+        } else {
+            self.file_next(prev, search, w, cx);
+        }
+    }
+
+    fn details(&self, title: &str, lines: &[String], p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let data = lines.join("\n");
+        let mut body = v().gap(px(9.));
+        for line in lines.iter().take(500) {
+            body = body.child(text(line.clone(), 13., p.text).flex_shrink_0());
+        }
+        if lines.len() > 500 {
+            body = body.child(text("仅预览前 500 项，可复制全部内容。", 12., p.muted));
+        }
+        modal(
+            700.,
+            title,
+            p,
+            body,
+            h().gap(px(8.))
+                .child(
+                    btn("copy", "copy", "复制全部", Tone::Border, p).on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(data.clone()))
+                    }),
+                )
+                .child(self.cancel("关闭", p, cx)),
+        )
+    }
+    fn cancel(&self, label: &'static str, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        btn("cancel-dialog", "", label, Tone::Border, p).on_click(cx.listener(|s, _, w, cx| s.dismiss(w, cx)))
+    }
+}
+
+impl Render for Tab {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.shared.palette();
+        if self.file.editing
+            && self.mode == Mode::Text
+            && (self.file.live.width != w.viewport_size().width || self.file.live.theme != p.dark)
+        {
+            self.file.live.width = w.viewport_size().width;
+            cx.on_next_frame(w, |s, _, cx| s.mark_editors(cx));
+        }
+        if self.file.wrap && self.file.editing && self.mode == Mode::Text {
+            self.align_wrapped(w, cx);
+        }
+        let body = if self.mode == Mode::Transfer {
+            self.transfer_view(p, cx)
+        } else if self.mode.folder() {
+            self.folder_view(p, w, cx)
+        } else {
+            self.file_view(p, w, cx)
+        };
+        let mut root = v()
+            .relative()
+            .size_full()
+            .bg(p.bg)
+            .overflow_hidden()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::keys))
+            .child(self.header(p, cx))
+            .child(body)
+            .child(self.footer(p, cx));
+        if let Some(pending) = &self.confirm {
+            root = root.child(pending.render(p, cx));
+        } else if let Some(dialog) = &self.modal {
+            let content = match dialog {
+                Dialog::Browser(b) => self.browser_dialog(b, p, cx),
+                Dialog::Find(f) => self.find_dialog(f, p, cx),
+                Dialog::Found(list) => self.found_dialog(list, p, cx),
+                Dialog::Moved(pairs, n) => self.moved_dialog(pairs, *n, p, cx),
+                Dialog::Transfer(t) => self.transfer_preview(t, p, cx),
+                Dialog::Rules(f) => self.rules_dialog(f, p, cx),
+                Dialog::Details(title, lines) => self.details(title, lines, p, cx),
+                Dialog::More => self.folder_menu(p, cx),
+                Dialog::Rename(side, i, field) => self.rename_dialog(*side, *i, field, p, cx),
+                Dialog::Receipt(r) => self.receipt_dialog(r, p, cx),
+                Dialog::Plan(plan) => self.preview(plan, p, cx),
+                Dialog::MergePlan(plan) => self.merge_preview(plan, p, cx),
+                Dialog::FileTools => self.file_tools(p, cx),
+                Dialog::EditData(edit) => self.edit_data_dialog(edit, p, cx),
+                Dialog::SaveAs(data) => self.save_dialog(data, p, cx),
+            };
+            root = root.child(content);
+        }
+        root
+    }
+}

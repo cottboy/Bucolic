@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<title>Bucolic · 使用说明</title>
+<style>
+:root{--paper:#fff;--bg:#f3f7f7;--ink:#152e37;--muted:#506977;--green:#006f5c;--line:#d9e6e5;--light:#e4f5ef;--gold:#824900;--tint:#fff3dc;--blue:#2159a7}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);font:16px/1.85 "Microsoft YaHei UI","PingFang SC",sans-serif;color:var(--ink)}
+a{color:var(--green);text-underline-offset:4px}main{display:grid;grid-template-columns:205px minmax(0,815px);gap:38px;max-width:1125px;margin:auto;padding:44px 28px 68px}
+aside{position:sticky;top:28px;align-self:start}aside a{display:block;padding:7px 0;text-decoration:none;font-size:14px;color:var(--muted)}aside a:hover{text-decoration:underline;color:var(--green)}
+aside strong{font-size:24px;display:flex;align-items:center;gap:10px;font-family:"Segoe UI",sans-serif;letter-spacing:-.6px;margin-bottom:24px}
+article{min-width:0}section,header{border:1px solid var(--line);background:var(--paper);border-radius:16px;padding:28px 34px;margin-bottom:20px;scroll-margin-top:24px}
+header{background:linear-gradient(115deg,var(--paper) 20%,var(--light));padding:32px 34px}header small{letter-spacing:1px;color:var(--green);font-weight:700}
+h1,h2,h3{line-height:1.45;margin:0 0 16px}h1{font-size:30px;margin-top:8px}h2{font-size:22px}h3{font-size:17px;margin-top:24px;color:var(--green)}
+p{margin:12px 0}p:last-child,ul:last-child,ol:last-child{margin-bottom:0}
+li+li{margin-top:8px}ul,ol{margin:12px 0;padding-left:1.4em}li::marker{color:var(--green);font-weight:bold}
+.note,.warning{padding:12px 18px;border-radius:8px;background:var(--light);color:var(--green);font-size:15px}
+.warning{background:var(--tint);color:var(--gold)}code,kbd{font-family:Consolas,"Microsoft YaHei UI",monospace;font-size:.94em;padding:2px 6px;border-radius:5px;background:var(--bg);overflow-wrap:anywhere}kbd{border:1px solid var(--line);white-space:nowrap}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}th{background:var(--bg);color:var(--muted)}td:first-child{font-weight:600;min-width:112px}td{overflow-wrap:anywhere}
+.diagram{display:grid;grid-template-columns:1fr auto 1fr;gap:15px;align-items:center;margin:20px 0}.diagram div{border:1px solid var(--line);border-radius:10px;padding:17px;font-weight:bold}.diagram span{display:block;font-weight:400;font-size:14px;color:var(--muted)}
+.diagram div:first-child{color:var(--blue)}.diagram div:last-child{color:var(--green)}.diagram b{font-size:22px;color:var(--muted)}footer{font-size:13px;color:var(--muted);padding:8px}strong{font-weight:600}
+@media (max-width:780px){main{display:block;padding:18px 12px}aside{position:static;margin:10px 8px 15px}aside strong{margin-bottom:6px}aside a{display:inline-block;margin-right:18px}section,header{padding:20px}h1{font-size:25px}td:first-child{min-width:84px}td,th{padding:8px}.diagram{gap:6px}.diagram div{padding:10px}}
+@media (prefers-color-scheme:dark){:root{--paper:#20272e;--bg:#171d23;--ink:#e9f1f5;--muted:#b4c1cb;--green:#6fe3c7;--line:#384750;--light:#163c36;--gold:#ffca7d;--tint:#403124;--blue:#93bfff}}
+@media print{aside{display:none}main{display:block;padding:0}body{background:white;color:black}section,header{padding:12px 0;border:0}h2,h3{break-after:avoid}tr,.note,.warning{break-inside:avoid}}
+</style>
+<main>
+<aside><strong>
+<svg width="38" height="38" viewBox="0 0 64 64" aria-hidden="true">
+<rect x="1" y="1" width="62" height="62" rx="15" fill="#008774"/>
+<path d="M15 12h19c8.5 0 14.2 4.2 14.2 10.8 0 4.2-2.1 7-5.4 8.8 4.1 1.4 7 4.6 7 9.6C49.8 48.3 44 53 35 53H15V12Z" fill="white"/>
+<path d="M23 20h10.5c4.5 0 6.4 1.6 6.4 4.4s-2.1 4.5-6.4 4.5H23zm0 16h12c4.6 0 6.6 1.6 6.6 4.5S39.3 45 35 45H23z" fill="#008774"/>
+<path d="M10.5 28c11 .5 20 4 22.6 15C21.8 46 12.8 39 10.5 28Z" fill="#c6fec6" stroke="#008774" stroke-width="2"/>
+</svg> Bucolic</strong>
+<a href="#first">第一次使用</a><a href="#quick">只传一个文件</a><a href="#connect">连接网盘或服务器</a><a href="#folders">比较两个文件夹</a><a href="#sync">选择同步方式</a><a href="#backup">找回旧文件</a><a href="#text">文字与合并</a><a href="#more">表格、图片和其他文件</a><a href="#keys">常用快捷键</a><a href="#help">遇到问题</a><a href="#privacy">数据和许可</a>
+</aside>
+<article>
+<header id="first"><small>BUCOLIC · 使用说明</small>
+<h1>先看差异，再决定怎么改</h1>
+<p>解压后双击 <code>Bucolic.exe</code>。第一次可以点右上角的<strong>打开示例</strong>，试着把旅行清单中的一处修改复制到另一边。</p>
+<div class="diagram"><div>左侧<span>例如电脑里的工作文件</span></div><b>⇄</b><div>右侧<span>例如网盘里的备份</span></div></div>
+<p>也可以把两个文件或两个文件夹一起拖到首页。点击星形按钮保存常用组合，在“收藏会话”里可以改名。选中差异后，<strong>向右</strong>用左侧内容更新右侧，<strong>向左</strong>则反过来。</p>
+<p class="note">只想把一份小文件送到有几千个文件的网盘目录？直接用<a href="#quick">快速传文件</a>，不用先比较整个目录。</p>
+</header>
+<section id="quick"><h2>只传一个文件</h2>
+<ol><li>从首页打开<strong>快速传文件</strong>。左侧选择来源文件，右侧选择目标文件夹。上传、下载都一样操作。</li>
+<li>已知道网盘位置时，直接输入 <code>@我的网盘/工作</code> 更快。首次使用请先<a href="#connect">添加连接</a>。</li>
+<li>需要改名时填写新文件名。点<strong>传输预览</strong>，确认目标、大小以及会不会覆盖，再执行。</li></ol>
+<p>这个入口直接检查两条路径。点云朵浏览文件夹时，才会按需读取你打开的目录。默认会把被覆盖的旧文件备份到本机，旧文件越大，备份也越久。</p>
+<p>从远端下载至少 8 MB 的文件时，如果服务器能提供文件版本和续传位置，遇到断线会尝试接着下载。下次传同一份文件也可继续。文件已变、临时内容损坏或服务器不支持续传时会重新开始。上传暂不支持跨任务续传。</p>
+</section>
+<section id="connect"><h2>连接网盘或服务器</h2>
+<p>在<strong>远端连接</strong>中添加连接，取一个容易分辨的名字，按服务商提供的地址和账号填写。先测试，再保存。以后可以点地址栏旁的云朵，也可以输入 <code>@连接名/子目录</code>。</p>
+<table><thead><tr><th>类型</th><th>需要填写的内容</th></tr></thead><tbody>
+<tr><td>WebDAV</td><td>填写服务商提供的完整地址，例如 <code>https://cloud.example.com/dav/</code>。普通网盘的登录网页通常不能使用。</td></tr>
+<tr><td>FTP 或 FTPS</td><td>主机地址、端口和账号。优先选择 FTPS。普通 FTP 可能明文发送密码。FTPS 使用显式加密。</td></tr>
+<tr><td>SFTP</td><td>例如 <code>sftp://files.example.com:22/data</code>。密码和密钥文件选一种。首次信任主机前，请向管理者核实服务器身份。若已记录的主机信息发生变化，先联系管理者。</td></tr>
+<tr><td>S3</td><td>服务地址、存储桶、区域、访问密钥和密钥密码。使用服务商发给你的地址，不要在地址里重复填桶名。空文件夹可能要写入文件才能显示。</td></tr>
+<tr><td>SMB</td><td>可以直接把 <code>\\服务器\共享名\目录</code> 填进左右地址栏。要单独指定账号时，再添加 SMB 连接。</td></tr>
+</tbody></table>
+<p>另有 Azure Blob、Dropbox、OneDrive 和 Google Drive 入口，后面三种需要自行提供有效访问令牌。令牌过期要重新填写，未内置网页登录续期。</p>
+<p class="warning">不要把密码放进地址里。勾选记住后，密码交给 Windows 凭据管理器保管。不勾选时，下次启动可能需要重新填写。不要把个人配置、访问令牌或密钥文件分享给别人。</p>
+</section>
+<section id="folders"><h2>比较两个文件夹</h2>
+<p>选好两边，点击<strong>开始比较</strong>。点击表头可以排序。双击文件夹展开或收起，双击文件查看内容。按住 <kbd>Ctrl</kbd> 多选，按住 <kbd>Shift</kbd> 连选。双击文件打开比较，保存后切回文件夹，程序只更新涉及的文件行，无需重新浏览整个目录。</p>
+<table><thead><tr><th>状态</th><th>怎样理解</th></tr></thead><tbody>
+<tr><td>仅左侧或仅右侧</td><td>这个名称只在一边找到。也可能被改名或移动过，可以在“更多操作”里检查。</td></tr>
+<tr><td>大小时间相同</td><td>快速判断结果，文件内容仍可能不同。对重要文件，选中后点<strong>核对所选</strong>。</td></tr>
+<tr><td>内容相同</td><td>实际读取并核对过两边的内容。</td></tr>
+<tr><td>上次已核对</td><td>已有同步或核对记录，文件信息未显示变化。需要重新确认时可以逐字节核对。</td></tr>
+<tr><td>两侧都修改</td><td>相对于上次记录，两边都有变动。双向更新会跳过这种冲突，请先比较或合并。</td></tr>
+</tbody></table>
+<h3>缩小范围</h3><p>点顶部的<strong>智能比较</strong>即可打开规则。用 <code>*.txt;*.md</code> 只比较指定类型，用 <code>.git;target;*.tmp</code> 排除不关心的内容。还可以限制大小、日期或隐藏项。</p>
+<p>要配对同一目录里的不同文件名，可以分别填写 <code>*_旧版.txt</code> 和 <code>*_新版.txt</code>。完全同名的文件优先。需要临时配对时，按住 Ctrl 选两行，在更多操作里点<strong>比较选中的两份</strong>。</p>
+<p>文件名筛选框只查路径。按 <kbd>Ctrl + Shift + F</kbd> 可以查找文件里的文字。这个搜索会实际读取文件，只处理 16 MB 以内可识别的纯文本，每份文件列出第一处匹配。</p>
+</section>
+<section id="sync"><h2>选择同步方式</h2>
+<p>选择一行或多行，点击方向按钮检查操作清单。没有选择时会处理当前范围内的全部差异。点击预览中的某一行可取消勾选，也可以只保留新增项。</p>
+<table><thead><tr><th>想做什么</th><th>应该怎么选</th></tr></thead><tbody>
+<tr><td>只补上没有的</td><td>选<strong>补齐缺失</strong>。不覆盖已有的同名文件。</td></tr>
+<tr><td>用一侧更新另一侧</td><td>选<strong>向右复制</strong>或<strong>向左复制</strong>。保留目标端独有的文件。按规则判定相同的项目默认跳过。</td></tr>
+<tr><td>无论是否相同都要复制</td><td>先选文件，再从更多操作中选<strong>强制复制</strong>。仍会检查预览之后目标有没有变化。</td></tr>
+<tr><td>两边都在改</td><td>用<strong>双向更新较新文件</strong>。优先看同步记录，否则看修改时间。时间不明或两边都改过时，请手动决定。此模式不会把一边的删除自动传到另一边。</td></tr>
+<tr><td>严格以一侧为准</td><td>使用<strong>镜像</strong>。目标端多余的项目会列入删除清单。确认前仔细检查方向、选择范围和规则。</td></tr>
+</tbody></table>
+<p class="warning">准备镜像前先按 F5 获取最新清单，重要文件建议先逐字节核对。移动会在传完并核对后删除来源。不要把同一个目录或互相包含的目录选作两侧。</p>
+<p>传输中可暂停、继续或停止。已经完成的操作会保留。打开底部<strong>同步记录</strong>查看结果，失败或中断时可只重试未完成的部分。</p>
+</section>
+<section id="backup"><h2>找回旧文件</h2>
+<p>默认在覆盖或删除文件之前保存旧副本。回到首页，打开<strong>本地备份</strong>，按时间和路径找到需要的版本。</p>
+<ul><li><strong>恢复到…</strong> 可为单个文件选择新的位置和名称。</li><li><strong>恢复整批…</strong> 会在所选位置创建新文件夹，把同一次操作的备份按相对路径放回去。多个来源会分开放置。</li></ul>
+<p>恢复前先核对备份内容。自动备份占用本机空间，不包含本来就不存在的新文件，也不会自动撤销整次同步。备份很重要时，请另存一份到其他设备。</p>
+</section>
+<section id="text"><h2>文字比较与合并</h2>
+<p>用 <kbd>F7</kbd> 和 <kbd>F8</kbd> 跳到上一处或下一处差异。点击差异再选方向，可以复制一整段。双击进入编辑，左右能联动滚动，长行可以自动换行。选择<strong>仅差异</strong>可暂时隐藏相同行。</p>
+<p>比较规则能忽略空格、空行、大小写、换行格式、部分代码注释或指定的匹配内容。整理 JSON 后比较会改变展示格式，保存提取或整理后的内容时请另选新文件。</p>
+<h3>合并两个人的修改</h3>
+<ol><li>在<strong>文本合并</strong>或<strong>文件夹合并</strong>中分别选择两个修改版。</li><li>有共同原稿时把修改前的版本填进“原稿”。改在不同地方的内容会尝试自动合并。</li><li>两边改了同一处时，检查冲突后选择一侧、都保留或手工编辑。确认结果后保存到独立位置。</li></ol>
+<p>在文件夹合并里，双击一份有冲突的纯文本文件。处理完后点<strong>交回文件夹合并</strong>，该行会标为“手动合并”。此时内容还在内存中，请回到<strong>合并预览</strong>确认整批输出。关闭尚未输出的任务会丢失手动结果。</p>
+<p>文件夹合并要求输出目录独立且已存在。合并时不会清空输出目录里原有的其他文件。建议从空文件夹开始。</p>
+</section>
+<section id="more"><h2>表格、图片和其他文件</h2>
+<h3>表格</h3><p>可比较 CSV、TSV、Excel、ODS 和静态网页表格。比较网页表格时请从<strong>表格比较</strong>打开。右侧的列顺序不同时勾选按列名对齐，行顺序不同时填入能标识每行的关键列编号。编号从 1 开始。数值误差为零时，<code>001</code> 和 <code>1</code> 会显示为不同。</p>
+<p>用 F7、F8 逐格查看差异，双击可修改。方向按钮复制整行，更多操作里可以只复制当前格。保存为新的 XLSX 时，会将全部工作表的已读取数据写成文字，原来的公式、样式、图表和宏不会写进副本。请保留原件。</p>
+<h3>图片</h3><p>并排查看、突出差异、透明叠加或左右划分。移动鼠标查看同一位置的颜色，按住 Ctrl 滚动缩放，放大后拖动平移。容差越大，忽略的细小色差越多。导出为 PNG 可保留差异或合成预览。</p>
+<h3>其他格式</h3>
+<ul><li>PDF、Word、PowerPoint、ODT 和 RTF 主要提取文字。扫描图片、排版、批注和样式可能不会显示。</li>
+<li>十六进制比较可查看和编辑字节。媒体比较可读取支持的音视频标签、分辨率、帧率、音轨和字幕属性。本机超过 64 MB 的文件只读媒体属性，无法据此确认画面和声音完全一致，版本比较读取 Windows 程序或组件的版本信息。</li>
+<li>注册表比较可打开 <code>.reg</code> 文件或输入本机注册表路径，例如 <code>HKCU\Software</code>。它只读数据，不修改系统注册表。</li>
+<li>文件夹窗口的<strong>压缩包 / 快照</strong>可以打开 ZIP、7z、TAR 等。普通未加密 ZIP 支持写入，其余压缩格式主要用于读取。目录快照只保存名称等信息，不含文件内容。</li>
+<li>在更多操作中可导出网页、表格或 JSON 报告。分享前检查文件路径、文件名及正文中是否有私人信息。</li></ul>
+</section>
+<section id="keys"><h2>常用快捷键</h2>
+<table><tbody>
+<tr><td><kbd>Ctrl + N</kbd></td><td>回到首页</td></tr><tr><td><kbd>Ctrl + T</kbd></td><td>新建文件夹比较</td></tr>
+<tr><td><kbd>Ctrl + Tab</kbd> / <kbd>Ctrl + W</kbd></td><td>切换或关闭标签</td></tr>
+<tr><td><kbd>F5</kbd></td><td>强制重新读取和比较</td></tr>
+<tr><td><kbd>F7</kbd> / <kbd>F8</kbd></td><td>上一处或下一处差异</td></tr>
+<tr><td><kbd>Ctrl + F</kbd></td><td>查找，回车跳到下一处</td></tr>
+<tr><td><kbd>Ctrl + ←</kbd> / <kbd>Ctrl + →</kbd></td><td>向左或向右复制，文件夹操作先显示预览</td></tr>
+<tr><td><kbd>Ctrl + Shift + ←</kbd> / <kbd>→</kbd></td><td>表格只复制选中的格子</td></tr>
+<tr><td><kbd>Ctrl + S</kbd> / <kbd>Ctrl + Shift + S</kbd></td><td>保存或另存为</td></tr>
+<tr><td><kbd>F2</kbd> / <kbd>Delete</kbd></td><td>重命名或预览删除当前侧所选项目</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>关闭弹窗或清除选择</td></tr>
+</tbody></table>
+</section>
+<section id="help"><h2>遇到问题</h2>
+<h3>网盘里刚改的文件没有出现</h3><p>按 F5 可以立即获取最新清单。默认会保留远端清单 120 秒，这段时间内重新打开 Bucolic 或直接传一个文件，仍可沿用上次的清单。从其他设备做的改动可能要刷新后才显示。可以在设置中缩短保留时间，填 0 即关闭清单复用。</p>
+<h3>小文件仍然很慢</h3><p>单个文件优先用快速传文件。批量操作默认同时处理 8 份，服务商限制连接数时可以降到 4 或 2。开启写后核对会重新读取内容。服务器的限速和网络延迟也会影响速度。</p>
+<h3>提示文件发生变化</h3><p>程序会停下有冲突的操作。按 F5 重新比较，确认哪一份是你想保留的版本，再预览或合并。不要反复强制覆盖。</p>
+<h3>在文件管理器里使用</h3><p>安装时可以选装右键菜单。先右键一个项目，选择“Bucolic 选作左侧”，再右键另一份选择“Bucolic 与左侧比较”。Windows 11 可在“显示更多选项”里找。选择记录在 24 小时后失效。</p>
+</section>
+<section id="privacy"><h2>数据和许可</h2>
+<p>设置、会话、远端清单、未完成的下载和备份保存在当前 Windows 用户的 <code>%LOCALAPPDATA%\Bucolic\data</code>。清理缓存不会删除本地备份。备份和暂存下载含实际文件内容，请注意这台电脑的访问权限。</p>
+<p>Bucolic 是免费开源软件，采用 GNU GPL 第 3 版。参阅同目录中的 <a href="LICENSE">LICENSE</a> 和<a href="第三方许可.txt">第三方许可</a>。安装或解压后都可离线使用本地比较功能。</p>
+</section>
+<footer>Bucolic · <a href="#first">返回顶部</a></footer>
+</article></main></html>

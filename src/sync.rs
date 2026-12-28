@@ -1,0 +1,1044 @@
+mod download;
+use crate::{
+    compare::{Basis, Comparison, Item, Since, Status, canonical, hash},
+    config::{Settings, app_dir, atomic_file},
+    job::{Job, Metered, workers},
+    model::{Side, Stamp, digest, format_size, millis, parent},
+    storage::{FileRef, Hub, Reader, Reservation, Store},
+};
+use anyhow::{Context, Result, ensure};
+pub use download::clear as clear_downloads;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    path::PathBuf,
+    sync::atomic::Ordering::Relaxed,
+    time::{Instant, SystemTime},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Strategy {
+    Copy(Side),
+    Force(Side),
+    Missing(Side),
+    Mirror(Side),
+    Newer,
+    FillBoth,
+    Remove(Side),
+    Move(Side),
+}
+
+impl Strategy {
+    pub fn label(self) -> &'static str {
+        use Side::{Left, Right};
+        match self {
+            Self::Copy(Left) => "左侧复制到右侧",
+            Self::Copy(Right) => "右侧复制到左侧",
+            Self::Force(Left) => "强制向右复制",
+            Self::Force(Right) => "强制向左复制",
+            Self::Missing(Left) => "向右补齐缺失",
+            Self::Missing(Right) => "向左补齐缺失",
+            Self::Mirror(Left) => "以左侧为准镜像到右侧",
+            Self::Mirror(Right) => "以右侧为准镜像到左侧",
+            Self::Newer => "双向更新较新文件",
+            Self::FillBoth => "双向补齐缺失",
+            Self::Remove(Left) => "删除左侧所选",
+            Self::Remove(Right) => "删除右侧所选",
+            Self::Move(Left) => "移动到右侧",
+            Self::Move(Right) => "移动到左侧",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum Action {
+    Copy(Side),
+    Mkdir(Side),
+    Delete(Side),
+    Move(Side),
+}
+impl Action {
+    pub fn destination(self) -> Side {
+        match self {
+            Self::Copy(s) | Self::Move(s) => s.other(),
+            Self::Mkdir(s) | Self::Delete(s) => s,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        use Side::{Left, Right};
+        match self {
+            Self::Copy(Left) => "左 → 右",
+            Self::Copy(Right) => "右 → 左",
+            Self::Move(Left) => "移到右侧",
+            Self::Move(Right) => "移到左侧",
+            Self::Mkdir(Left) => "左侧建目录",
+            Self::Mkdir(Right) => "右侧建目录",
+            Self::Delete(Left) => "删除左侧",
+            Self::Delete(Right) => "删除右侧",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Operation {
+    pub row: usize,
+    pub action: Action,
+    pub key: String,
+    pub source: Option<Item>,
+    pub old: Option<Stamp>,
+}
+
+impl Operation {
+    pub fn size(&self) -> u64 {
+        self.source.as_ref().map_or(0, |i| i.stamp.size)
+    }
+    pub fn overwrite(&self) -> bool {
+        matches!(self.action, Action::Copy(_) | Action::Move(_)) && self.old.is_some()
+    }
+    pub fn removes(&self) -> bool {
+        matches!(self.action, Action::Delete(_) | Action::Move(_))
+    }
+    pub fn description(&self) -> String {
+        let reason = if self.overwrite() {
+            "覆盖"
+        } else if matches!(self.action, Action::Copy(_)) {
+            "新增"
+        } else {
+            ""
+        };
+        format!("{}  {reason}    {}", self.action.label(), self.key)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub strategy: Strategy,
+    pub operations: Vec<Operation>,
+    pub skipped: Vec<(usize, String)>,
+}
+
+impl Plan {
+    pub fn build(cmp: &Comparison, strategy: Strategy, selection: &BTreeSet<usize>) -> Result<Self> {
+        Self::scope(cmp, strategy, selection, true)
+    }
+    pub fn filtered(cmp: &Comparison, strategy: Strategy, selection: &BTreeSet<usize>) -> Result<Self> {
+        ensure!(!selection.is_empty(), "筛选范围内没有要处理的文件");
+        Self::scope(cmp, strategy, selection, false)
+    }
+    fn scope(
+        cmp: &Comparison,
+        strategy: Strategy,
+        selection: &BTreeSet<usize>,
+        expand: bool,
+    ) -> Result<Self> {
+        ensure!(cmp.stores.iter().all(Store::readable), "目录快照仅供比较，不含可传输的内容");
+        ensure!(
+            !cmp.stores[0].overlaps(&cmp.stores[1]),
+            "两边是同一个文件夹或互相包含，为避免循环复制，请更换位置"
+        );
+        if matches!(strategy, Strategy::Remove(_) | Strategy::Move(_) | Strategy::Force(_)) {
+            ensure!(!selection.is_empty(), "请先选择要操作的项目");
+        }
+        if matches!(strategy, Strategy::Mirror(_)) {
+            ensure!(
+                cmp.summary.errors == 0 && cmp.summary.conflicts == 0,
+                "请先处理读取失败或冲突，再执行镜像"
+            );
+            ensure!(cmp.options.recursive, "镜像前需要比较所有子文件夹");
+        }
+        let case = cmp.options.match_case;
+        let mut plan = Self { strategy, operations: vec![], skipped: vec![] };
+        let mut dirs = HashMap::new();
+        let mut chosen_dirs = HashSet::new();
+        let mut scheduled = HashSet::new();
+        let mut targets = HashSet::new();
+        let mut destination_dirs = HashMap::<(Side, usize), String>::new();
+        for (i, row) in cmp.rows.iter().enumerate() {
+            if row.is_dir() {
+                let key = canonical(&row.path, case);
+                if expand && selection.contains(&i) {
+                    chosen_dirs.insert(key.clone());
+                }
+                dirs.insert(key, i);
+            }
+        }
+        for (index, row) in cmp.rows.iter().enumerate() {
+            if !selection.is_empty() && !selection.contains(&index) {
+                let mut upper = parent(&row.path);
+                let mut selected = false;
+                while !upper.is_empty() {
+                    if chosen_dirs.contains(&canonical(upper, case)) {
+                        selected = true;
+                        break;
+                    }
+                    upper = parent(upper);
+                }
+                if !selected {
+                    continue;
+                }
+            }
+            if matches!(row.status, Status::Conflict | Status::Error | Status::Skipped) {
+                plan.skipped.push((index, row.detail.clone()));
+                continue;
+            }
+            let action = match strategy {
+                Strategy::Remove(s) => row.item(s).map(|_| Action::Delete(s)),
+                Strategy::Move(s) => row.item(s).map(|_| Action::Move(s)),
+                Strategy::Force(s) => row.item(s).map(|_| Action::Copy(s)),
+                _ if row.status == Status::Same => None,
+                Strategy::Copy(s) => row.item(s).map(|_| Action::Copy(s)),
+                Strategy::Missing(s) => row.status.single().filter(|v| *v == s).map(Action::Copy),
+                Strategy::Mirror(s) => {
+                    Some(if row.item(s).is_some() { Action::Copy(s) } else { Action::Delete(s.other()) })
+                }
+                Strategy::FillBoth => row.status.single().map(Action::Copy),
+                Strategy::Newer => {
+                    if row.since == Since::Both {
+                        plan.skipped.push((index, "上次同步后两边都改过，请选择方向或合并".into()));
+                        continue;
+                    }
+                    let from = row.status.single().or_else(|| match row.since {
+                        Since::One(s) => Some(s),
+                        _ => row.newer(),
+                    });
+                    if from.is_none() && !row.is_dir() {
+                        plan.skipped.push((index, "无法确定哪一侧较新，请选择方向".into()));
+                    }
+                    from.map(Action::Copy)
+                }
+            };
+            let Some(action) = action else { continue };
+            let dest = action.destination();
+            ensure!(cmp.stores[dest.index()].writable(), "{}不支持写入，请将文件复制到其他位置", dest);
+            let old = row.stamp(dest).cloned();
+            let mut key = row.item(dest).map_or_else(|| row.path.clone(), |i| i.path.clone());
+            let mut source = None;
+            let mut actual = action;
+            let mut upper = parent(&row.path);
+            let mut pending = vec![];
+            let mut blocked = false;
+            while !upper.is_empty() {
+                if let Some(&idx) = dirs.get(&canonical(upper, case)) {
+                    let dir = &cmp.rows[idx];
+                    if matches!(dir.status, Status::Conflict | Status::Error | Status::Skipped) {
+                        blocked = true;
+                        break;
+                    }
+                    if dir.item(dest).is_none() {
+                        pending.push(idx);
+                    }
+                } else {
+                    blocked = true;
+                    break;
+                }
+                upper = parent(upper);
+            }
+            if blocked {
+                plan.skipped.push((index, "上级目录冲突或被过滤".into()));
+                continue;
+            }
+            if let Action::Copy(from) | Action::Move(from) = action {
+                if matches!(action, Action::Move(_)) {
+                    ensure!(cmp.stores[from.index()].writable(), "来源只支持读取，不能移动");
+                }
+                let item = row.item(from).context("找不到来源文件")?;
+                if old.is_none() {
+                    // 目标上级目录可能与来源大小写不同，沿用目标一侧的实际名称。
+                    let mut upper = parent(&item.path);
+                    while !upper.is_empty() {
+                        if let Some(&dir) = dirs.get(&canonical(upper, case))
+                            && let Some(existing) = cmp.rows[dir].item(dest)
+                        {
+                            key = format!("{}{}", existing.path, &item.path[upper.len()..]);
+                            break;
+                        }
+                        upper = parent(upper);
+                    }
+                }
+                if item.stamp.is_dir() {
+                    destination_dirs.insert((dest, index), key.clone());
+                    if matches!(action, Action::Move(_))
+                        && expand
+                        && cmp.options.recursive
+                        && !cmp.stores[from.index()].virtual_dirs()
+                        && !cmp.stores[dest.index()].virtual_dirs()
+                    {
+                        // 文件全部核对并移走后，只删除空的来源目录。保留未选择的内容。
+                        plan.operations.push(Operation {
+                            row: index,
+                            action: Action::Delete(from),
+                            key: item.path.clone(),
+                            source: None,
+                            old: Some(item.stamp.clone()),
+                        });
+                    }
+                    if old.is_some()
+                        || cmp.stores[dest.index()].virtual_dirs()
+                        || !scheduled.insert((dest, index))
+                    {
+                        continue;
+                    }
+                    actual = Action::Mkdir(dest);
+                } else {
+                    source = Some(item.clone());
+                }
+                for idx in pending.into_iter().rev() {
+                    if !cmp.stores[dest.index()].virtual_dirs() && scheduled.insert((dest, idx)) {
+                        let dir = &cmp.rows[idx];
+                        let levels = dir.path.matches('/').count() + 1;
+                        let path = destination_dirs
+                            .get(&(dest, idx))
+                            .cloned()
+                            .unwrap_or_else(|| key.split('/').take(levels).collect::<Vec<_>>().join("/"));
+                        plan.operations.push(Operation {
+                            row: idx,
+                            action: Action::Mkdir(dest),
+                            key: path,
+                            source: None,
+                            old: None,
+                        });
+                    }
+                }
+            } else if row.is_dir() && (!cmp.options.recursive || cmp.stores[dest.index()].virtual_dirs()) {
+                plan.skipped.push((index, "未展开的目录或虚拟目录不会删除".into()));
+                continue;
+            }
+            let guard = canonical(&key, cmp.stores[dest.index()].local_root.is_none() || !cfg!(windows));
+            ensure!(targets.insert((dest, guard)), "有多个项目会写入同一路径，已取消计划");
+            plan.operations.push(Operation { row: index, action: actual, key, source, old });
+        }
+        plan.operations.sort_by_key(|op| {
+            let depth = op.key.matches('/').count();
+            match op.action {
+                Action::Mkdir(_) => (0, depth),
+                Action::Copy(_) | Action::Move(_) => (1, 0),
+                Action::Delete(_) if op.old.as_ref().is_some_and(Stamp::is_dir) => (3, usize::MAX - depth),
+                Action::Delete(_) => (2, 0),
+            }
+        });
+        Ok(plan)
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.operations.iter().map(Operation::size).fold(0, u64::saturating_add)
+    }
+    pub fn summary(&self) -> String {
+        self.summary_if(|_| true)
+    }
+
+    pub fn summary_if(&self, include: impl Fn(usize) -> bool) -> String {
+        let (mut copied, mut dirs, mut removed, mut overwritten, mut omitted) =
+            (0, 0, 0, 0, self.skipped.len());
+        let mut size = 0u64;
+        for (i, op) in self.operations.iter().enumerate() {
+            if !include(i) {
+                omitted += 1;
+                continue;
+            }
+            if op.removes() {
+                removed += 1;
+            }
+            if op.overwrite() {
+                overwritten += 1;
+            }
+            if matches!(op.action, Action::Mkdir(_)) {
+                dirs += 1;
+            }
+            if op.source.is_some() {
+                copied += 1;
+                size = size.saturating_add(op.size());
+            }
+        }
+        format!(
+            "传输 {copied} 项（{}）  ·  覆盖 {overwritten} 项  ·  删除 {removed} 项  ·  建目录 {dirs} 个  ·  跳过 {omitted} 项",
+            format_size(size)
+        )
+    }
+
+    pub fn run(&self, cmp: &Comparison, settings: &Settings, job: &Job) -> Result<Outcome> {
+        let start = Instant::now();
+        let affected = self.operations.iter().flat_map(|op| {
+            let dest = (&cmp.stores[op.action.destination().index()], op.key.as_str());
+            let source = match (op.action, &op.source) {
+                (Action::Move(s), Some(item)) => Some((&cmp.stores[s.index()], item.path.as_str())),
+                _ => None,
+            };
+            std::iter::once(dest).chain(source)
+        });
+        let _reservation = Reservation::take(affected)?;
+        let pool = workers(settings.workers)?;
+        job.start(self.operations.len(), self.strategy.label());
+        let backup = Backup::new(settings.backup)?;
+        let drafts = Side::BOTH.map(|side| {
+            if matches!(self.strategy, Strategy::Move(_))
+                || !self.operations.iter().any(|op| op.action.destination() == side)
+            {
+                None
+            } else {
+                cmp.stores[side.index()].staged()
+            }
+        });
+        let stores = Side::BOTH.map(|s| drafts[s.index()].as_ref().unwrap_or(&cmp.stores[s.index()]));
+        let mut out = Outcome::default();
+        let mut blocked_deletes = false;
+        let mut index = 0;
+        while index < self.operations.len() {
+            if job.cancelled.load(Relaxed) {
+                out.cancelled = true;
+                break;
+            }
+            let first = &self.operations[index];
+            let category = |op: &Operation| match op.action {
+                Action::Mkdir(_) => (0, op.key.matches('/').count()),
+                Action::Copy(_) | Action::Move(_) => (1, 0),
+                Action::Delete(_) if op.old.as_ref().is_some_and(Stamp::is_dir) => {
+                    (3, op.key.matches('/').count())
+                }
+                Action::Delete(_) => (2, 0),
+            };
+            let group = category(first);
+            if group.0 >= 2 && blocked_deletes {
+                out.errors.push((first.row, "前面的操作失败，剩余删除已停止".into()));
+                break;
+            }
+            let end = index + self.operations[index..].iter().take_while(|o| category(o) == group).count();
+            let results = pool.install(|| {
+                self.operations[index..end]
+                    .par_iter()
+                    .map(|op| {
+                        if job.cancelled.load(Relaxed) {
+                            return None;
+                        }
+                        let action = execute(op, cmp, &stores, settings, &backup, job, self.strategy);
+                        job.advance();
+                        if action.is_err() {
+                            job.failed.fetch_add(1, Relaxed);
+                        }
+                        Some((op, action))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (op, result) in results.into_iter().flatten() {
+                match result {
+                    Ok(stamp) => {
+                        out.updates.push(Update {
+                            row: op.row,
+                            dest: op.action.destination(),
+                            path: op.key.clone(),
+                            stamp,
+                            moved: matches!(op.action, Action::Move(_)),
+                        });
+                    }
+                    Err(e) => {
+                        blocked_deletes = true;
+                        out.errors.push((op.row, format!("{}，{e:#}", op.key)));
+                    }
+                }
+            }
+            index = end;
+        }
+        out.cancelled = job.cancelled.load(Relaxed);
+        for side in Side::BOTH {
+            if let Some(draft) = &drafts[side.index()] {
+                let result = if out.cancelled || !out.errors.is_empty() {
+                    Err(anyhow::anyhow!("有操作未完成，原压缩包已保留"))
+                } else {
+                    draft.commit()
+                };
+                if let Err(e) = result {
+                    out.updates.retain(|u| u.dest != side);
+                    out.errors.push((0, format!("{}压缩包，{e:#}", side)));
+                } else {
+                    for update in out.updates.iter_mut().filter(|u| u.dest == side && u.stamp.is_some()) {
+                        update.stamp = draft.stat(&update.path)?;
+                    }
+                }
+            }
+        }
+        out.bytes = out.updates.iter().filter_map(|u| u.stamp.as_ref()).map(|v| v.size).sum();
+        cmp.stores[0].flush();
+        out.elapsed_ms = start.elapsed().as_millis();
+        Ok(out)
+    }
+}
+
+fn execute(
+    op: &Operation,
+    cmp: &Comparison,
+    stores: &[&Store; 2],
+    settings: &Settings,
+    backup: &Backup,
+    job: &Job,
+    strategy: Strategy,
+) -> Result<Option<Stamp>> {
+    job.check()?;
+    let d = op.action.destination();
+    let target = stores[d.index()];
+    let old = op.old.as_ref();
+    match op.action {
+        Action::Mkdir(_) => {
+            if let Some(found) = target.stat(&op.key)? {
+                ensure!(found.is_dir(), "目标已被文件占用");
+                return Ok(Some(found));
+            }
+            target.mkdir(&op.key)?;
+            Ok(Some(Stamp::dir()))
+        }
+        Action::Delete(_) => {
+            let old = old.context("文件已不存在")?;
+            target.checked(&op.key, Some(old))?;
+            backup.preserve(target, &op.key, old, job)?;
+            job.check()?;
+            if matches!(strategy, Strategy::Mirror(_))
+                && matches!(cmp.rows[op.row].status, Status::LeftOnly | Status::RightOnly)
+            {
+                let other = stores[d.other().index()];
+                other.checked(&op.key, None)?;
+            }
+            if target.remote {
+                target.checked(&op.key, Some(old))?;
+            }
+            target.delete(&op.key, old)?;
+            Ok(None)
+        }
+        Action::Copy(s) | Action::Move(s) => {
+            let source = stores[s.index()];
+            let item = op.source.as_ref().context("没有源文件")?;
+            let transfer = Transfer {
+                from: FileRef { store: source.clone(), key: item.path.clone() },
+                to: FileRef { store: target.clone(), key: op.key.clone() },
+                source: item.stamp.clone(),
+                old: old.cloned(),
+            };
+            let stamp = transfer.copy(
+                backup,
+                settings.verify || matches!(op.action, Action::Move(_)),
+                settings.resume,
+                job,
+            )?;
+            if matches!(op.action, Action::Move(_)) {
+                source.checked(&item.path, Some(&item.stamp))?;
+                backup.preserve(source, &item.path, &item.stamp, job)?;
+                job.check()?;
+                target.checked(&op.key, Some(&stamp))?;
+                if source.remote {
+                    source.checked(&item.path, Some(&item.stamp))?;
+                }
+                source.delete(&item.path, &item.stamp)?;
+            }
+            Ok(Some(stamp))
+        }
+    }
+}
+
+pub struct Update {
+    pub row: usize,
+    pub dest: Side,
+    pub path: String,
+    pub stamp: Option<Stamp>,
+    pub moved: bool,
+}
+
+#[derive(Default)]
+pub struct Outcome {
+    pub updates: Vec<Update>,
+    pub errors: Vec<(usize, String)>,
+    pub cancelled: bool,
+    pub elapsed_ms: u128,
+    pub bytes: u64,
+}
+
+impl Outcome {
+    pub fn summary(&self) -> String {
+        format!(
+            "{}，完成 {} 项（{}），失败 {} 项，用时 {:.2} 秒",
+            if self.cancelled {
+                "已停止"
+            } else if self.errors.is_empty() {
+                "操作完成"
+            } else {
+                "部分操作未完成"
+            },
+            self.updates.len(),
+            format_size(self.bytes),
+            self.errors.len(),
+            self.elapsed_ms as f64 / 1000.
+        )
+    }
+
+    /// 取消或失败后仅保留未完成的操作。保留预览时的文件状态，重试时也要重新确认。
+    pub fn apply_plan(&self, cmp: &mut Comparison, mut plan: Plan) -> Option<Plan> {
+        if !self.cancelled && self.errors.is_empty() {
+            self.apply(cmp);
+            return None;
+        }
+        let done: HashSet<_> = self.updates.iter().map(|u| (u.row, u.dest)).collect();
+        plan.operations.retain(|op| !done.contains(&(op.row, op.action.destination())));
+        plan.skipped.clear();
+        let names: HashMap<_, _> =
+            plan.operations.iter().map(|op| (op.row, cmp.rows[op.row].path.clone())).collect();
+        self.apply(cmp);
+        let indices: HashMap<_, _> = cmp.rows.iter().enumerate().map(|(i, r)| (r.path.as_str(), i)).collect();
+        plan.operations.retain_mut(|op| {
+            if let Some(&i) = indices.get(names[&op.row].as_str()) {
+                op.row = i;
+                true
+            } else {
+                false
+            }
+        });
+        (!plan.operations.is_empty()).then_some(plan)
+    }
+
+    /// 只更新实际成功的行，避免为了同步一个小文件再次获取整棵目录树。
+    pub fn apply(&self, cmp: &mut Comparison) {
+        for u in &self.updates {
+            let row = &mut cmp.rows[u.row];
+            row.items[u.dest.index()] = u.stamp.clone().map(|stamp| Item { path: u.path.clone(), stamp });
+            if u.moved {
+                row.items[u.dest.other().index()] = None;
+            }
+            row.status = match row.items {
+                [Some(_), Some(_)] => Status::Same,
+                [None, Some(_)] => Status::RightOnly,
+                [Some(_), None] => Status::LeftOnly,
+                _ => continue,
+            };
+            row.detail = "已同步".into();
+            row.basis = Basis::Synced;
+            row.since = Since::Unchanged;
+            if row.status == Status::Same {
+                cmp.history.remember(row);
+            }
+        }
+        // S3 和 Azure 的上级目录由文件路径推导，写入首个文件后立即在另一侧显示。
+        for side in Side::BOTH {
+            if !cmp.stores[side.index()].virtual_dirs() {
+                continue;
+            }
+            let mut added = HashMap::new();
+            for u in self.updates.iter().filter(|u| u.dest == side && u.stamp.is_some()) {
+                let mut dir = parent(&u.path);
+                while !dir.is_empty() {
+                    if added.insert(canonical(dir, cmp.options.match_case), dir.to_owned()).is_some() {
+                        break;
+                    }
+                    dir = parent(dir);
+                }
+            }
+            if !added.is_empty() {
+                for row in cmp.rows.iter_mut().filter(|row| row.is_dir() && row.item(side).is_none()) {
+                    if let Some(path) = added.remove(&canonical(&row.path, cmp.options.match_case)) {
+                        row.items[side.index()] = Some(Item { path, stamp: Stamp::dir() });
+                        row.status = Status::Same;
+                        row.detail = "文件夹".into();
+                    }
+                }
+            }
+        }
+        cmp.rows.retain(|r| r.items.iter().any(Option::is_some));
+        cmp.summarize();
+        cmp.history.save();
+    }
+}
+
+pub struct Backup {
+    folder: Option<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct BackupRecord {
+    pub original: String,
+    pub relative: String,
+    pub location: String,
+    pub checksum: String,
+    pub stamp: Stamp,
+    pub created: i64,
+    #[serde(skip)]
+    pub file: PathBuf,
+}
+
+pub fn backups_dir() -> Result<PathBuf> {
+    Ok(app_dir()?.join("backups"))
+}
+
+impl Backup {
+    pub fn new(enabled: bool) -> Result<Self> {
+        let folder = if enabled {
+            Some(backups_dir()?.join(format!(
+                "{}-{}",
+                chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                &uuid::Uuid::new_v4().to_string()[..8]
+            )))
+        } else {
+            None
+        };
+        Ok(Self { folder })
+    }
+
+    pub fn preserve(&self, store: &Store, key: &str, old: &Stamp, job: &Job) -> Result<()> {
+        let Some(folder) = &self.folder else { return Ok(()) };
+        if !old.file() {
+            return Ok(());
+        }
+        job.check()?;
+        fs::create_dir_all(folder)?;
+        let original = store.path(key);
+        let id = digest(format!("{}:{key}", store.id()));
+        let path = folder.join(format!("{id}.bak"));
+        let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
+        let mut reader = Metered::new(store.read(key)?, job);
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0; old.size.clamp(1, 256 * 1024) as usize];
+        let mut bytes = 0u64;
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            bytes += n as u64;
+            ensure!(bytes <= old.size, "备份过程中来源已变化");
+            hasher.update(&buffer[..n]);
+            tmp.write_all(&buffer[..n])?;
+        }
+        ensure!(bytes == old.size, "备份时文件已变化，取消本次操作");
+        tmp.flush()?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(&path)?;
+        let record = BackupRecord {
+            original,
+            relative: key.to_owned(),
+            location: digest(store.id()),
+            checksum: hasher.finalize().to_hex().to_string(),
+            stamp: old.clone(),
+            created: millis(SystemTime::now()),
+            file: path,
+        };
+        atomic_file(&folder.join(format!("{id}.json")), &serde_json::to_vec(&record)?)?;
+        Ok(())
+    }
+
+    pub fn list() -> Result<Vec<BackupRecord>> {
+        let dir = backups_dir()?;
+        let mut entries = vec![];
+        if !dir.try_exists()? {
+            return Ok(entries);
+        }
+        for group in fs::read_dir(dir)? {
+            let group = group?;
+            if !group.file_type()?.is_dir() {
+                continue;
+            }
+            for f in fs::read_dir(group.path())? {
+                let f = f?;
+                if !f.file_type()?.is_file()
+                    || f.path().extension().is_none_or(|e| e != "json")
+                    || f.metadata()?.len() > 1024 * 1024
+                {
+                    continue;
+                }
+                if let Ok(mut record) = serde_json::from_reader::<_, BackupRecord>(File::open(f.path())?) {
+                    record.file = f.path().with_extension("bak");
+                    if crate::model::validate_key(&record.relative).is_ok()
+                        && record.stamp.file()
+                        && fs::symlink_metadata(&record.file).is_ok_and(|m| m.is_file())
+                    {
+                        entries.push(record);
+                    }
+                }
+            }
+        }
+        entries.sort_by_key(|b| std::cmp::Reverse(b.created));
+        Ok(entries)
+    }
+}
+
+pub fn save_file(
+    file: &FileRef,
+    data: Vec<u8>,
+    old: Option<&Stamp>,
+    settings: &Settings,
+    job: &Job,
+) -> Result<Stamp> {
+    let _reservation = Reservation::take([(&file.store, file.key.as_str())])?;
+    file.store.checked(&file.key, old)?;
+    if let Some(old) = old {
+        Backup::new(settings.backup)?.preserve(&file.store, &file.key, old, job)?;
+    }
+    job.check()?;
+    let stamp = file.put(data, old)?;
+    file.store.flush();
+    Ok(stamp)
+}
+
+pub fn restore_file(record: &BackupRecord, dest: &FileRef, old: Option<&Stamp>, job: &Job) -> Result<Stamp> {
+    let _reservation = Reservation::take([(&dest.store, dest.key.as_str())])?;
+    let file = record.verified(job)?;
+    dest.store.checked(&dest.key, old)?;
+    if let Some(v) = old {
+        Backup::new(true)?.preserve(&dest.store, &dest.key, v, job)?;
+    }
+    job.check()?;
+    let stamp = dest.store.write(&dest.key, Box::new(Metered::new(file, job)), &record.stamp, old)?;
+    dest.store.flush();
+    Ok(stamp)
+}
+
+#[derive(Clone)]
+pub struct Transfer {
+    pub from: FileRef,
+    pub to: FileRef,
+    pub source: Stamp,
+    pub old: Option<Stamp>,
+}
+
+impl Transfer {
+    /// 直接查询两个路径，避免获取同目录下成千上万个无关文件的列表。
+    pub fn prepare(hub: &Hub, settings: &Settings, source: &str, folder: &str, name: &str) -> Result<Self> {
+        let from = hub.file(source, settings)?;
+        let store = hub.folder(folder, settings)?;
+        let key = if name.is_empty() { from.key.clone() } else { name.to_owned() };
+        crate::model::validate_name(&key)?;
+        let to = FileRef { store, key };
+        ensure!(!from.same_as(&to), "来源和目标指向同一个文件，请更换目标位置或文件名");
+        ensure!(to.store.writable(), "目标不支持写入");
+        let (source, old) = rayon::join(|| from.stat(), || to.stat());
+        let source = source?.context("来源文件不存在")?;
+        let old = old?;
+        ensure!(
+            source.file() && old.as_ref().is_none_or(Stamp::file),
+            "只支持传输普通文件，不能替换文件夹或链接"
+        );
+        Ok(Self { from, to, source, old })
+    }
+
+    fn copy(&self, backup: &Backup, verify: bool, resume: bool, job: &Job) -> Result<Stamp> {
+        job.check()?;
+        ensure!(!self.from.same_as(&self.to), "来源和目标是同一个文件");
+        let (source, target) = (&self.from.store, &self.to.store);
+        let (src, dst) = (self.from.key.as_str(), self.to.key.as_str());
+        source.checked(src, Some(&self.source))?;
+        target.checked(dst, self.old.as_ref())?;
+        let mut partial = if resume
+            && source.remote
+            && !target.remote
+            && target.local_root.is_some()
+            && self.source.size >= download::THRESHOLD
+            && (!self.source.tag.is_empty() || self.source.modified != 0)
+        {
+            Some(download::Download::open(&self.from, &self.source, job)?)
+        } else {
+            None
+        };
+        let ready = if let Some(part) = &mut partial {
+            Some(part.finish(&self.from, &self.source, job)?)
+        } else {
+            None
+        };
+        if let Some(old) = &self.old {
+            backup.preserve(target, dst, old, job)?;
+        }
+        job.check()?;
+        let data = if let Some(data) = ready { data } else { checked_input(&self.from, &self.source, job)? };
+        let stamp = target.write(dst, data, &self.source, self.old.as_ref())?;
+        if let Some(part) = partial {
+            part.complete();
+        }
+        if verify {
+            let (a, b) = rayon::join(|| hash(source, src, job), || hash(target, dst, job));
+            ensure!(a? == b?, "写入后的内容核对未通过，源文件已保留");
+        }
+        Ok(stamp)
+    }
+
+    pub fn run(&self, settings: &Settings, job: &Job) -> Result<Stamp> {
+        job.start(1, "正在传输文件");
+        let _reservation = Reservation::take([(&self.to.store, self.to.key.as_str())])?;
+        let stamp = self.copy(&Backup::new(settings.backup)?, settings.verify, settings.resume, job)?;
+        job.advance();
+        self.to.store.flush();
+        Ok(stamp)
+    }
+}
+
+/// 预览里的选择保留原有的操作顺序，目录和子项目始终一起检查。
+pub struct Review {
+    pub plan: std::sync::Arc<Plan>,
+    enabled: Vec<bool>,
+    keys: Vec<String>,
+}
+impl Review {
+    pub fn new(plan: Plan, cmp: &Comparison) -> Self {
+        let keys = plan
+            .operations
+            .iter()
+            .map(|op| canonical(&cmp.rows[op.row].path, cmp.options.match_case))
+            .collect();
+        Self { enabled: vec![true; plan.operations.len()], plan: plan.into(), keys }
+    }
+    pub fn enabled(&self, index: usize) -> bool {
+        self.enabled.get(index).copied().unwrap_or(false)
+    }
+    pub fn any(&self) -> bool {
+        self.enabled.contains(&true)
+    }
+    pub fn all(&self) -> bool {
+        !self.enabled.contains(&false)
+    }
+    pub fn select_all(&mut self, selected: bool) {
+        self.enabled.fill(selected);
+    }
+    pub fn no_removals(&mut self) {
+        for (op, include) in self.plan.operations.iter().zip(&mut self.enabled) {
+            if op.removes() {
+                *include = false;
+            }
+        }
+    }
+    pub fn new_files_only(&mut self) {
+        for (op, include) in self.plan.operations.iter().zip(&mut self.enabled) {
+            *include = !op.overwrite() && !op.removes();
+        }
+    }
+    pub fn dangerous(&self) -> bool {
+        self.plan.operations.iter().enumerate().any(|(i, op)| self.enabled(i) && op.removes())
+    }
+    pub fn summary(&self) -> String {
+        self.plan.summary_if(|i| self.enabled(i))
+    }
+    pub fn toggle(&mut self, i: usize) {
+        let Some(op) = self.plan.operations.get(i) else { return };
+        let selected = !self.enabled[i];
+        let dir = matches!(op.action, Action::Mkdir(_)) || op.old.as_ref().is_some_and(Stamp::is_dir);
+        let key = &self.keys[i];
+        let under = |name: &str, dir: &str| name.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+        for (j, other) in self.plan.operations.iter().enumerate() {
+            let path = &self.keys[j];
+            let dependent = if selected {
+                matches!(other.action, Action::Mkdir(_))
+            } else {
+                matches!(other.action, Action::Delete(_))
+            };
+            if i == j || dir && (key == path || under(path, key)) || dependent && under(key, path) {
+                self.enabled[j] = selected;
+            }
+        }
+    }
+    pub fn finish(self) -> Result<Plan> {
+        ensure!(self.any(), "请至少选择一项操作");
+        let mut plan = std::sync::Arc::unwrap_or_clone(self.plan);
+        let mut index = 0;
+        plan.operations.retain(|_| {
+            let keep = self.enabled[index];
+            index += 1;
+            keep
+        });
+        Ok(plan)
+    }
+}
+
+impl BackupRecord {
+    fn verified(&self, job: &Job) -> Result<File> {
+        ensure!(fs::symlink_metadata(&self.file)?.is_file(), "备份文件已被替换");
+        let mut file = File::open(&self.file)?;
+        ensure!(file.metadata()?.len() == self.stamp.size, "备份长度发生变化，已取消恢复");
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut Metered::new(&mut file, job))?;
+        ensure!(hash.finalize().to_hex().as_str() == self.checksum, "备份内容已损坏，原文件未被修改");
+        file.rewind()?;
+        Ok(file)
+    }
+
+    pub fn same_group(&self, other: &Self) -> bool {
+        self.file.parent() == other.file.parent()
+    }
+}
+
+/// 只在用户指定的新目录中还原整批文件，保留相对层级，不覆盖现有版本。
+pub fn restore_group(records: &[BackupRecord], dest: &std::path::Path, job: &Job) -> Result<PathBuf> {
+    let first = records.first().context("没有选择任何备份")?;
+    ensure!(records.iter().all(|r| first.same_group(r)), "请一次恢复同一批备份");
+    let root = fs::canonicalize(dest)?;
+    ensure!(root.is_dir(), "请先选择恢复文件夹");
+    let temporary = tempfile::Builder::new().prefix(".bucolic-restore-").tempdir_in(&root)?;
+    let locations: BTreeSet<_> = records.iter().map(|r| &r.location).collect();
+    job.start(records.len(), "正在恢复这批文件");
+    for record in records {
+        job.check()?;
+        crate::model::validate_key(&record.relative)?;
+        let mut base = temporary.path().to_owned();
+        if locations.len() > 1 {
+            let pos = locations.iter().position(|v| **v == record.location).unwrap();
+            base.push(format!("位置 {}", pos + 1));
+        }
+        let path = base.join(&record.relative);
+        let mut input = record.verified(job).with_context(|| record.original.clone())?;
+        fs::create_dir_all(path.parent().context("备份路径不完整")?)?;
+        let mut out = File::create_new(&path)?;
+        let n = io::copy(&mut Metered::new(&mut input, job), &mut out)?;
+        ensure!(n == record.stamp.size, "备份长度不一致");
+        if record.stamp.modified != 0
+            && let Some(time) = chrono::DateTime::from_timestamp_millis(record.stamp.modified)
+        {
+            out.set_modified(time.into())?;
+        }
+        out.sync_all()?;
+        job.advance();
+    }
+    job.check()?;
+    let name = format!(
+        "Bucolic 恢复 {}-{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+        &uuid::Uuid::new_v4().to_string()[..6]
+    );
+    let path = root.join(name);
+    fs::rename(temporary.path(), &path)?;
+    Ok(path)
+}
+
+/// 在交出最后一块数据之前确认来源没有变化。写入方可以在此时保留原件并丢弃临时文件。
+struct CheckedInput {
+    reader: Metered<Reader>,
+    from: FileRef,
+    expected: Stamp,
+    left: u64,
+    finished: bool,
+}
+
+pub(crate) fn checked_input(from: &FileRef, stamp: &Stamp, job: &Job) -> Result<Reader> {
+    Ok(Box::new(CheckedInput {
+        reader: Metered::new(from.store.read(&from.key)?, job),
+        from: from.clone(),
+        expected: stamp.clone(),
+        left: stamp.size,
+        finished: false,
+    }))
+}
+
+impl Read for CheckedInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.finished {
+            return Ok(0);
+        }
+        let n = self.reader.read(buf)?;
+        if n as u64 > self.left || (n == 0 && self.left != 0) {
+            return Err(io::Error::other("传输中来源长度已变化或读取中断"));
+        }
+        self.left -= n as u64;
+        if self.left == 0 {
+            if n > 0 && self.reader.read(&mut [0])? != 0 {
+                return Err(io::Error::other("传输中来源变长"));
+            }
+            self.from
+                .store
+                .checked(&self.from.key, Some(&self.expected))
+                .context("传输过程中来源已改变，请重新比较")
+                .map_err(io::Error::other)?;
+            self.finished = true;
+        }
+        Ok(n)
+    }
+}

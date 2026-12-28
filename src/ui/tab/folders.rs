@@ -1,0 +1,1809 @@
+mod search;
+use super::*;
+use bucolic::{
+    compare::{Status, canonical},
+    job::workers,
+    merge::Decision,
+    model::{Kind, format_time},
+    storage::pack_zip,
+    sync::Action,
+};
+pub(super) use search::FindForm;
+use std::collections::HashSet;
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Filter {
+    #[default]
+    All,
+    Diff,
+    Left,
+    Right,
+    Changed,
+    Same,
+    Issues,
+}
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Sort {
+    #[default]
+    Tree,
+    Name,
+    Size(Side),
+    Time(Side),
+    State,
+}
+
+pub(super) struct Receipt {
+    summary: String,
+    lines: Vec<String>,
+    retry: Option<Plan>,
+}
+#[derive(Default)]
+pub(super) struct FolderUi {
+    pub cmp: Option<Arc<Comparison>>,
+    merge: Option<FolderMerge>,
+    pub receipt: Option<Arc<Receipt>>,
+    pub unwritten: bool,
+    visible: Vec<usize>,
+    pub selected: BTreeSet<usize>,
+    anchor: Option<usize>,
+    cursor: Option<usize>,
+    filter: Filter,
+    sort: Sort,
+    reverse: bool,
+    collapsed: HashSet<String>,
+    ignored: HashSet<String>,
+    changed_in_tabs: HashSet<String>,
+    query: String,
+}
+
+impl FolderUi {
+    pub fn set(&mut self, cmp: Comparison, merge: Option<FolderMerge>, query: &str) {
+        self.cmp = Some(Arc::new(cmp));
+        self.merge = merge;
+        self.unwritten = false;
+        self.receipt = None;
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.ignored.clear();
+        self.changed_in_tabs.clear();
+        self.rebuild(query);
+    }
+    fn filtered(&self) -> bool {
+        self.filter != Filter::All || !self.query.is_empty() || !self.ignored.is_empty()
+    }
+    pub fn rebuild(&mut self, query: &str) {
+        self.query = query.trim().to_lowercase();
+        let Some(cmp) = &self.cmp else { return };
+        self.visible.clear();
+        let tree = self.sort == Sort::Tree && self.query.is_empty() && self.filter == Filter::All;
+        for (idx, row) in cmp.rows.iter().enumerate() {
+            if self.ignored.contains(&row.path)
+                || !self.query.is_empty()
+                    && !row.items.iter().flatten().any(|it| it.path.to_lowercase().contains(&self.query))
+            {
+                continue;
+            }
+            if tree
+                && !self.collapsed.is_empty()
+                && row
+                    .path
+                    .match_indices('/')
+                    .any(|(i, _)| self.collapsed.contains(&canonical(&row.path[..i], cmp.options.match_case)))
+            {
+                continue;
+            }
+            let keep = match self.filter {
+                Filter::All => true,
+                Filter::Diff => row.status.different(),
+                Filter::Left => row.status == Status::LeftOnly,
+                Filter::Right => row.status == Status::RightOnly,
+                Filter::Changed => row.status == Status::Changed,
+                Filter::Same => row.status == Status::Same,
+                Filter::Issues => {
+                    matches!(row.status, Status::Conflict | Status::Error)
+                        || self
+                            .merge
+                            .as_ref()
+                            .is_some_and(|m| matches!(m.choices[idx], Decision::Conflict(_)))
+                }
+            };
+            if keep {
+                self.visible.push(idx);
+            }
+        }
+        match self.sort {
+            Sort::Tree => self.visible.sort_by_cached_key(|&i| {
+                let r = &cmp.rows[i];
+                let p = canonical(&r.path, cmp.options.match_case);
+                let parts: Vec<_> = p.split('/').collect();
+                parts
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, s)| (pos + 1 == parts.len() && !r.is_dir(), s.to_string()))
+                    .collect::<Vec<_>>()
+            }),
+            Sort::Name => self.visible.sort_by_cached_key(|&i| leaf(&cmp.rows[i].path).to_lowercase()),
+            Sort::Size(side) => self.visible.sort_by_key(|&i| cmp.rows[i].stamp(side).map(|t| t.size)),
+            Sort::Time(side) => self.visible.sort_by_key(|&i| cmp.rows[i].stamp(side).map(|t| t.modified)),
+            Sort::State => self.visible.sort_by_key(|&i| cmp.rows[i].status as usize),
+        }
+        if self.reverse {
+            self.visible.reverse();
+        }
+        self.selected.clear();
+        self.anchor = None;
+        self.cursor = None;
+    }
+    pub fn selection_label(&self) -> String {
+        if self.cmp.is_none() {
+            return String::new();
+        }
+        format!("显示 {} 项    已选 {} 项", self.visible.len(), self.selected.len())
+    }
+    pub fn summary(&self) -> String {
+        let Some(cmp) = &self.cmp else { return String::new() };
+        let s = &cmp.summary;
+        format!("{}   ·   {:.2} 秒   ·   复用 {} 个目录", s.describe(), s.elapsed_ms as f64 / 1000., s.cached)
+    }
+    fn select(&mut self, pos: usize, shift: bool, control: bool) {
+        let Some(&i) = self.visible.get(pos) else { return };
+        if !control {
+            self.selected.clear();
+        }
+        if shift {
+            let from = self.anchor.unwrap_or(pos).min(self.visible.len() - 1);
+            self.selected.extend(&self.visible[from.min(pos)..=from.max(pos)]);
+        } else {
+            if !self.selected.remove(&i) {
+                self.selected.insert(i);
+            }
+            self.anchor = Some(pos);
+        }
+        self.cursor = Some(pos);
+    }
+    fn selected_items(&self, only_visible: bool) -> BTreeSet<usize> {
+        let Some(cmp) = &self.cmp else {
+            return BTreeSet::new();
+        };
+        let case = cmp.options.match_case;
+        let dirs: HashSet<_> = self
+            .selected
+            .iter()
+            .filter_map(|&i| cmp.rows.get(i))
+            .filter(|r| r.is_dir())
+            .map(|r| canonical(&r.path, case))
+            .collect();
+        if dirs.is_empty() {
+            return self.selected.clone();
+        }
+        let keep = |&i: &usize| {
+            self.selected.contains(&i)
+                || cmp.rows[i]
+                    .path
+                    .match_indices('/')
+                    .any(|(pos, _)| dirs.contains(&canonical(&cmp.rows[i].path[..pos], case)))
+        };
+        if only_visible {
+            self.visible.iter().copied().filter(keep).collect()
+        } else {
+            (0..cmp.rows.len()).filter(keep).collect()
+        }
+    }
+
+    fn ignore_selected(&mut self) {
+        if let Some(cmp) = &self.cmp {
+            for i in self.selected_items(false) {
+                self.ignored.insert(cmp.rows[i].path.clone());
+            }
+        }
+    }
+
+    fn scope(&self) -> BTreeSet<usize> {
+        if !self.filtered() {
+            self.selected.clone()
+        } else if self.selected.is_empty() {
+            self.visible.iter().copied().collect()
+        } else {
+            self.selected_items(true)
+        }
+    }
+}
+
+impl Tab {
+    fn verify_selected(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.working() {
+            return;
+        }
+        if self.stale(cx) {
+            self.fail("请先重新比较", cx);
+            return;
+        }
+        let Some(cmp) = self.folders.cmp.clone() else { return };
+        let selection = if self.folders.filtered() {
+            self.folders.selected_items(true)
+        } else {
+            self.folders.selected.clone()
+        };
+        if selection.is_empty() {
+            self.fail("请选择要核对的文件或文件夹，可用 Ctrl + A 全选", cx);
+            return;
+        }
+        let expand = !self.folders.filtered();
+        self.run(
+            "正在核对内容",
+            w,
+            cx,
+            move |_, cfg, job| workers(cfg.workers)?.install(|| cmp.verify_rows(&selection, expand, &job)),
+            |s, updates, _, cx| {
+                let n = updates.len();
+                let different = updates.iter().filter(|(_, r)| r.status.different()).count();
+                let errors = updates
+                    .iter()
+                    .filter(|(_, r)| r.status == Status::Error)
+                    .map(|(_, r)| format!("{}    {}", r.path, r.detail))
+                    .collect::<Vec<_>>();
+                if let Some(cmp) = &mut s.folders.cmp {
+                    let selected = s.folders.selected.clone();
+                    Arc::make_mut(cmp).update_verified(updates);
+                    s.folders.rebuild(&value(&s.search, cx));
+                    s.folders.selected =
+                        s.folders.visible.iter().filter(|v| selected.contains(v)).copied().collect();
+                }
+                s.info(format!("已核对 {n} 个文件，发现 {different} 个差异或异常"), cx);
+                if !errors.is_empty() {
+                    s.show(Dialog::Details("未能核对的文件".into(), errors), cx);
+                }
+            },
+        );
+    }
+    fn set_filter(&mut self, f: Filter, cx: &mut Context<Self>) {
+        self.folders.filter = f;
+        self.folders.rebuild(&value(&self.search, cx));
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn stale(&self, cx: &App) -> bool {
+        let current = self.session(cx);
+        self.loaded.as_ref().is_none_or(|s| {
+            s.paths != current.paths || s.options != current.options || s.base != current.base
+        })
+    }
+
+    fn propose(&mut self, strategy: Strategy, w: &mut Window, cx: &mut Context<Self>) {
+        if self.working() {
+            return;
+        }
+        self.dismiss(w, cx);
+        if self.mode == Mode::FolderMerge {
+            self.fail("合并会保留两份输入，请使用合并预览输出到独立位置", cx);
+            return;
+        }
+        if self.stale(cx) {
+            self.fail("位置或规则已改变，请先重新比较", cx);
+            return;
+        }
+        let Some(cmp) = self.folders.cmp.as_ref() else { return };
+        if matches!(strategy, Strategy::Remove(_) | Strategy::Move(_) | Strategy::Force(_))
+            && self.folders.selected.is_empty()
+        {
+            self.fail("请先选中要操作的项目", cx);
+            return;
+        }
+        let selection = self.folders.scope();
+        let result = if self.folders.filtered() {
+            Plan::filtered(cmp, strategy, &selection)
+        } else {
+            Plan::build(cmp, strategy, &selection)
+        };
+        match result {
+            Ok(plan) if plan.operations.is_empty() => {
+                if plan.skipped.is_empty() {
+                    self.info("这个方向没有需要处理的文件", cx);
+                } else {
+                    let entries =
+                        plan.skipped.iter().map(|(i, r)| format!("{}    {r}", cmp.rows[*i].path)).collect();
+                    self.show(Dialog::Details("以下项目需要单独处理".into(), entries), cx);
+                }
+            }
+            Ok(plan) => self.show(Dialog::Plan(Box::new(Review::new(plan, cmp))), cx),
+            Err(e) => self.fail(format!("{e:#}"), cx),
+        }
+    }
+
+    fn execute_plan(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.stale(cx) {
+            self.dismiss(w, cx);
+            self.fail("位置变动，请先重新比较", cx);
+            return;
+        }
+        let Some(Dialog::Plan(review)) = self.modal.take() else { return };
+        let plan = match review.finish() {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.fail(e.to_string(), cx);
+                return;
+            }
+        };
+        let Some(cmp) = self.folders.cmp.clone() else { return };
+        self.run(
+            "正在同步",
+            w,
+            cx,
+            move |_, settings, job| {
+                let mut cmp = cmp;
+                let result = plan.run(&cmp, &settings, &job)?;
+                let summary = result.summary();
+                let mut lines: Vec<_> =
+                    result.errors.iter().map(|(_, msg)| format!("未完成    {msg}")).collect();
+                lines.extend(
+                    plan.skipped.iter().map(|(i, msg)| format!("跳过    {}    {msg}", cmp.rows[*i].path)),
+                );
+                lines.extend(result.updates.iter().map(|u| {
+                    let label = if u.moved {
+                        "移入"
+                    } else if u.stamp.is_none() {
+                        "删除"
+                    } else if u.stamp.as_ref().is_some_and(|v| v.is_dir()) {
+                        "建目录"
+                    } else {
+                        "写入"
+                    };
+                    format!("完成    {label}{}    {}", u.dest, u.path)
+                }));
+                let retry = result.apply_plan(Arc::make_mut(&mut cmp), plan);
+                let failed = result.cancelled || !result.errors.is_empty();
+                Ok((cmp, Receipt { summary, lines, retry }, failed))
+            },
+            |s, (cmp, receipt, failed), _, cx| {
+                s.folders.cmp = Some(cmp);
+                s.folders.rebuild(&value(&s.search, cx));
+                let receipt = Arc::new(receipt);
+                s.folders.receipt = Some(receipt.clone());
+                if failed {
+                    s.fail(receipt.summary.clone(), cx);
+                    s.show(Dialog::Receipt(receipt), cx);
+                } else {
+                    s.info(receipt.summary.clone(), cx);
+                }
+            },
+        );
+    }
+
+    pub(super) fn receipt_dialog(
+        &self,
+        receipt: &Arc<Receipt>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let data = receipt.clone();
+        let list = uniform_list(
+            "receipt",
+            data.lines.len(),
+            cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                range
+                    .filter_map(|i| data.lines.get(i))
+                    .map(|line| {
+                        let color = if line.starts_with("未完成") {
+                            p.red
+                        } else if line.starts_with("跳过") {
+                            p.amber
+                        } else {
+                            p.text
+                        };
+                        h().h(px(32.)).border_b_1().border_color(p.line).px(px(8.)).child(cut(
+                            line.clone(),
+                            13.,
+                            color,
+                        ))
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.preview_scroll)
+        .size_full();
+        let body = v()
+            .gap(px(10.))
+            .flex_shrink_0()
+            .child(strong(receipt.summary.clone(), 14., p.text))
+            .child(
+                v().relative()
+                    .h(px(287.))
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded(px(5.))
+                    .child(list)
+                    .child(Scrollbar::vertical(&self.preview_scroll)),
+            )
+            .when(receipt.retry.is_some(), |b| {
+                b.child(text("重试会再次核对原文件。若文件已经改变，请关闭并按 F5 重新比较。", 12., p.muted))
+            });
+        let copy = receipt.clone();
+        let mut footer = h()
+            .gap(px(8.))
+            .child(btn("copy-receipt", "copy", "复制全部", Tone::Border, p).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.lines.join("\r\n")))
+            }))
+            .child(self.cancel("关闭", p, cx));
+        if let Some(plan) = &receipt.retry {
+            footer = footer.child(
+                btn("retry", "rotate-cw", format!("预览重试 {} 项", plan.operations.len()), Tone::Primary, p)
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        if s.stale(cx) {
+                            s.dismiss(w, cx);
+                            s.fail("位置或规则已变动，请重新比较", cx);
+                            return;
+                        }
+                        if let (Some(Dialog::Receipt(r)), Some(cmp)) = (&s.modal, &s.folders.cmp)
+                            && let Some(plan) = r.retry.clone()
+                        {
+                            s.show(Dialog::Plan(Box::new(Review::new(plan, cmp))), cx);
+                        }
+                    })),
+            );
+        }
+        modal(770., "本次同步记录", p, body, footer)
+    }
+
+    fn choose_merge(&mut self, choice: Decision, w: &mut Window, cx: &mut Context<Self>) {
+        if self.working() {
+            return;
+        }
+        let selected = self.folders.selected_items(false);
+        if self
+            .folders
+            .merge
+            .as_ref()
+            .is_some_and(|merge| selected.iter().any(|&i| matches!(merge.choices[i], Decision::Edited(_))))
+        {
+            self.confirm(
+                "替换手动合并的内容",
+                "所选范围中已有手动合并结果，改用这项选择后将替换这些结果。",
+                "替换",
+                w,
+                cx,
+                move |s, _, cx| s.apply_choice(choice, cx),
+            );
+            return;
+        }
+        self.apply_choice(choice, cx);
+    }
+
+    fn apply_choice(&mut self, choice: Decision, cx: &mut Context<Self>) {
+        if let (Some(merge), Some(cmp)) = (&mut self.folders.merge, &self.folders.cmp) {
+            if self.folders.selected.is_empty() {
+                self.fail("请先选择要处理的冲突或文件", cx);
+                return;
+            }
+            merge.choose(cmp, &self.folders.selected, choice);
+            self.folders.unwritten &= merge.choices.iter().any(|d| matches!(d, Decision::Edited(_)));
+            let n = merge.conflicts();
+            self.folders.rebuild(&value(&self.search, cx));
+            cx.emit(TabEvent::Refresh);
+            self.info(format!("还剩 {n} 个冲突"), cx);
+        }
+    }
+
+    fn merge_propose(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.working() {
+            return;
+        }
+        if self.stale(cx) {
+            self.fail("请先按当前路径重新比较", cx);
+            return;
+        }
+        let (Some(cmp), Some(merge)) = (self.folders.cmp.clone(), self.folders.merge.clone()) else { return };
+        if merge.conflicts() > 0 {
+            self.set_filter(Filter::Issues, cx);
+            self.fail("请先处理剩余冲突", cx);
+            return;
+        }
+        if value(&self.output, cx).is_empty() {
+            picker(
+                rfd::AsyncFileDialog::new().set_title("选择合并输出目录"),
+                Picker::Folder,
+                w,
+                cx,
+                |s, path, w, cx| {
+                    set_input(&s.output, path.display().to_string(), w, cx);
+                    s.merge_propose(w, cx);
+                },
+            );
+            return;
+        }
+        let path = value(&self.output, cx);
+        if path.is_empty() {
+            return;
+        }
+        self.run(
+            "正在检查输出目录",
+            w,
+            cx,
+            move |hub, settings, job| merge.plan(&cmp, hub.folder(&path, &settings)?, &job),
+            |s, plan, _, cx| {
+                s.info(plan.summary(), cx);
+                s.show(Dialog::MergePlan(Arc::new(plan)), cx);
+            },
+        );
+    }
+
+    fn execute_merge(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::MergePlan(plan)) = self.modal.take() else { return };
+        let Some(cmp) = self.folders.cmp.clone() else { return };
+        self.run(
+            "正在合并文件夹",
+            w,
+            cx,
+            move |_, settings, job| plan.run(&cmp, &settings, &job),
+            |s, errors, _, cx| {
+                if errors.is_empty() {
+                    s.folders.unwritten = false;
+                    s.info("合并完成，已写入输出目录", cx);
+                } else {
+                    s.fail(format!("{} 个文件未能合并", errors.len()), cx);
+                    s.show(Dialog::Details("未完成的操作".into(), errors), cx);
+                }
+            },
+        );
+    }
+
+    fn open_row(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmp) = self.folders.cmp.as_ref() else { return };
+        let r = &cmp.rows[idx];
+        if matches!(r.status, Status::Skipped | Status::Error | Status::Conflict) {
+            self.show(Dialog::Details(r.path.clone(), vec![r.detail.clone()]), cx);
+            return;
+        }
+        if r.is_dir() {
+            if !cmp.options.recursive && r.items.iter().all(Option::is_some) {
+                let paths = Side::BOTH.map(|side| cmp.stores[side.index()].path(&r.item(side).unwrap().path));
+                cx.emit(TabEvent::Open(Session {
+                    mode: Mode::Folders,
+                    paths,
+                    options: self.options.clone(),
+                    ..Default::default()
+                }));
+                return;
+            }
+            let key = canonical(&r.path, cmp.options.match_case);
+            if !self.folders.collapsed.remove(&key) {
+                self.folders.collapsed.insert(key);
+            }
+            self.folders.rebuild(&value(&self.search, cx));
+            cx.notify();
+            return;
+        }
+        let mut paths =
+            Side::BOTH.map(|s| r.item(s).map_or_else(String::new, |i| cmp.stores[s.index()].path(&i.path)));
+        let mut mode = Mode::for_path(&r.path);
+        let mut base = String::new();
+        if paths.iter().any(|v| v.is_empty()) {
+            if mode == Mode::Text {
+                if paths[0].is_empty() {
+                    paths.swap(0, 1);
+                }
+                mode = Mode::Edit;
+            } else {
+                self.info("另一侧没有同名文件，可以先选择复制方向", cx);
+                return;
+            }
+        } else if let Some(merge) = &self.folders.merge
+            && mode == Mode::Text
+        {
+            mode = Mode::Merge;
+            if let Some(store) = &merge.base
+                && let Some(file) = merge.base_files.get(&canonical(&r.path, cmp.options.match_case))
+            {
+                base = store.path(&file.path);
+            }
+        }
+        let _ = w;
+        let session = Session { mode, paths, base, options: self.options.clone(), ..Default::default() };
+        if mode == Mode::Merge {
+            let previous = self.folders.merge.as_ref().and_then(|m| match &m.choices[idx] {
+                Decision::Edited(bytes) => Some(bytes.clone()),
+                _ => None,
+            });
+            let link = MergeLink {
+                owner: cx.entity().downgrade(),
+                comparison: Arc::downgrade(cmp),
+                index: idx,
+                previous,
+                paths: session.paths.clone(),
+                base: session.base.clone(),
+            };
+            cx.emit(TabEvent::MergeText(session, Box::new(link)));
+        } else {
+            cx.emit(TabEvent::Open(session));
+        }
+    }
+
+    fn activate_row(
+        &mut self,
+        pos: usize,
+        side: Side,
+        e: &ClickEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(w, cx);
+        self.side = side;
+        let m = e.modifiers();
+        self.folders.select(pos, m.shift, m.control || m.platform);
+        if e.click_count() >= 2
+            && let Some(&idx) = self.folders.visible.get(pos)
+        {
+            self.open_row(idx, w, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn folder_next(&mut self, prev: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let f = &mut self.folders;
+        let Some(cmp) = &f.cmp else { return };
+        let n = f.visible.len();
+        if n == 0 {
+            return;
+        }
+        let start = f.cursor.unwrap_or(if prev { 0 } else { n - 1 });
+        for offset in 1..=n {
+            let pos = if prev { (start + n - offset) % n } else { (start + offset) % n };
+            let row = &cmp.rows[f.visible[pos]];
+            if !row.is_dir() && row.status.different() {
+                f.select(pos, false, false);
+                self.scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                self.focus.focus(w, cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.info("当前列表没有其他差异文件", cx);
+    }
+
+    pub(super) fn folder_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
+        if self.working() {
+            return;
+        }
+        let f = &mut self.folders;
+        let n = f.visible.len();
+        if n == 0 {
+            return;
+        }
+        let ctrl = k.modifiers.control || k.modifiers.platform;
+        match (ctrl, k.key.as_str()) {
+            (true, "a") => f.selected.extend(f.visible.iter().copied()),
+            (true, "right") => self.propose(Strategy::Copy(Side::Left), w, cx),
+            (true, "left") => self.propose(Strategy::Copy(Side::Right), w, cx),
+            (false, "up" | "down" | "home" | "end" | "pageup" | "pagedown") => {
+                let pos = match k.key.as_str() {
+                    "home" => 0,
+                    "end" => n - 1,
+                    "up" => f.cursor.unwrap_or(0).saturating_sub(1),
+                    "pageup" => f.cursor.unwrap_or(0).saturating_sub(16),
+                    "pagedown" => (f.cursor.unwrap_or(0) + 16).min(n - 1),
+                    _ => f.cursor.map_or(0, |i| (i + 1).min(n - 1)),
+                };
+                f.select(pos, k.modifiers.shift, false);
+                self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+            }
+            (false, "enter") => {
+                if let Some(pos) = f.cursor {
+                    let idx = f.visible[pos];
+                    self.open_row(idx, w, cx);
+                }
+            }
+            (false, "delete") => self.propose(Strategy::Remove(self.side), w, cx),
+            (false, "f2") => self.rename_current(w, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+const MIDDLE: f32 = 108.;
+
+fn sortable(
+    id: &'static str,
+    label: &'static str,
+    width: f32,
+    sort: Sort,
+    folders: &FolderUi,
+    p: Palette,
+    cx: &mut Context<Tab>,
+) -> Stateful<Div> {
+    let (current, reverse) = (folders.sort, folders.reverse);
+    h().id(id)
+        .gap(px(3.))
+        .h_full()
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.hover))
+        .when(width > 0., |s| s.w(px(width)).flex_shrink_0())
+        .when(width == 0., |s| s.flex_1())
+        .child(strong(label, 12., p.muted))
+        .when(sort == current, |s| {
+            s.child(icon(if reverse { "chevron-down" } else { "chevron-up" }, 13., p.accent))
+        })
+        .on_click(cx.listener(move |s, _, _, cx| {
+            if s.folders.sort == sort {
+                s.folders.reverse = !s.folders.reverse;
+            } else {
+                s.folders.sort = sort;
+                s.folders.reverse = false;
+            }
+            s.folders.rebuild(&value(&s.search, cx));
+            cx.notify();
+        }))
+}
+
+impl Tab {
+    fn folder_toolbar(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let mut bar = h()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .h(px(47.))
+            .px(px(12.))
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.line);
+        if self.mode == Mode::FolderMerge {
+            let n = self.folders.merge.as_ref().map_or(0, FolderMerge::conflicts);
+            bar = bar
+                .child(
+                    btn("take-left", "arrow-left", "取左侧", Tone::Border, p).on_click(
+                        cx.listener(|s, _, w, cx| s.choose_merge(Decision::Use(Side::Left), w, cx)),
+                    ),
+                )
+                .child(
+                    btn("take-right", "arrow-right", "取右侧", Tone::Border, p).on_click(
+                        cx.listener(|s, _, w, cx| s.choose_merge(Decision::Use(Side::Right), w, cx)),
+                    ),
+                )
+                .child(
+                    btn("skip-choice", "minus", "忽略", Tone::Ghost, p)
+                        .on_click(cx.listener(|s, _, w, cx| s.choose_merge(Decision::Skip, w, cx))),
+                )
+                .child(
+                    btn(
+                        "conflicts",
+                        "triangle-alert",
+                        format!("待处理 {n}"),
+                        if n == 0 { Tone::Ghost } else { Tone::Danger },
+                        p,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.set_filter(Filter::Issues, cx))),
+                )
+                .child(
+                    btn("do-merge", "git-merge", "合并预览", Tone::Primary, p)
+                        .on_click(cx.listener(|s, _, w, cx| s.merge_propose(w, cx))),
+                );
+        } else {
+            bar = bar
+                .child(
+                    btn("copy-l", "arrow-left", "向左复制", Tone::Border, p)
+                        .on_click(cx.listener(|s, _, w, cx| s.propose(Strategy::Copy(Side::Right), w, cx))),
+                )
+                .child(
+                    btn("copy-r", "arrow-right", "向右复制", Tone::Border, p)
+                        .on_click(cx.listener(|s, _, w, cx| s.propose(Strategy::Copy(Side::Left), w, cx))),
+                )
+                .child(
+                    btn(
+                        "sync",
+                        "refresh-cw",
+                        if narrow { "双向更新" } else { "双向更新较新文件" },
+                        if self.mode == Mode::Sync { Tone::Primary } else { Tone::Ghost },
+                        p,
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.propose(Strategy::Newer, w, cx))),
+                );
+        }
+        bar.child(sep(p))
+            .when(self.mode != Mode::FolderMerge, |b| {
+                b.child(
+                    btn("verify", "scan-search", "核对所选", Tone::Ghost, p)
+                        .on_click(cx.listener(|s, _, w, cx| s.verify_selected(w, cx))),
+                )
+            })
+            .child(
+                btn("more", "ellipsis", if narrow { "更多" } else { "更多操作" }, Tone::Ghost, p)
+                    .on_click(cx.listener(|s, _, _, cx| s.show(Dialog::More, cx))),
+            )
+            .child(flex())
+            .child(
+                btn("prev-diff", "chevron-up", if narrow { "" } else { "上一处" }, Tone::Ghost, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.folder_next(true, w, cx))),
+            )
+            .child(
+                btn("next-diff", "chevron-down", if narrow { "" } else { "下一处" }, Tone::Ghost, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.folder_next(false, w, cx))),
+            )
+            .child(
+                div()
+                    .w(px(if narrow { 150. } else { 200. }))
+                    .child(Input::new(&self.search).prefix(icon("search", 14., p.muted)).cleanable(true)),
+            )
+    }
+
+    fn filters(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let f = &self.folders;
+        let mut bar = h().gap(px(3.)).h(px(41.)).px(px(13.)).flex_shrink_0().bg(p.bg);
+        if let Some(cmp) = &f.cmp {
+            let r = &cmp.summary;
+            for (i, (filter, label, n)) in [
+                (Filter::All, "全部", cmp.rows.len()),
+                (Filter::Diff, "差异", r.different()),
+                (Filter::Left, "仅左侧", r.left),
+                (Filter::Right, "仅右侧", r.right),
+                (Filter::Changed, "不同", r.changed),
+                (Filter::Same, "相同", r.same),
+                (Filter::Issues, "异常", r.errors + r.conflicts),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if filter == Filter::Issues && n == 0 && self.mode != Mode::FolderMerge {
+                    continue;
+                }
+                let value = if narrow || self.mode == Mode::FolderMerge && filter == Filter::Issues {
+                    label.to_string()
+                } else {
+                    format!("{label}  {n}")
+                };
+                bar = bar.child(
+                    chip(("filter", i), value, f.filter == filter, p)
+                        .on_click(cx.listener(move |s, _, _, cx| s.set_filter(filter, cx))),
+                );
+            }
+            let flat = f.sort != Sort::Tree;
+            let collapsed = !f.collapsed.is_empty();
+            bar = bar
+                .child(flex())
+                .child(chip("tree-mode", if flat { "切换树形" } else { "平铺路径" }, flat, p).on_click(
+                    cx.listener(move |s, _, _, cx| {
+                        s.folders.sort = if flat { Sort::Tree } else { Sort::Name };
+                        s.folders.reverse = false;
+                        s.folders.rebuild(&value(&s.search, cx));
+                        cx.notify();
+                    }),
+                ))
+                .when(!flat && self.options.recursive && !self.folders.filtered(), |b| {
+                    b.child(
+                        btn(
+                            "toggle-all",
+                            if collapsed { "chevrons-down-up" } else { "chevrons-up-down" },
+                            if collapsed { "全部展开" } else { "全部折叠" },
+                            Tone::Ghost,
+                            p,
+                        )
+                        .h(px(28.))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            let f = &mut s.folders;
+                            if collapsed {
+                                f.collapsed.clear();
+                            } else if let Some(cmp) = &f.cmp {
+                                f.collapsed = cmp
+                                    .rows
+                                    .iter()
+                                    .filter(|r| r.is_dir())
+                                    .map(|r| canonical(&r.path, cmp.options.match_case))
+                                    .collect();
+                            }
+                            f.rebuild(&value(&s.search, cx));
+                            cx.notify();
+                        })),
+                    )
+                });
+        }
+        bar
+    }
+
+    fn columns(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let f = &self.folders;
+        let side = |s: Side, cx: &mut Context<Self>| {
+            let left = s == Side::Left;
+            h().flex_1()
+                .h_full()
+                .pl(px(16.))
+                .pr(px(5.))
+                .gap(px(6.))
+                .child(sortable(
+                    if left { "ln" } else { "rn" },
+                    if left { "左侧名称" } else { "右侧名称" },
+                    0.,
+                    Sort::Name,
+                    f,
+                    p,
+                    cx,
+                ))
+                .child(sortable(if left { "ls" } else { "rs" }, "大小", 78., Sort::Size(s), f, p, cx))
+                .child(sortable(
+                    if left { "lt" } else { "rt" },
+                    "修改时间",
+                    if narrow { 89. } else { 152. },
+                    Sort::Time(s),
+                    f,
+                    p,
+                    cx,
+                ))
+        };
+        h().bg(p.subtle)
+            .border_y_1()
+            .border_color(p.line)
+            .h(px(33.))
+            .flex_shrink_0()
+            .child(side(Side::Left, cx))
+            .child(
+                sortable(
+                    "state",
+                    if self.mode == Mode::FolderMerge { "合并方式" } else { "比较结果" },
+                    MIDDLE,
+                    Sort::State,
+                    f,
+                    p,
+                    cx,
+                )
+                .justify_center()
+                .border_x_1()
+                .border_color(p.line),
+            )
+            .child(side(Side::Right, cx))
+    }
+
+    fn folder_row(&self, pos: usize, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let f = &self.folders;
+        let index = f.visible[pos];
+        let cmp = f.cmp.as_ref().unwrap();
+        let row = &cmp.rows[index];
+        let selected = f.selected.contains(&index);
+        let flat = f.sort != Sort::Tree || f.filtered();
+        let depth = if flat { 0 } else { row.path.matches('/').count().min(8) };
+        let size = self.shared.settings.borrow().font_size as f32;
+        let (fg, bg) = p.status(row.status);
+        let status = if let Some(m) = &f.merge { m.choices[index].label() } else { row.status_label() };
+        let collapsed = row.is_dir() && f.collapsed.contains(&canonical(&row.path, cmp.options.match_case));
+        let cell = |side: Side| {
+            let item = row.item(side);
+            let mut line = h()
+                .id(if side == Side::Left { "left-cell" } else { "right-cell" })
+                .group(if side == Side::Left { "left-cell" } else { "right-cell" })
+                .h_full()
+                .flex_1()
+                .gap(px(6.))
+                .pl(px(11.))
+                .pr(px(5.))
+                .cursor_pointer()
+                .overflow_hidden()
+                .when(selected && self.side == side, |s| s.border_l_2().border_color(p.accent))
+                .on_click(cx.listener(move |s, e, w, cx| s.activate_row(pos, side, e, w, cx)));
+            if let Some(item) = item {
+                let is_dir = item.stamp.is_dir();
+                let name = if flat { item.path.as_str() } else { leaf(&item.path) };
+                let mut title = h().flex_1().gap(px(6.)).pl(px(depth as f32 * 15.)).overflow_hidden();
+                if is_dir && !flat {
+                    title = title.child(
+                        h().id(if side == Side::Left { "toggle-l" } else { "toggle-r" })
+                            .size(px(17.))
+                            .justify_center()
+                            .rounded(px(4.))
+                            .hover(move |s| s.bg(p.hover))
+                            .child(icon(
+                                if collapsed { "chevron-right" } else { "chevron-down" },
+                                13.,
+                                p.muted,
+                            ))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                cx.stop_propagation();
+                                s.open_row(index, w, cx);
+                            })),
+                    );
+                } else if !flat {
+                    title = title.child(div().w(px(17.)).flex_shrink_0());
+                }
+                let glyph = match item.stamp.kind {
+                    Kind::Folder => {
+                        if collapsed {
+                            "folder"
+                        } else {
+                            "folder-open"
+                        }
+                    }
+                    Kind::Link => "link-2",
+                    Kind::File => icon_name(Mode::for_path(name)),
+                };
+                let tint = if is_dir {
+                    p.amber
+                } else if row.status == Status::Same {
+                    p.faint
+                } else {
+                    fg
+                };
+                title = title.child(icon(glyph, 16., tint)).child(
+                    cut(name.to_string(), size, if row.status == Status::Same { p.text } else { fg })
+                        .font_weight(if is_dir { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }),
+                );
+                let mut time = format_time(item.stamp.modified);
+                if narrow {
+                    time.truncate(time.len().min(10));
+                }
+                line = line
+                    .child(title)
+                    .child(
+                        cut(if is_dir { String::new() } else { format_size(item.stamp.size) }, 12., p.muted)
+                            .w(px(78.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        cut(
+                            time,
+                            12.,
+                            if row.newer() == Some(side) && row.status == Status::Changed {
+                                p.amber
+                            } else {
+                                p.muted
+                            },
+                        )
+                        .w(px(if narrow { 89. } else { 152. }))
+                        .flex_shrink_0(),
+                    );
+            } else {
+                line = line.when(!selected, |b| b.bg(p.bg));
+            }
+            line
+        };
+        let center_color =
+            if f.merge.as_ref().is_some_and(|m| matches!(m.choices[index], Decision::Conflict(_))) {
+                p.red
+            } else {
+                fg
+            };
+        h().id(("row", index))
+            .h(px((size + 16.).max(30.)))
+            .w_full()
+            .bg(if selected { p.active } else { p.panel })
+            .border_b_1()
+            .border_color(if selected { p.line } else { p.subtle })
+            .hover(move |s| s.bg(if selected { p.active } else { p.subtle }))
+            .child(cell(Side::Left))
+            .child(
+                h().id("row-state")
+                    .w(px(MIDDLE))
+                    .flex_shrink_0()
+                    .h_full()
+                    .justify_center()
+                    .bg(if selected { p.active } else { bg })
+                    .border_x_1()
+                    .border_color(p.line)
+                    .cursor_pointer()
+                    .child(strong(status, 12., center_color))
+                    .on_click(cx.listener(move |s, e, w, cx| s.activate_row(pos, s.side, e, w, cx))),
+            )
+            .child(cell(Side::Right))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    s.side =
+                        if e.position.x < w.viewport_size().width / 2. { Side::Left } else { Side::Right };
+                    if !s.folders.selected.contains(&index) {
+                        s.folders.select(pos, false, false);
+                    }
+                    s.show(Dialog::More, cx);
+                }),
+            )
+    }
+
+    pub(super) fn folder_view(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
+        let narrow = w.viewport_size().width < px(1150.);
+        let mut root = v().flex_1().size_full().overflow_hidden().bg(p.panel);
+        if self.folders.cmp.is_none() {
+            let mut row = h().flex_1().items_stretch().min_h_0();
+            for side in Side::BOTH {
+                let left = side == Side::Left;
+                let path = value(&self.paths[side.index()], cx);
+                let shown = !path.is_empty();
+                let color = if left { p.blue } else { p.green };
+                if !left {
+                    row = row.child(div().w_px().bg(p.line));
+                }
+                row = row.child(
+                    v().id(("folder-pane", side.index()))
+                        .flex_1()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(18.))
+                        .pb(px(35.))
+                        .child(
+                            h().size(px(64.))
+                                .justify_center()
+                                .rounded(px(17.))
+                                .bg(if left { p.blue_bg } else { p.green_bg })
+                                .child(icon(if shown { "folder-check" } else { "folder-open" }, 31., color)),
+                        )
+                        .child(strong(
+                            if shown { compact_path(&path, 36) } else { format!("选择{side}文件夹") },
+                            17.,
+                            p.text,
+                        ))
+                        .child(text(
+                            if shown {
+                                "已选择，准备比较"
+                            } else {
+                                "也可以拖入文件夹，或使用远端连接"
+                            },
+                            13.,
+                            p.muted,
+                        ))
+                        .child(
+                            h().gap(px(9.))
+                                .mt(px(6.))
+                                .child(
+                                    btn(
+                                        ("pick-folder", side.index()),
+                                        "folder-open",
+                                        if shown { "更换文件夹" } else { "本地文件夹" },
+                                        Tone::Border,
+                                        p,
+                                    )
+                                    .on_click(
+                                        cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx)),
+                                    ),
+                                )
+                                .child(
+                                    btn(("pick-cloud", side.index()), "cloud", "远端连接", Tone::Border, p)
+                                        .on_click(
+                                            cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx)),
+                                        ),
+                                ),
+                        )
+                        .on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
+                            cx.stop_propagation();
+                            s.dropped(paths, Some(side), w, cx);
+                        })),
+                );
+            }
+            return root.child(row);
+        }
+        root = root
+            .child(self.folder_toolbar(p, narrow, cx))
+            .child(self.filters(p, narrow, cx))
+            .child(self.columns(p, narrow, cx));
+        if self.folders.visible.is_empty() {
+            return root.child(empty(
+                "list-filter",
+                "没有匹配的项目",
+                "目录为空，或没有符合当前筛选的项目。",
+                p,
+            ));
+        }
+        let list = uniform_list(
+            "folder-list",
+            self.folders.visible.len(),
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter(|&i| i < s.folders.visible.len())
+                    .map(|i| s.folder_row(i, p, narrow, cx))
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+        root.child(v().relative().flex_1().child(list).child(Scrollbar::vertical(&self.scroll)))
+    }
+}
+
+impl Tab {
+    pub(super) fn preview(&self, review: &Review, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let dangerous = review.dangerous();
+        let backed = self.shared.settings.borrow().backup;
+        let plan = review.plan.clone();
+        let list = uniform_list(
+            "operations",
+            plan.operations.len() + plan.skipped.len(),
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|i| {
+                        let mut row = h()
+                            .id(("operation", i))
+                            .w_full()
+                            .h(px(34.))
+                            .border_b_1()
+                            .border_color(p.subtle)
+                            .px(px(8.))
+                            .gap(px(9.));
+                        if let Some(op) = plan.operations.get(i) {
+                            let enabled = matches!(&s.modal,Some(Dialog::Plan(r)) if r.enabled(i));
+                            let color = if !enabled {
+                                p.faint
+                            } else if op.removes() {
+                                p.red
+                            } else if op.overwrite() {
+                                p.amber
+                            } else {
+                                p.accent
+                            };
+                            row = row
+                                .cursor_pointer()
+                                .hover(move |h| h.bg(p.hover))
+                                .child(check(("include", i), "", enabled, p))
+                                .child(strong(op.action.label(), 12.5, color).w(px(78.)))
+                                .child(
+                                    text(
+                                        if op.overwrite() {
+                                            "覆盖"
+                                        } else if op.removes() {
+                                            "移除"
+                                        } else {
+                                            "新增"
+                                        },
+                                        12.,
+                                        color,
+                                    )
+                                    .w(px(40.)),
+                                )
+                                .child(
+                                    cut(op.key.clone(), 13., if enabled { p.text } else { p.faint }).flex_1(),
+                                )
+                                .child(text(
+                                    if matches!(op.action, Action::Mkdir(_))
+                                        || op.old.as_ref().is_some_and(|t| t.is_dir())
+                                    {
+                                        "文件夹".into()
+                                    } else {
+                                        format_size(op.source.as_ref().map_or_else(
+                                            || op.old.as_ref().map_or(0, |s| s.size),
+                                            |i| i.stamp.size,
+                                        ))
+                                    },
+                                    12.,
+                                    p.muted,
+                                ))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if let Some(Dialog::Plan(r)) = &mut s.modal {
+                                        r.toggle(i);
+                                        cx.notify();
+                                    }
+                                }));
+                        } else if let Some((idx, reason)) = plan.skipped.get(i - plan.operations.len()) {
+                            let path = s
+                                .folders
+                                .cmp
+                                .as_ref()
+                                .and_then(|cmp| cmp.rows.get(*idx))
+                                .map_or("", |r| r.path.as_str());
+                            row = row
+                                .child(text("跳过", 12., p.amber))
+                                .child(cut(format!("{path}    {reason}"), 12., p.muted).flex_1());
+                        }
+                        row
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.preview_scroll)
+        .size_full();
+        let mut controls = h().gap(px(8.)).child(check("all-operations", "全选", review.all(), p).on_click(
+            cx.listener(|s, _, _, cx| {
+                if let Some(Dialog::Plan(r)) = &mut s.modal {
+                    r.select_all(!r.all());
+                    cx.notify();
+                }
+            }),
+        ));
+        if !matches!(review.plan.strategy, Strategy::Move(_) | Strategy::Remove(_)) {
+            controls = controls.child(btn("only-new", "file-plus", "仅新增", Tone::Border, p).on_click(
+                cx.listener(|s, _, _, cx| {
+                    if let Some(Dialog::Plan(r)) = &mut s.modal {
+                        r.new_files_only();
+                        cx.notify();
+                    }
+                }),
+            ));
+            if matches!(review.plan.strategy, Strategy::Mirror(_)) {
+                controls =
+                    controls.child(btn("no-deletes", "shield", "取消删除项", Tone::Border, p).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            if let Some(Dialog::Plan(r)) = &mut s.modal {
+                                r.no_removals();
+                                cx.notify();
+                            }
+                        }),
+                    ));
+            }
+        }
+        let body = v()
+            .gap(px(10.))
+            .flex_shrink_0()
+            .child(strong(review.summary(), 13., p.text))
+            .child(controls.child(flex()).child(text(
+                if backed {
+                    "覆盖和删除前会先在本机备份。"
+                } else {
+                    "已关闭备份，覆盖或删除后可能无法恢复。"
+                },
+                12.5,
+                if backed { p.muted } else { p.red },
+            )))
+            .child(
+                v().h(px(286.))
+                    .relative()
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded(px(6.))
+                    .child(list)
+                    .child(Scrollbar::vertical(&self.preview_scroll)),
+            )
+            .child(text(
+                "点击一行可勾选或取消，只执行勾选的操作。选择文件夹会同时选择其中的项目。",
+                12.,
+                p.muted,
+            ));
+        let mut footer = h().gap(px(10.)).child(self.cancel("取消", p, cx));
+        if review.any() {
+            footer = footer.child(
+                btn(
+                    "commit",
+                    "check",
+                    if dangerous { "确认执行（含删除）" } else { "确认执行" },
+                    if dangerous { Tone::Destructive } else { Tone::Primary },
+                    p,
+                )
+                .on_click(cx.listener(|s, _, w, cx| s.execute_plan(w, cx))),
+            );
+        }
+        modal(800., &format!("同步预览    ·    {}", review.plan.strategy.label()), p, body, footer)
+    }
+
+    pub(super) fn merge_preview(
+        &self,
+        plan: &Arc<MergePlan>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let list_plan = plan.clone();
+        let list = uniform_list(
+            "merged-files",
+            plan.files.len(),
+            cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                range
+                    .map(|i| {
+                        let f = &list_plan.files[i];
+                        h().w_full()
+                            .h(px(31.))
+                            .gap(px(10.))
+                            .px(px(9.))
+                            .border_b_1()
+                            .border_color(p.line)
+                            .child(text(f.decision.label(), 12., p.accent).w(px(70.)))
+                            .child(cut(f.key.clone(), 13., p.text).flex_1())
+                            .child(text(
+                                if f.old.is_some() { "覆盖" } else { "新增" },
+                                12.,
+                                if f.old.is_some() { p.amber } else { p.green },
+                            ))
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.preview_scroll)
+        .size_full();
+        modal(
+            715.,
+            "合并预览",
+            p,
+            v().gap(px(12.))
+                .child(text(format!("输出到    {}", plan.target.location), 13., p.muted))
+                .child(strong(plan.summary(), 14., p.text))
+                .child(
+                    v().h(px(260.))
+                        .flex_shrink_0()
+                        .relative()
+                        .child(list)
+                        .child(Scrollbar::vertical(&self.preview_scroll)),
+                ),
+            h().gap(px(9.)).child(self.cancel("取消", p, cx)).child(
+                btn("merge", "git-merge", "确认合并", Tone::Primary, p)
+                    .on_click(cx.listener(|s, _, w, cx| s.execute_merge(w, cx))),
+            ),
+        )
+    }
+
+    fn export(&mut self, kind: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(w, cx);
+        let Some(cmp) = self.folders.cmp.clone() else { return };
+        let side = self.side;
+        let (label, name, ext) = match kind {
+            0 => ("导出比较报告", "文件夹比较.html", "html"),
+            1 => ("导出表格", "文件夹比较.csv", "csv"),
+            2 => ("保存目录快照", "目录快照.bcsnap", "bcsnap"),
+            3 => ("打包成 ZIP", "文件备份.zip", "zip"),
+            _ => ("导出比较结果", "文件夹比较.json", "json"),
+        };
+        picker(
+            rfd::AsyncFileDialog::new().set_title(label).set_file_name(name).add_filter(label, &[ext]),
+            Picker::Save,
+            w,
+            cx,
+            move |s, path, w, cx| {
+                s.run(
+                    "正在导出",
+                    w,
+                    cx,
+                    move |_, _, job| {
+                        match kind {
+                            2 => cmp.snapshot(side).save(&path)?,
+                            3 => pack_zip(&path, &cmp.stores[side.index()], &cmp.snapshot(side).files)?,
+                            _ => bucolic::report::folders(&cmp, false).save(&path, &job)?,
+                        }
+                        Ok(path)
+                    },
+                    |s, path, _, cx| s.info(format!("已保存到 {}", path.display()), cx),
+                );
+            },
+        );
+    }
+
+    fn find_duplicates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmp) = self.folders.cmp.clone() else { return };
+        self.dismiss(w, cx);
+        self.run(
+            "正在查找重复文件",
+            w,
+            cx,
+            move |_, cfg, job| workers(cfg.workers)?.install(|| cmp.duplicates(&job)),
+            |s, groups, _, cx| {
+                let n = groups.len();
+                s.info(format!("找到 {n} 组相同内容"), cx);
+                if n > 0 {
+                    let lines = groups
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| {
+                            let names =
+                                g.iter().map(|(side, path)| format!("{side}    {path}")).collect::<Vec<_>>();
+                            format!("第 {} 组\n{}", i + 1, names.join("\n"))
+                        })
+                        .collect();
+                    s.show(Dialog::Details("相同内容与可能改名的文件".into(), lines), cx);
+                }
+            },
+        );
+    }
+
+    fn rename_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::FolderMerge {
+            self.fail("合并时保留两份原稿，请在文件夹比较里改名", cx);
+            return;
+        }
+        self.dismiss(w, cx);
+        if self.folders.selected.len() != 1 {
+            self.fail("请只选择一个项目", cx);
+            return;
+        }
+        let Some(cmp) = &self.folders.cmp else { return };
+        let idx = *self.folders.selected.first().unwrap();
+        let Some(item) = cmp.rows[idx].item(self.side) else {
+            self.fail("这一侧没有文件", cx);
+            return;
+        };
+        let f = field(leaf(&item.path), "新名称", w, cx);
+        f.update(cx, |f, cx| f.focus(w, cx));
+        self.show(Dialog::Rename(self.side, idx, f), cx);
+    }
+
+    pub(super) fn rename_dialog(
+        &self,
+        side: Side,
+        i: usize,
+        f: &Field,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let field = f.clone();
+        modal(
+            490.,
+            &format!("重命名{side}项目"),
+            p,
+            input("新名称", f, p),
+            h().gap(px(8.)).child(self.cancel("取消", p, cx)).child(
+                btn("do-rename", "check", "重命名", Tone::Primary, p).on_click(cx.listener(
+                    move |s, _, w, cx| {
+                        let name = value(&field, cx);
+                        s.dismiss(w, cx);
+                        let Some(cmp) = s.folders.cmp.clone() else { return };
+                        if s.stale(cx) {
+                            s.fail("请刷新后再操作", cx);
+                            return;
+                        }
+                        s.run(
+                            "正在重命名",
+                            w,
+                            cx,
+                            move |_, _, _| {
+                                let item = cmp.rows[i].item(side).unwrap();
+                                cmp.stores[side.index()].rename(&item.path, &name, &item.stamp)
+                            },
+                            |s, _, w, cx| s.load(true, w, cx),
+                        );
+                    },
+                )),
+            ),
+        )
+    }
+
+    pub(super) fn folder_menu(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let side = self.side;
+        let mut body = v().flex_shrink_0().gap(px(10.));
+        let editing = self.mode != Mode::FolderMerge;
+        if editing {
+            body = body.child(strong("同步方式", 14., p.text));
+            let mut index = 0usize;
+            for pair in [
+                [Strategy::Force(Side::Left), Strategy::Force(Side::Right)],
+                [Strategy::Missing(Side::Left), Strategy::Missing(Side::Right)],
+                [Strategy::Newer, Strategy::FillBoth],
+                [Strategy::Mirror(Side::Left), Strategy::Mirror(Side::Right)],
+            ] {
+                let mut row = h().gap(px(10.));
+                for strategy in pair {
+                    let mirror = matches!(strategy, Strategy::Mirror(_));
+                    row = row.child(
+                        btn(
+                            ("method", index),
+                            if mirror { "copy-check" } else { "arrow-right-left" },
+                            strategy.label(),
+                            if mirror { Tone::Danger } else { Tone::Border },
+                            p,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(move |s, _, w, cx| s.propose(strategy, w, cx))),
+                    );
+                    index += 1;
+                }
+                body = body.child(row);
+            }
+            body = body
+                .child(text("镜像会删除目标中多出来的项目，执行前可查看清单。", 12.5, p.amber))
+                .child(rule(p));
+        }
+        body = body
+            .child(strong(format!("文件操作    ·    当前为{side}"), 14., p.text))
+            .child(
+                h().gap(px(8.))
+                    .when(editing, |b| {
+                        b.child(
+                            btn("rename", "pencil", "重命名", Tone::Border, p)
+                                .on_click(cx.listener(|s, _, w, cx| s.rename_current(w, cx))),
+                        )
+                        .child(
+                            btn("move", "folder-input", Strategy::Move(side).label(), Tone::Border, p)
+                                .on_click(
+                                    cx.listener(move |s, _, w, cx| s.propose(Strategy::Move(side), w, cx)),
+                                ),
+                        )
+                        .child(
+                            btn("delete", "trash", Strategy::Remove(side).label(), Tone::Danger, p).on_click(
+                                cx.listener(move |s, _, w, cx| s.propose(Strategy::Remove(side), w, cx)),
+                            ),
+                        )
+                    })
+                    .child(btn("copy-path", "copy", "复制路径", Tone::Border, p).on_click(cx.listener(
+                        move |s, _, w, cx| {
+                            if let Some(cmp) = &s.folders.cmp {
+                                let paths = s
+                                    .folders
+                                    .selected
+                                    .iter()
+                                    .filter_map(|&i| cmp.rows[i].item(side))
+                                    .map(|it| cmp.stores[side.index()].path(&it.path))
+                                    .collect::<Vec<_>>();
+                                if !paths.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\r\n")));
+                                }
+                            }
+                            s.dismiss(w, cx);
+                        },
+                    ))),
+            )
+            .child(
+                h().gap(px(8.))
+                    .child(btn("ignore", "eye-off", "忽略所选", Tone::Border, p).on_click(cx.listener(
+                        |s, _, w, cx| {
+                            s.folders.ignore_selected();
+                            s.folders.rebuild(&value(&s.search, cx));
+                            s.dismiss(w, cx);
+                        },
+                    )))
+                    .child(btn("unignore", "eye", "恢复显示", Tone::Border, p).on_click(cx.listener(
+                        |s, _, w, cx| {
+                            s.folders.ignored.clear();
+                            s.folders.rebuild(&value(&s.search, cx));
+                            s.dismiss(w, cx);
+                        },
+                    )))
+                    .child(
+                        btn("duplicates", "scan-search", "重复与改名检查", Tone::Border, p)
+                            .on_click(cx.listener(|s, _, w, cx| s.find_duplicates(w, cx))),
+                    ),
+            )
+            .child(
+                h().gap(px(8.))
+                    .child(
+                        btn("find-in-files", "search", "查找文件内容", Tone::Border, p)
+                            .on_click(cx.listener(|s, _, w, cx| s.find_form(w, cx))),
+                    )
+                    .child(
+                        btn("different-dirs", "file-search", "跨目录找同名文件", Tone::Border, p)
+                            .on_click(cx.listener(|s, _, _, cx| s.show_moved(cx))),
+                    )
+                    .child(
+                        btn("compare-chosen", "columns-2", "比较选中的两份", Tone::Border, p)
+                            .on_click(cx.listener(|s, _, w, cx| s.pair_selection(w, cx))),
+                    ),
+            )
+            .child(rule(p))
+            .child(strong("报告和备份", 14., p.text));
+        for group in [
+            [(0, "file-text", "网页报告"), (1, "sheet", "CSV 表格"), (4, "braces", "JSON 数据")],
+            [
+                (2, "camera", "保存当前侧快照"),
+                (3, "archive", "当前侧打包为 ZIP"),
+                (5, "list", "查看选中详情"),
+            ],
+        ] {
+            let mut row = h().gap(px(9.));
+            for (id, ico, title) in group {
+                row = row.child(btn(("export", id), ico, title, Tone::Border, p).flex_1().on_click(
+                    cx.listener(move |s, _, w, cx| {
+                        if id != 5 {
+                            s.export(id, w, cx);
+                            return;
+                        }
+                        if let Some(cmp) = &s.folders.cmp {
+                            let details = s
+                                .folders
+                                .selected
+                                .iter()
+                                .map(|&i| {
+                                    let row = &cmp.rows[i];
+                                    let reason = s
+                                        .folders
+                                        .merge
+                                        .as_ref()
+                                        .and_then(|m| match &m.choices[i] {
+                                            Decision::Conflict(msg) => Some(msg.as_str()),
+                                            _ => None,
+                                        })
+                                        .unwrap_or(&row.detail);
+                                    format!("{}    {}    {}", row.display_path(), row.status_label(), reason)
+                                })
+                                .collect();
+                            s.show(Dialog::Details("项目详情".into(), details), cx);
+                        }
+                    }),
+                ));
+            }
+            body = body.child(row);
+        }
+        modal(644., "更多操作", p, body, self.cancel("关闭", p, cx))
+    }
+}
+
+impl Tab {
+    pub(in crate::ui) fn mark_written(&mut self, file: &bucolic::storage::FileRef) {
+        if !matches!(self.mode, Mode::Folders | Mode::Sync) {
+            return;
+        }
+        if let Some(cmp) = &self.folders.cmp {
+            self.folders.changed_in_tabs.extend(cmp.affected_paths(file));
+        }
+    }
+
+    pub(in crate::ui) fn refresh_written(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.folders.changed_in_tabs.is_empty() || self.working() || self.stale(cx) {
+            return;
+        }
+        let Some(mut cmp) = self.folders.cmp.clone() else {
+            return;
+        };
+        let indices: BTreeSet<_> = cmp
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| self.folders.changed_in_tabs.contains(&r.path).then_some(i))
+            .collect();
+        self.folders.changed_in_tabs.clear();
+        if indices.is_empty() {
+            return;
+        }
+        // 旧预览里的版本不再有效，待检查完本次保存后再由用户选择方向。
+        self.modal = None;
+        self.folders.receipt = None;
+        self.run(
+            "正在更新已保存文件",
+            w,
+            cx,
+            move |hub, settings, job| {
+                let comparison = Arc::make_mut(&mut cmp);
+                for store in &mut comparison.stores {
+                    if !store.remote && store.local_root.is_none() && store.writable() {
+                        *store = hub.folder(&store.location, &settings)?;
+                    }
+                }
+                let updates = workers(settings.workers)?
+                    .install(|| comparison.refresh_rows(&indices, false, false, &job))?;
+                let failures: Vec<_> = updates
+                    .iter()
+                    .filter(|(_, r)| r.status == Status::Error)
+                    .map(|(_, r)| format!("{}  {}", r.path, r.detail))
+                    .collect();
+                comparison.update_verified(updates);
+                Ok((cmp, indices, failures))
+            },
+            |s, (cmp, indices, failures), w, cx| {
+                s.folders.cmp = Some(cmp);
+                let previous = s.folders.selected.clone();
+                s.folders.rebuild(&value(&s.search, cx));
+                s.folders.selected =
+                    s.folders.visible.iter().filter(|i| previous.contains(i)).copied().collect();
+                if let Some(pos) = s.folders.visible.iter().position(|i| indices.contains(i)) {
+                    s.folders.cursor = Some(pos);
+                    s.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+                }
+                if failures.is_empty() {
+                    s.info(format!("已更新 {} 个文件    {}", indices.len(), s.folders.summary()), cx);
+                    if !s.folders.changed_in_tabs.is_empty() {
+                        s.refresh_written(w, cx);
+                    }
+                } else {
+                    s.fail("有文件未能重新核对，请刷新", cx);
+                    s.show(Dialog::Details("文件更新失败".into(), failures), cx);
+                }
+            },
+        );
+    }
+}
+
+impl Tab {
+    pub(super) fn receive_edit(
+        &mut self,
+        link: &MergeLink,
+        bytes: Arc<[u8]>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.working() && !self.stale(cx),
+            "文件夹任务正在运行或位置已变更，请等待或重新比较"
+        );
+        let Some(cmp) = &self.folders.cmp else {
+            return Err(anyhow!("文件夹比较已关闭"));
+        };
+        anyhow::ensure!(
+            link.comparison.ptr_eq(&Arc::downgrade(cmp)),
+            "文件夹已经重新比较，请先单独保存编辑结果"
+        );
+        let Some(merge) = &mut self.folders.merge else {
+            return Err(anyhow!("原合并任务已关闭"));
+        };
+        let current = merge.choices.get_mut(link.index).ok_or_else(|| anyhow!("原来的文件已不在清单中"))?;
+        let unchanged = match (&current, &link.previous) {
+            (Decision::Edited(old), Some(previous)) => Arc::ptr_eq(old, previous),
+            (Decision::Edited(_), None) | (_, Some(_)) => false,
+            _ => true,
+        };
+        anyhow::ensure!(unchanged, "另一处已修改此文件的合并方案，请单独保存后重新打开");
+        *current = Decision::Edited(bytes);
+        self.folders.unwritten = true;
+        self.modal = None;
+        let remaining = merge.conflicts();
+        let name = cmp.rows[link.index].path.clone();
+        self.folders.rebuild(&value(&self.search, cx));
+        self.info(
+            format!("已接收「{name}」的手动修改，还剩 {remaining} 个冲突。请点“合并预览”写入输出目录。"),
+            cx,
+        );
+        cx.emit(TabEvent::Refresh);
+        Ok(())
+    }
+}

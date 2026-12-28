@@ -1,0 +1,568 @@
+mod archive;
+mod cache;
+mod cloud;
+mod dav;
+mod ftp;
+mod guard;
+pub(crate) use guard::Reservation;
+mod local;
+
+use crate::{
+    config::{Profile, Protocol, Settings},
+    model::{Kind, Stamp, combine, digest, extension, leaf, parent, validate_key, validate_name},
+};
+use anyhow::{Context, Result, bail, ensure};
+pub use archive::{Snapshot, pack_zip};
+pub use cache::CacheStats;
+use cache::ListCache;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+pub type Reader = Box<dyn Read + Send>;
+pub type Listing = BTreeMap<String, Stamp>;
+
+/// 每个存储只接收已检查的相对路径。列目录必须同时带上大小和时间。
+trait Backend: Send + Sync {
+    fn list(&self, key: &str) -> Result<Listing>;
+    fn list_tree(&self, _key: &str, _job: &crate::job::Job) -> Result<Listing> {
+        bail!("该服务不能批量列出所有子目录")
+    }
+    fn stat(&self, key: &str) -> Result<Option<Stamp>>;
+    fn read(&self, key: &str) -> Result<Reader>;
+    fn read_from(&self, key: &str, _offset: u64, _stamp: &Stamp) -> Result<(Reader, u64)> {
+        Ok((self.read(key)?, 0))
+    }
+    fn write(&self, _key: &str, _data: Reader, _source: &Stamp, _expected: Option<&Stamp>) -> Result<()> {
+        bail!("此位置只支持读取")
+    }
+    fn mkdir(&self, _key: &str) -> Result<()> {
+        bail!("此位置只支持读取")
+    }
+    fn delete(&self, _key: &str, _old: &Stamp) -> Result<()> {
+        bail!("此位置只支持读取")
+    }
+    fn rename(&self, _key: &str, _dest: &str, _old: &Stamp) -> Result<()> {
+        bail!("此位置不支持重命名")
+    }
+    fn staged(&self) -> Option<Arc<dyn Backend>> {
+        None
+    }
+    fn commit(&self) -> Result<()> {
+        Ok(())
+    }
+    fn readable(&self) -> bool {
+        true
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn virtual_dirs(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn check_expected(expected: Option<&Stamp>, actual: Option<&Stamp>) -> Result<()> {
+    let unchanged = match (expected, actual) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.matches(b) && b.kind != Kind::Link,
+        _ => false,
+    };
+    ensure!(unchanged, "文件自比较后已发生变化，请刷新后再操作");
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Hub {
+    connections: Mutex<HashMap<String, Arc<dyn Backend>>>,
+    cache: Arc<ListCache>,
+}
+
+impl Hub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn clear_cache(&self) -> Result<()> {
+        self.connections.lock().unwrap().clear();
+        self.cache.clear()
+    }
+
+    pub fn disconnect(&self) {
+        self.connections.lock().unwrap().clear();
+        self.cache.clear_memory();
+    }
+
+    pub fn folder(&self, location: &str, settings: &Settings) -> Result<Store> {
+        let location = location.trim().trim_matches('"');
+        ensure!(!location.is_empty(), "请先选择文件夹");
+        if let Some(raw) = location.strip_prefix('@') {
+            let (name, prefix) = raw.split_once('/').unwrap_or((raw, ""));
+            let profile = settings
+                .profiles
+                .iter()
+                .find(|p| p.name == name)
+                .with_context(|| format!("找不到连接「{name}」，请先在远端连接中添加"))?;
+            return self.connect(profile, prefix.trim_end_matches('/'), settings);
+        }
+        if location.contains("://") {
+            let u = url::Url::parse(location).context("请检查远端地址")?;
+            let protocol = match u.scheme() {
+                "http" | "https" => Protocol::WebDav,
+                "ftp" => Protocol::Ftp,
+                "ftps" => Protocol::Ftps,
+                "smb" => Protocol::Smb,
+                _ => bail!("请在“远端连接”中填写服务器和账号，再使用 @连接名/目录"),
+            };
+            let profile = Profile {
+                name: "直接连接".into(),
+                address: location.to_owned(),
+                protocol,
+                ..Default::default()
+            };
+            let mut store = self.connect(&profile, "", settings)?;
+            store.location = location.to_owned();
+            return Ok(store);
+        }
+        let (root, inner) = location.split_once("!/").unwrap_or((location, ""));
+        let path = fs::canonicalize(root).with_context(|| format!("无法打开 {root}"))?;
+        let remote = location.starts_with(r"\\") || local::is_network(&path);
+        let (backend, local_root): (Arc<dyn Backend>, _) = if path.is_dir() {
+            ensure!(inner.is_empty(), "普通文件夹不需要使用 !/ 分隔");
+            (Arc::new(local::Local::new(&path)?), Some(path.clone()))
+        } else {
+            match extension(root).as_str() {
+                "bcsnap" => (Arc::new(archive::Snapshot::open(&path)?), None),
+                "zip" | "jar" | "apk" => (Arc::new(archive::ZipStore::open(&path)?), None),
+                "7z" | "tar" | "tgz" | "tbz2" | "txz" | "gz" | "xz" | "bz2" | "zst" => {
+                    (Arc::new(archive::Packed::open(&path)?), None)
+                }
+                _ => bail!("请选择文件夹、压缩包或 Bucolic 快照"),
+            }
+        };
+        if !inner.is_empty() {
+            validate_key(inner)?;
+        }
+        let id = digest(path.to_string_lossy().as_bytes());
+        let identity = PathBuf::from(&id).join(inner);
+        let location = if local_root.is_some() {
+            std::path::absolute(root)?.display().to_string()
+        } else {
+            location.into()
+        };
+        let remote = remote && local_root.is_some();
+        Ok(Store {
+            backend,
+            prefix: inner.into(),
+            id,
+            identity,
+            location,
+            local_root,
+            remote,
+            cache: self.cache.clone(),
+            ttl: Duration::from_secs(settings.cache_seconds),
+            disk: settings.disk_cache,
+        })
+    }
+
+    pub fn connect(&self, profile: &Profile, prefix: &str, settings: &Settings) -> Result<Store> {
+        profile.check()?;
+        if !prefix.is_empty() {
+            validate_key(prefix)?;
+        }
+        let profile = profile.clone().with_password()?;
+        profile.check()?;
+        let id = if profile.protocol.drive() {
+            digest(format!("{}\0{}", profile.id(), profile.password))
+        } else {
+            profile.id()
+        };
+        let key = digest(format!("{id}\0{}\0{}", profile.trust_first, profile.password));
+        let smb = if profile.protocol == Protocol::Smb {
+            Some(fs::canonicalize(local::smb_root(&profile)?)?)
+        } else {
+            None
+        };
+        let local_root = smb.as_ref().map(|root| root.join(prefix));
+        let identity = if profile.protocol.drive() {
+            PathBuf::from(digest(format!("{}:{}", profile.protocol.name(), profile.password)))
+                .join(profile.address.trim_matches('/'))
+                .join(prefix)
+        } else if smb.is_some() {
+            PathBuf::from(&id).join(prefix)
+        } else {
+            let url = url::Url::parse(&profile.address)?;
+            let endpoint = format!(
+                "{}://{}:{}/{}",
+                url.scheme(),
+                url.host_str().unwrap_or(""),
+                url.port_or_known_default().unwrap_or(match profile.protocol {
+                    Protocol::Sftp => 22,
+                    Protocol::Ftps => 21,
+                    _ => 0,
+                }),
+                profile.bucket
+            );
+            let root = percent_encoding::percent_decode_str(url.path()).decode_utf8()?;
+            PathBuf::from(digest(endpoint)).join(root.trim_matches('/')).join(prefix)
+        };
+        let existing = self.connections.lock().unwrap().get(&key).cloned();
+        let backend: Arc<dyn Backend> = if let Some(existing) = existing {
+            existing
+        } else {
+            let created: Arc<dyn Backend> = match profile.protocol {
+                Protocol::WebDav => Arc::new(dav::Dav::new(&profile)?),
+                Protocol::Ftp | Protocol::Ftps => Arc::new(ftp::Ftp::new(&profile)?),
+                Protocol::Smb => Arc::new(local::Local::new(smb.as_ref().context("共享目录为空")?)?),
+                _ => Arc::new(cloud::Cloud::new(&profile)?),
+            };
+            self.connections.lock().unwrap().entry(key).or_insert(created).clone()
+        };
+        Ok(Store {
+            backend,
+            prefix: prefix.to_owned(),
+            id,
+            identity,
+            location: combine(&profile.location(), prefix),
+            local_root,
+            remote: true,
+            cache: self.cache.clone(),
+            ttl: Duration::from_secs(settings.cache_seconds),
+            disk: settings.disk_cache,
+        })
+    }
+
+    pub fn file(&self, input: &str, settings: &Settings) -> Result<FileRef> {
+        let input = input.trim().trim_matches('"');
+        ensure!(!input.is_empty(), "请先选择文件");
+        let (dir, name) = if input.starts_with('@') || input.contains("://") || input.contains("!/") {
+            let (dir, name) =
+                input.rsplit_once('/').context("请在连接名后填写文件名，例如 @网盘/文件.txt")?;
+            let dir = if !input.starts_with('@') && !input.contains("://") {
+                dir.strip_suffix('!').unwrap_or(dir)
+            } else {
+                dir
+            };
+            let name = if input.contains("://") {
+                let u = url::Url::parse(input)?;
+                ensure!(
+                    u.query().is_none() && u.fragment().is_none(),
+                    "远端文件名中有 ? 或 #，请用远端浏览器选择文件"
+                );
+                percent_encoding::percent_decode_str(name).decode_utf8()?.into_owned()
+            } else {
+                name.to_owned()
+            };
+            (dir.to_owned(), name)
+        } else {
+            let p = Path::new(input);
+            let dir = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            (
+                dir.to_string_lossy().into_owned(),
+                p.file_name().and_then(|n| n.to_str()).context("无效的文件名")?.to_owned(),
+            )
+        };
+        validate_name(&name)?;
+        Ok(FileRef { store: self.folder(&dir, settings)?, key: name })
+    }
+}
+
+#[derive(Clone)]
+pub struct Store {
+    backend: Arc<dyn Backend>,
+    prefix: String,
+    id: String,
+    identity: PathBuf,
+    pub location: String,
+    pub local_root: Option<PathBuf>,
+    pub remote: bool,
+    cache: Arc<ListCache>,
+    ttl: Duration,
+    disk: bool,
+}
+
+impl Store {
+    pub(crate) fn staged(&self) -> Option<Self> {
+        self.backend.staged().map(|backend| Self { backend, ..self.clone() })
+    }
+    pub(crate) fn commit(&self) -> Result<()> {
+        self.backend.commit()
+    }
+    pub fn readable(&self) -> bool {
+        self.backend.readable()
+    }
+    pub fn writable(&self) -> bool {
+        self.backend.writable()
+    }
+    pub fn virtual_dirs(&self) -> bool {
+        self.backend.virtual_dirs()
+    }
+    pub fn id(&self) -> String {
+        combine(&self.id, &self.prefix)
+    }
+
+    fn key(&self, key: &str) -> Result<String> {
+        validate_key(key)?;
+        Ok(combine(&self.prefix, key))
+    }
+
+    pub fn path(&self, key: &str) -> String {
+        if self.location.contains("://")
+            && let Ok(mut url) = url::Url::parse(&self.location)
+        {
+            if !key.is_empty()
+                && let Ok(mut segments) = url.path_segments_mut()
+            {
+                segments.pop_if_empty().extend(key.split('/'));
+            }
+            url.into()
+        } else if self.location.starts_with('@') || self.location.contains("!/") {
+            combine(self.location.trim_end_matches('/'), key)
+        } else if self.local_root.is_none() {
+            format!("{}!/{key}", self.location)
+        } else {
+            Path::new(&self.location)
+                .join(key.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        match (&self.local_root, &other.local_root) {
+            (Some(a), Some(b)) => {
+                let norm = |p: &Path| {
+                    #[cfg(windows)]
+                    {
+                        PathBuf::from(p.to_string_lossy().to_lowercase())
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        p.to_owned()
+                    }
+                };
+                norm(a).starts_with(norm(b)) || norm(b).starts_with(norm(a))
+            }
+            _ => self.identity.starts_with(&other.identity) || other.identity.starts_with(&self.identity),
+        }
+    }
+
+    pub fn list(&self, dir: &str, refresh: bool, stats: &CacheStats) -> Result<Arc<Listing>> {
+        let key = if dir.is_empty() { self.prefix.clone() } else { self.key(dir)? };
+        let fetch = || {
+            let result = self.backend.list(&key)?;
+            for name in result.keys() {
+                validate_name(name)?;
+            }
+            Ok(result)
+        };
+        if self.remote && !self.ttl.is_zero() {
+            self.cache.get(&self.id, &key, self.ttl, self.disk, refresh, stats, fetch)
+        } else {
+            stats.fetched();
+            Ok(Arc::new(fetch()?))
+        }
+    }
+
+    /// 对象存储可按前缀分页读取整棵目录树，避免每个虚拟目录单独请求。
+    pub(crate) fn list_tree(
+        &self,
+        refresh: bool,
+        stats: &CacheStats,
+        job: &crate::job::Job,
+    ) -> Result<Arc<Listing>> {
+        let fetch = || self.backend.list_tree(&self.prefix, job);
+        if !self.ttl.is_zero() {
+            self.cache.get(
+                &format!("{}:tree", self.id),
+                &self.prefix,
+                self.ttl,
+                self.disk,
+                refresh,
+                stats,
+                fetch,
+            )
+        } else {
+            stats.fetched();
+            Ok(Arc::new(fetch()?))
+        }
+    }
+
+    pub fn stat(&self, key: &str) -> Result<Option<Stamp>> {
+        self.backend.stat(&self.key(key)?)
+    }
+
+    pub fn checked(&self, key: &str, expected: Option<&Stamp>) -> Result<()> {
+        check_expected(expected, self.stat(key)?.as_ref()).with_context(|| self.path(key))
+    }
+
+    pub fn read(&self, key: &str) -> Result<Reader> {
+        self.backend.read(&self.key(key)?)
+    }
+
+    pub(crate) fn read_from(&self, key: &str, offset: u64, stamp: &Stamp) -> Result<(Reader, u64)> {
+        self.backend.read_from(&self.key(key)?, offset, stamp)
+    }
+
+    pub fn read_bytes(&self, key: &str, limit: u64) -> Result<Vec<u8>> {
+        let mut result = Vec::new();
+        self.read(key)?.take(limit + 1).read_to_end(&mut result)?;
+        ensure!(
+            result.len() as u64 <= limit,
+            "文件超过当前查看器的 {} 限制，请改用文件夹逐字节核对",
+            crate::model::format_size(limit)
+        );
+        Ok(result)
+    }
+
+    fn changed(&self, path: &str, stamp: Option<&Stamp>) {
+        if self.remote {
+            self.cache.patch(&self.id, parent(path), leaf(path), stamp, self.disk, self.ttl);
+            if self.virtual_dirs() && !self.ttl.is_zero() {
+                let tree = format!("{}:tree", self.id);
+                let mut dir = parent(path);
+                loop {
+                    let relative = path[dir.len()..].trim_start_matches('/');
+                    self.cache.patch(&tree, dir, relative, stamp, self.disk, self.ttl);
+                    if dir.is_empty() {
+                        break;
+                    }
+                    // 目录由对象路径推导，增删最后一个对象时父目录也可能变化。
+                    self.cache.invalidate(&self.id, parent(dir));
+                    dir = parent(dir);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write(
+        &self,
+        key: &str,
+        data: Reader,
+        source: &Stamp,
+        expected: Option<&Stamp>,
+    ) -> Result<Stamp> {
+        ensure!(source.file() && expected.is_none_or(Stamp::file), "不能用文件覆盖目录或链接");
+        let full = self.key(key)?;
+        let result = self.backend.write(&full, data, source, expected).and_then(|_| {
+            let fresh = self.backend.stat(&full)?.context("写入后未找到文件")?;
+            ensure!(fresh.file() && source.size == fresh.size, "写入后文件大小不符，请重新核对");
+            Ok(fresh)
+        });
+        match result {
+            Ok(stamp) => {
+                self.changed(&full, Some(&stamp));
+                Ok(stamp)
+            }
+            Err(e) => {
+                self.cache.invalidate(&self.id, parent(&full));
+                Err(e)
+            }
+        }
+    }
+
+    pub fn create_directory(&self, key: &str) -> Result<()> {
+        ensure!(self.writable(), "此位置只支持读取");
+        ensure!(!self.virtual_dirs(), "这个存储在写入文件后才会显示文件夹");
+        let _reservation = Reservation::take([(self, key)])?;
+        self.checked(key, None)?;
+        self.mkdir(key)
+    }
+
+    pub(crate) fn mkdir(&self, key: &str) -> Result<()> {
+        let full = self.key(key)?;
+        self.backend.mkdir(&full)?;
+        self.changed(&full, Some(&Stamp::dir()));
+        Ok(())
+    }
+
+    pub(crate) fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
+        ensure!(old.kind != Kind::Link, "不会删除链接");
+        let full = self.key(key)?;
+        self.backend.delete(&full, old)?;
+        self.changed(&full, None);
+        if old.is_dir() {
+            self.cache.invalidate(&self.id, &full);
+        }
+        Ok(())
+    }
+
+    pub fn rename(&self, key: &str, name: &str, old: &Stamp) -> Result<String> {
+        validate_name(name)?;
+        let target = combine(parent(key), name);
+        let _reservation = Reservation::take([(self, key), (self, target.as_str())])?;
+        self.checked(key, Some(old))?;
+        self.checked(&target, None)?;
+        let (from, to) = (self.key(key)?, self.key(&target)?);
+        self.backend.rename(&from, &to, old)?;
+        self.changed(&from, None);
+        self.changed(&to, Some(old));
+        if old.is_dir() {
+            self.cache.clear_memory();
+        }
+        Ok(target)
+    }
+
+    pub fn flush(&self) {
+        if self.disk {
+            self.cache.flush();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct FileRef {
+    pub store: Store,
+    pub key: String,
+}
+
+impl FileRef {
+    /// 已保存文件与当前对比根目录可能来自不同层级的连接。
+    pub fn relative_to(&self, root: &Store) -> Option<String> {
+        let location = self.store.identity_path(&self.key);
+        let relative = location.strip_prefix(root.identity_path("")).ok()?;
+        let path = relative.to_str()?.replace('\\', "/");
+        validate_key(&path).ok()?;
+        Some(path)
+    }
+
+    pub fn same_as(&self, other: &Self) -> bool {
+        match (&self.store.local_root, &other.store.local_root) {
+            (Some(a), Some(b)) => {
+                let (x, y) = (a.join(&self.key), b.join(&other.key));
+                if cfg!(windows) {
+                    x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase()
+                } else {
+                    x == y
+                }
+            }
+            _ => self.store.identity.join(&self.key) == other.store.identity.join(&other.key),
+        }
+    }
+    pub fn stat(&self) -> Result<Option<Stamp>> {
+        self.store.stat(&self.key)
+    }
+    pub fn path(&self) -> String {
+        self.store.path(&self.key)
+    }
+    pub fn read(&self, limit: u64) -> Result<Vec<u8>> {
+        let stamp = self.stat()?.context("文件不存在")?;
+        ensure!(stamp.file(), "请选择普通文件");
+        ensure!(
+            stamp.size <= limit,
+            "此文件超过 {}，可以在文件夹比较中逐字节核对",
+            crate::model::format_size(limit)
+        );
+        self.store.read_bytes(&self.key, limit)
+    }
+
+    pub(crate) fn put(&self, data: Vec<u8>, old: Option<&Stamp>) -> Result<Stamp> {
+        let new = Stamp::new(Kind::File, data.len() as u64, 0);
+        self.store.write(&self.key, Box::new(Cursor::new(data)), &new, old)
+    }
+}
