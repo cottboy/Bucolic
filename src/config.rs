@@ -77,10 +77,12 @@ pub struct Profile {
     pub bucket: String,
     pub region: String,
     pub private_key: String,
-    pub remember: bool,
     pub trust_first: bool,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub password: String,
+    // 未勾选记住的密码只在本次运行中使用，保存任何设置时都不会写入文件。
+    #[serde(skip)]
+    pub session_password: String,
 }
 
 impl Profile {
@@ -89,7 +91,7 @@ impl Profile {
         ensure!(!self.name.starts_with('@') && self.name.len() <= 120, "请填写简短的连接名称，不要以 @ 开头");
         ensure!(!self.address.is_empty(), "请填写服务器地址");
         for field in
-            [&self.address, &self.user, &self.bucket, &self.region, &self.private_key, &self.password]
+            [&self.address, &self.user, &self.bucket, &self.region, &self.private_key, self.password()]
         {
             ensure!(!field.chars().any(char::is_control), "连接信息中不能含有换行或控制字符");
         }
@@ -143,7 +145,10 @@ impl Profile {
         }
         if self.protocol == Protocol::Sftp {
             ensure!(!self.user.is_empty(), "请填写 SFTP 用户名");
-            ensure!(self.private_key.is_empty() || self.password.is_empty(), "密码和密钥文件请选择其中一种");
+            ensure!(
+                self.private_key.is_empty() || self.password().is_empty(),
+                "密码和密钥文件请选择其中一种"
+            );
         }
         Ok(())
     }
@@ -167,29 +172,8 @@ impl Profile {
         format!("@{}", self.name)
     }
 
-    pub fn store_password(&self) -> Result<()> {
-        if self.remember && !self.password.is_empty() {
-            vault::save(&self.id(), &self.password)
-        } else {
-            self.forget_password()
-        }
-    }
-
-    pub fn forget_password(&self) -> Result<()> {
-        vault::forget(&self.id())
-    }
-
-    pub fn with_password(mut self) -> Result<Self> {
-        if self.password.is_empty() {
-            if self.remember {
-                self.password = vault::load(&self.id())?;
-            } else if let Ok(secret) =
-                std::env::var(format!("BUCOLIC_SECRET_{}", self.id()[..12].to_uppercase()))
-            {
-                self.password = secret;
-            }
-        }
-        Ok(self)
+    pub fn password(&self) -> &str {
+        if self.password.is_empty() { &self.session_password } else { &self.password }
     }
 }
 
@@ -433,77 +417,5 @@ impl Settings {
         self.recent.retain(|s| s.mode != session.mode || s.paths != session.paths || s.base != session.base);
         self.recent.insert(0, session.clone());
         self.recent.truncate(30);
-    }
-}
-
-#[cfg(windows)]
-mod vault {
-    use anyhow::{Result, ensure};
-    use windows::{
-        Win32::{Foundation::ERROR_NOT_FOUND, Security::Credentials::*},
-        core::{PCWSTR, PWSTR},
-    };
-
-    fn name(id: &str) -> Vec<u16> {
-        format!("Bucolic/{id}\0").encode_utf16().collect()
-    }
-
-    pub fn save(id: &str, value: &str) -> Result<()> {
-        let mut key = name(id);
-        ensure!(value.len() <= 2560, "密码太长，无法存入 Windows 凭据管理器");
-        let entry = CREDENTIALW {
-            Type: CRED_TYPE_GENERIC,
-            TargetName: PWSTR(key.as_mut_ptr()),
-            CredentialBlobSize: value.len() as u32,
-            CredentialBlob: value.as_ptr().cast_mut(),
-            Persist: CRED_PERSIST_LOCAL_MACHINE,
-            ..Default::default()
-        };
-        // 凭据管理器在返回前拷贝请求，指针指向本次调用期间有效的字符串。
-        unsafe {
-            CredWriteW(&entry, 0)?;
-        }
-        Ok(())
-    }
-
-    pub fn load(id: &str) -> Result<String> {
-        let key = name(id);
-        let mut ptr = std::ptr::null_mut();
-        // 系统分配的凭据只在释放前读取，复制到进程内后立即释放。
-        unsafe {
-            CredReadW(PCWSTR(key.as_ptr()), CRED_TYPE_GENERIC, None, &mut ptr)?;
-            let data = if (*ptr).CredentialBlobSize == 0 {
-                vec![]
-            } else {
-                std::slice::from_raw_parts((*ptr).CredentialBlob, (*ptr).CredentialBlobSize as usize).to_vec()
-            };
-            CredFree(ptr.cast());
-            Ok(String::from_utf8(data)?)
-        }
-    }
-
-    pub fn forget(id: &str) -> Result<()> {
-        let key = name(id);
-        // 只处理当前连接的凭据，不遍历系统内其他账号。
-        if let Err(e) = unsafe { CredDeleteW(PCWSTR(key.as_ptr()), CRED_TYPE_GENERIC, None) }
-            && e.code() != ERROR_NOT_FOUND.to_hresult()
-        {
-            return Err(e.into());
-        }
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-mod vault {
-    use anyhow::{Result, bail};
-    pub fn save(_: &str, _: &str) -> Result<()> {
-        bail!("当前系统只支持在本次使用中记住密码")
-    }
-    pub fn load(_: &str) -> Result<String> {
-        bail!("请重新填写密码")
-    }
-    pub fn forget(_: &str) -> Result<()> {
-        Ok(())
     }
 }

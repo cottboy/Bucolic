@@ -30,11 +30,13 @@ impl RemoteForm {
         let index = existing.as_ref().map(|v| v.0);
         let p = existing.map(|v| v.1).unwrap_or_default();
         let password = cx.new(|cx| {
-            gpui::component::input::InputState::new(w, cx).masked(true).placeholder(if index.is_some() {
-                "留空沿用原账号的密码"
-            } else {
-                "仅本次使用，可选择安全保存"
-            })
+            gpui::component::input::InputState::new(w, cx).masked(true).placeholder(
+                if !p.password().is_empty() {
+                    "留空沿用原账号的密码"
+                } else {
+                    "默认仅在本次运行中使用"
+                },
+            )
         });
         let name = field(&p.name, "例如 家里的网盘", w, cx);
         name.update(cx, |s, cx| s.focus(w, cx));
@@ -48,7 +50,7 @@ impl RemoteForm {
             bucket: field(&p.bucket, "存储桶名称", w, cx),
             region: field(&p.region, "默认 us-east-1", w, cx),
             key: field(&p.private_key, "使用密码时留空", w, cx),
-            remember: p.remember,
+            remember: !p.password.is_empty(),
             trust_first: p.trust_first,
             message: String::new(),
             testing: false,
@@ -70,7 +72,7 @@ impl RemoteForm {
             private_key: if p == Protocol::Sftp { get(&self.key) } else { String::new() },
             password: value(&self.password, cx),
             trust_first: p == Protocol::Sftp && self.trust_first,
-            remember: self.remember,
+            session_password: String::new(),
         };
         if profile.password.is_empty()
             && let Some(i) = self.index
@@ -78,8 +80,11 @@ impl RemoteForm {
             let old = &settings.profiles[i];
             let renamed = Profile { name: profile.name.clone(), ..old.clone() };
             if renamed.id() == profile.id() {
-                profile.password = old.clone().with_password()?.password;
+                profile.password = old.password().to_owned();
             }
+        }
+        if !self.remember {
+            profile.session_password = std::mem::take(&mut profile.password);
         }
         profile.check()?;
         ensure!(
@@ -167,7 +172,6 @@ impl Shell {
             cfg.profiles.push(new.clone());
             None
         };
-        new.store_password()?;
         if let Some(old) = old.as_ref()
             && old.name != new.name
         {
@@ -181,11 +185,6 @@ impl Shell {
             }
         }
         cfg.save()?;
-        if let Some(old) = old
-            && old.id() != new.id()
-        {
-            old.forget_password()?;
-        }
         *self.shared.settings.borrow_mut() = cfg;
         self.shared.hub.disconnect();
         self.prefs.remote = None;
@@ -371,12 +370,15 @@ impl Shell {
                                     w,
                                     cx,
                                     move |s, _, cx| {
-                                        let old = s.shared.settings.borrow_mut().profiles.remove(i);
-                                        if let Err(e) = old.forget_password() {
-                                            s.message = Some(e.to_string());
+                                        let mut cfg = s.shared.config();
+                                        cfg.profiles.remove(i);
+                                        if let Err(e) = cfg.save() {
+                                            s.message = Some(format!("未能移除连接，{e:#}"));
+                                        } else {
+                                            *s.shared.settings.borrow_mut() = cfg;
+                                            s.shared.hub.disconnect();
                                         }
-                                        s.shared.hub.disconnect();
-                                        s.save(cx);
+                                        cx.notify();
                                     },
                                 );
                             },
@@ -504,16 +506,15 @@ impl Shell {
                         })),
                 );
         }
-        if cfg!(windows) {
-            form =
-                form.child(check("remember", "将密码保存在 Windows 凭据管理器中", f.remember, p).on_click(
-                    cx.listener(|s, _, _, cx| {
-                        let f = s.prefs.remote.as_mut().unwrap();
-                        f.remember = !f.remember;
-                        cx.notify();
-                    }),
-                ));
-        }
+        form = form.child(
+            check("remember", "记住密码或访问令牌（明文保存在本机设置文件中）", f.remember, p).on_click(
+                cx.listener(|s, _, _, cx| {
+                    let f = s.prefs.remote.as_mut().unwrap();
+                    f.remember = !f.remember;
+                    cx.notify();
+                }),
+            ),
+        );
         if f.protocol == Protocol::Ftp || value(&f.address, cx).starts_with("http://") {
             form = form.child(text("当前方式可能明文传输账号和文件，建议使用受保护的连接。", 12., p.amber));
         }

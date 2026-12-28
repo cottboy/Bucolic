@@ -53,7 +53,7 @@ impl Fold {
     fn viewport(items: &[usize], offset: f32, view: f32, height: f32) -> (&[usize], f32) {
         let first = ((-offset / height).floor() as usize).min(items.len());
         let end = (((view - offset) / height).ceil() as usize).min(items.len());
-        (&items[first..end], offset + first as f32 * height)
+        (&items[first..end], (f64::from(offset) + first as f64 * f64::from(height)) as f32)
     }
 
     // 只处理前后两屏能看见的行。把连续的公共行、子项各组成一段，
@@ -686,7 +686,7 @@ impl Tab {
             if !self.folders.collapsed.remove(&key) {
                 self.folders.collapsed.insert(key);
             }
-            self.animate_fold(Some(idx), cx);
+            self.animate_fold(Some(idx), w, cx);
             return;
         }
         let paths = Side::BOTH.map(|s| {
@@ -1024,7 +1024,7 @@ impl Tab {
                             p,
                         )
                         .h(px(24.))
-                        .on_click(cx.listener(move |s, _, _, cx| {
+                        .on_click(cx.listener(move |s, _, w, cx| {
                             let f = &mut s.folders;
                             if collapsed {
                                 f.collapsed.clear();
@@ -1036,7 +1036,7 @@ impl Tab {
                                     .map(|r| canonical(&r.path, cmp.options.match_case))
                                     .collect();
                             }
-                            s.animate_fold(None, cx);
+                            s.animate_fold(None, w, cx);
                         })),
                     )
                 });
@@ -1065,7 +1065,7 @@ impl Tab {
                     p,
                     cx,
                 ))
-                .child(sortable(if left { "ls" } else { "rs" }, "大小", 70., Sort::Size(s), f, p, cx))
+                .child(sortable(if left { "ls" } else { "rs" }, "大小", 74., Sort::Size(s), f, p, cx))
                 .child(sortable(
                     if left { "lt" } else { "rt" },
                     "修改时间",
@@ -1101,10 +1101,17 @@ impl Tab {
             .child(side(Side::Right, cx))
     }
 
+    // 系统缩放后，列表会把每一行对齐到实际像素。开合动画使用同一高度，避免越往下误差越大。
+    fn folder_row_height(&self, w: &Window) -> f32 {
+        let font = self.shared.settings.borrow().font_size as f32;
+        w.pixel_snap(px(row_height(font))).into()
+    }
+
     fn folder_row(
         &self,
         index: usize,
         pos: usize,
+        height: f32,
         p: Palette,
         narrow: bool,
         cx: &mut Context<Self>,
@@ -1117,7 +1124,6 @@ impl Tab {
         let depth = if flat { 0 } else { row.path.matches('/').count().min(8) };
         let size = self.shared.settings.borrow().font_size as f32;
         let detail_size = size.min(12.);
-        let height = row_height(size);
         let issue = row.status == Status::Error;
         let (fg, bg) = p.status(row.status);
         let status = if issue {
@@ -1208,12 +1214,12 @@ impl Tab {
                     .child(title)
                     .child(
                         cut(
-                            if is_dir { String::new() } else { format_size(item.stamp.size) },
+                            if is_dir { String::new() } else { item.stamp.size_label() },
                             detail_size,
                             p.muted,
                         )
                         .text_right()
-                        .w(px(70.))
+                        .w(px(74.))
                         .flex_shrink_0(),
                     )
                     .child(
@@ -1286,8 +1292,9 @@ impl Tab {
             )
     }
 
-    fn animate_fold(&mut self, anchor: Option<usize>, cx: &mut Context<Self>) {
+    fn animate_fold(&mut self, anchor: Option<usize>, w: &Window, cx: &mut Context<Self>) {
         self.motion.stop();
+        let height = self.folder_row_height(w);
         let f = &mut self.folders;
         let old = std::mem::take(&mut f.visible);
         f.apply_folds();
@@ -1304,12 +1311,18 @@ impl Tab {
         if old.len() == f.visible.len() || view <= 0. || cx.reduce_motion() {
             return;
         }
-        let height = row_height(self.shared.settings.borrow().font_size as f32);
         let offset = scroll.base_handle.offset();
         let start = f32::from(offset.y);
         let end = start.max((view - height * f.visible.len() as f32).min(0.));
         scroll.base_handle.set_offset(point(offset.x, px(end)));
-        f.fold = Some(Fold::new(&old, &f.visible, start, end, view, height));
+        // 和静止列表一样，先计算所点文件夹在窗口中的位置，再对齐像素。
+        let origin = scroll.base_handle.bounds().origin.y;
+        let align = |offset: f32| {
+            let y = (f.cursor.unwrap_or(0) as f64 * f64::from(height) + f64::from(offset)) as f32;
+            let absolute = origin + px(y);
+            offset + f32::from(w.pixel_snap(absolute) - absolute)
+        };
+        f.fold = Some(Fold::new(&old, &f.visible, align(start), align(end), view, height));
     }
 
     pub(super) fn folder_view(&mut self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
@@ -1321,7 +1334,7 @@ impl Tab {
                 let left = side == Side::Left;
                 let path = value(&self.paths[side.index()], cx);
                 let shown = !path.is_empty();
-                let color = p.status(if left { Status::LeftOnly } else { Status::RightOnly }).0;
+                let color = if left { p.blue } else { p.green };
                 if !left {
                     row = row.child(div().w_px().bg(p.line));
                 }
@@ -1408,13 +1421,13 @@ impl Tab {
                     .child(pane(Side::Right)),
             );
         }
+        let height = self.folder_row_height(w);
         if let Some(fold) = &self.folders.fold {
             let t = (fold.start.elapsed().as_secs_f32() / 0.195).min(1.);
             if t < 1. {
                 w.request_animation_frame();
                 let t = t * t * (3. - 2. * t);
                 let progress = if fold.expanding { t } else { 1. - t };
-                let height = row_height(self.shared.settings.borrow().font_size as f32);
                 for band in &fold.bands {
                     let edge = |i: usize| band.closed[i] + (band.open[i] - band.closed[i]) * progress;
                     let (top, bottom) = (edge(0), edge(1));
@@ -1427,7 +1440,9 @@ impl Tab {
                         div().absolute().w_full().top(px(top)).h(px(bottom - top)).overflow_hidden();
                     for (i, &index) in band.rows.iter().enumerate().take(limit).skip(first) {
                         strip = strip.child(
-                            self.folder_row(index, 0, p, narrow, cx).absolute().top(px(i as f32 * height)),
+                            self.folder_row(index, 0, height, p, narrow, cx)
+                                .absolute()
+                                .top(px(i as f32 * height)),
                         );
                     }
                     area = area.child(strip);
@@ -1445,7 +1460,7 @@ impl Tab {
             cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                 range
                     .filter(|&i| i < s.folders.visible.len())
-                    .map(|i| s.folder_row(s.folders.visible[i], i, p, narrow, cx))
+                    .map(|i| s.folder_row(s.folders.visible[i], i, height, p, narrow, cx))
                     .collect()
             }),
         )
@@ -1847,6 +1862,23 @@ impl Tab {
                 h().gap(px(8.))
                     .when(editing, |b| {
                         b.child(
+                            btn(
+                                "copy-other",
+                                if side == Side::Left { "arrow-right" } else { "arrow-left" },
+                                format!("复制到{}", side.other()),
+                                Tone::Border,
+                                p,
+                            )
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if s.folders.selected.is_empty() {
+                                    s.dismiss(w, cx);
+                                    s.fail("请先选中要复制的文件或文件夹", cx);
+                                    return;
+                                }
+                                s.propose(Strategy::Copy(side), w, cx);
+                            })),
+                        )
+                        .child(
                             btn("rename", "pencil", "重命名", Tone::Border, p)
                                 .on_click(cx.listener(|s, _, w, cx| s.rename_current(w, cx))),
                         )

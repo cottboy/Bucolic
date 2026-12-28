@@ -39,7 +39,7 @@ impl Status {
             Self::LeftOnly => "仅左侧",
             Self::RightOnly => "仅右侧",
             Self::Conflict => "冲突",
-            Self::Skipped => "已跳过",
+            Self::Skipped => "跳过特殊项",
             Self::Error => "读取失败",
         }
     }
@@ -809,7 +809,7 @@ fn compare_row(
     job: &Job,
 ) -> Result<(Status, &'static str)> {
     if row.items.iter().flatten().any(|v| v.stamp.kind == Kind::Link) {
-        return Ok((Status::Skipped, "跳过链接或特殊文件"));
+        return Ok((Status::Skipped, "至少一侧是链接或特殊项目，为避免访问或覆盖其指向的文件，已跳过"));
     }
     let (a, b) = match &row.items {
         [Some(a), Some(b)] => (a, b),

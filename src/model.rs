@@ -132,6 +132,17 @@ impl Stamp {
         self.kind == Kind::File && self.issue.is_none()
     }
 
+    pub fn size_label(&self) -> String {
+        if self.issue.is_some() {
+            return "读取失败".into();
+        }
+        match self.kind {
+            Kind::File => format_size(self.size),
+            Kind::Folder => "文件夹".into(),
+            Kind::Link => "链接或特殊项".into(),
+        }
+    }
+
     pub fn matches(&self, current: &Self) -> bool {
         if self.issue.is_some()
             || current.issue.is_some()

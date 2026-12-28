@@ -98,7 +98,7 @@ impl Ftp {
             Ok(s)
         });
         let user = if self.profile.user.is_empty() { "anonymous" } else { self.profile.user.as_str() };
-        conn.login(user, self.profile.password.as_str()).context("FTP 登录失败")?;
+        conn.login(user, self.profile.password()).context("FTP 登录失败")?;
         conn.transfer_type(FileType::Binary)?;
         if !self.root.is_empty() {
             conn.cwd(format!("/{}", self.root))?;

@@ -88,14 +88,6 @@ impl Shell {
                         .h(px(28.))
                         .on_click(cx.listener(|s, _, w, cx| s.open_mode(Mode::Transfer, w, cx))),
                 )
-                .child(btn("sample", "play", "打开示例", Tone::Border, p).h(px(28.)).on_click(cx.listener(
-                    |s, _, w, cx| {
-                        s.open_mode(Mode::Text, w, cx);
-                        if let Some(t) = s.tabs.last() {
-                            t.update(cx, |t, cx| t.sample(w, cx));
-                        }
-                    },
-                )))
                 .child(
                     btn("theme", if p.dark { "sun" } else { "moon" }, "", Tone::Border, p)
                         .size(px(28.))
@@ -282,7 +274,11 @@ impl Shell {
             ),
             (
                 "文件名颜色",
-                "蓝色表示仅左侧有，紫色表示仅右侧有，绿色表示按当前规则判断相同，橙色表示不同。红色表示冲突或读取失败。中间一栏会写明比较结果。",
+                "紫色表示只有一侧有，灰色表示按当前规则判断相同，橙色表示不同。红色表示冲突或读取失败。中间一栏会写明比较结果。",
+            ),
+            (
+                "复制到另一侧",
+                "在文件夹列表中右键点击要复制的项目，选择“复制到左侧”或“复制到右侧”。比较两份文件时，点工具栏的“…”可复制整份文件。核对来源和目标后再确认覆盖。",
             ),
             (
                 "中键自动滚动",

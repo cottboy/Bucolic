@@ -138,7 +138,7 @@ impl Dav {
             .tcp_keepalive(Duration::from_secs(30))
             .user_agent("Bucolic")
             .build()?;
-        Ok(Self { base, client, user: p.user.clone(), password: p.password.clone() })
+        Ok(Self { base, client, user: p.user.clone(), password: p.password().to_owned() })
     }
 
     fn url(&self, key: &str, dir: bool) -> Url {

@@ -959,6 +959,28 @@ impl Tab {
             });
         }
         let mut body = v().gap(px(9.)).flex_shrink_0();
+        if self.mode != Mode::Merge
+            && self.single.is_none()
+            && self.file.loaded.as_ref().is_some_and(|pair| pair.sources.iter().all(|s| s.file.is_some()))
+        {
+            let mut row = h().gap(px(9.));
+            for side in [Side::Right, Side::Left] {
+                let arrow = if side == Side::Left { "arrow-right" } else { "arrow-left" };
+                row = row.child(
+                    btn(
+                        ("copy-file", side.index()),
+                        arrow,
+                        format!("整份文件复制到{}", side.other()),
+                        Tone::Border,
+                        p,
+                    )
+                    .h(px(36.))
+                    .flex_1()
+                    .on_click(cx.listener(move |s, _, w, cx| s.preview_file_copy(side, w, cx))),
+                );
+            }
+            body = body.child(row);
+        }
         for group in items.chunks(2) {
             let mut row = h().gap(px(9.));
             for &(index, ico, label) in group {

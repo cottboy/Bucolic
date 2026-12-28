@@ -65,13 +65,13 @@ impl Cloud {
                     .known_hosts_strategy(if p.trust_first { "add" } else { "strict" });
                 if !p.private_key.is_empty() {
                     s = s.key(&p.private_key);
-                } else if !p.password.is_empty() {
-                    s = s.password(&p.password);
+                } else if !p.password().is_empty() {
+                    s = s.password(p.password());
                 }
                 Operator::new(s)?
             }
             Protocol::S3 => {
-                ensure!(!p.user.is_empty() && !p.password.is_empty(), "请填写访问密钥和密钥密码");
+                ensure!(!p.user.is_empty() && !p.password().is_empty(), "请填写访问密钥和密钥密码");
                 let region = if p.region.is_empty() { "us-east-1" } else { &p.region };
                 let u = url::Url::parse(&p.address)?;
                 let root = percent_encoding::percent_decode_str(u.path()).decode_utf8()?;
@@ -84,7 +84,7 @@ impl Cloud {
                     .disable_config_load()
                     .disable_ec2_metadata()
                     .access_key_id(&p.user)
-                    .secret_access_key(&p.password);
+                    .secret_access_key(p.password());
                 Operator::new(s)?
             }
             Protocol::Azure => Operator::new(
@@ -92,16 +92,16 @@ impl Cloud {
                     .container(&p.bucket)
                     .endpoint(&p.address)
                     .account_name(&p.user)
-                    .account_key(&p.password),
+                    .account_key(p.password()),
             )?,
             Protocol::Dropbox => {
-                Operator::new(services::Dropbox::default().root(&p.address).access_token(&p.password))?
+                Operator::new(services::Dropbox::default().root(&p.address).access_token(p.password()))?
             }
             Protocol::GoogleDrive => {
-                Operator::new(services::Gdrive::default().root(&p.address).access_token(&p.password))?
+                Operator::new(services::Gdrive::default().root(&p.address).access_token(p.password()))?
             }
             Protocol::OneDrive => {
-                Operator::new(services::Onedrive::default().root(&p.address).access_token(&p.password))?
+                Operator::new(services::Onedrive::default().root(&p.address).access_token(p.password()))?
             }
             _ => bail!("不支持的远端连接"),
         };

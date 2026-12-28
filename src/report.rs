@@ -2,7 +2,7 @@ use crate::{
     compare::{Comparison, Status},
     files::{Data, Loaded, hex_text},
     job::Job,
-    model::{Side, extension, format_size, format_time},
+    model::{Side, extension, format_time},
 };
 use anyhow::{Result, bail, ensure};
 use std::{
@@ -76,12 +76,7 @@ impl Report<'_> {
                     let props = |s| {
                         row.stamp(s).map_or_else(
                             || [String::new(), String::new()],
-                            |stamp| {
-                                [
-                                    if stamp.is_dir() { "文件夹".into() } else { format_size(stamp.size) },
-                                    format_time(stamp.modified),
-                                ]
-                            },
+                            |stamp| [stamp.size_label(), format_time(stamp.modified)],
                         )
                     };
                     let [a, b] = props(Side::Left);

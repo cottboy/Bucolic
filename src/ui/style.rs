@@ -26,7 +26,6 @@ pub struct Palette {
     pub active: Hsla,
     pub pane: Hsla,
     pub blue: Hsla,
-    pub blue_bg: Hsla,
     pub amber: Hsla,
     pub amber_bg: Hsla,
     pub red: Hsla,
@@ -54,7 +53,6 @@ impl Palette {
             active: c(0xd7e9e9, 0x304d50),
             pane: c(0xf1f5f5, 0x282f30),
             blue: c(0x37628a, 0x9fc7e9),
-            blue_bg: c(0xe9f0f6, 0x293944),
             amber: c(0x895610, 0xecc17d),
             amber_bg: c(0xf9f0dc, 0x433927),
             red: c(0xad3236, 0xffa4a4),
@@ -65,10 +63,9 @@ impl Palette {
     }
     pub fn status(self, s: Status) -> (Hsla, Hsla) {
         match s {
-            Status::Same => (self.green, self.panel),
+            Status::Same => (self.muted, self.panel),
             Status::Changed => (self.amber, self.amber_bg),
-            Status::LeftOnly => (self.blue, self.blue_bg),
-            Status::RightOnly => {
+            Status::LeftOnly | Status::RightOnly => {
                 if self.dark {
                     (rgb(0xd4b4ff).into(), rgb(0x3d324d).into())
                 } else {

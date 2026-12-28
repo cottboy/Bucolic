@@ -377,13 +377,7 @@ impl Tab {
                                 )
                                 .child(
                                     text(
-                                        if stamp.issue.is_some() {
-                                            "读取失败".into()
-                                        } else if dir {
-                                            "文件夹".into()
-                                        } else {
-                                            format_size(stamp.size)
-                                        },
+                                        stamp.size_label(),
                                         size.min(12.),
                                         if stamp.issue.is_some() { p.red } else { p.muted },
                                     )

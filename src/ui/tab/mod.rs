@@ -350,22 +350,6 @@ impl Tab {
         self.install(Loaded { sources: Default::default(), data: Data::Text(pair), mode: Mode::Edit }, w, cx);
     }
 
-    pub fn sample(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.title = "示例 · 旅行清单".into();
-        let docs = [
-            Document::new(
-                "周末旅行清单\n\n出发时间：周六 08:00\n目的地：青山湖\n同行人数：4 人\n\n随身物品\n  相机和备用电池\n  水壶\n  地图\n\n行程安排\n  上午：环湖散步\n  下午：乘船\n  傍晚：返程\n",
-            ),
-            Document::new(
-                "周末旅行清单\n\n出发时间：周六 07:30\n目的地：青山湖\n同行人数：5 人\n\n随身物品\n  相机和备用电池\n  水壶\n  防晒霜\n  雨伞\n\n行程安排\n  上午：环湖骑行\n  下午：乘船\n  傍晚：返程\n",
-            ),
-        ];
-        let pair = TextPair::new(docs, None, &self.options.text).expect("内置示例");
-        self.install(Loaded { sources: Default::default(), data: Data::Text(pair), mode: Mode::Text }, w, cx);
-        self.info("这是可编辑的示例。点击差异行，再选择向左或向右复制。", cx);
-        cx.emit(TabEvent::Refresh);
-    }
-
     pub fn load_if_ready(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let session = self.session(cx);
         if self.ready(&session) {

@@ -2,6 +2,38 @@ use super::*;
 use bucolic::{model::format_time, sync::Transfer};
 
 impl Tab {
+    // 整份复制始终使用原文件，图片、表格和提取的文字都不经过编辑器重新编码。
+    pub(super) fn preview_file_copy(&mut self, side: Side, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(w, cx);
+        if self.dirty(cx) {
+            self.fail("有未保存的修改，请先保存再复制整份文件", cx);
+            return;
+        }
+        if self.loaded.as_ref().is_none_or(|s| s.paths != self.session(cx).paths) {
+            self.fail("文件位置已改变，请先重新比较", cx);
+            return;
+        }
+        let Some(pair) = &self.file.loaded else { return };
+        let src = &pair.sources[side.index()];
+        let dst = &pair.sources[side.other().index()];
+        let (Some(from), Some(source), Some(to), Some(old)) = (&src.file, &src.stamp, &dst.file, &dst.stamp)
+        else {
+            self.fail("请先在两侧打开文件", cx);
+            return;
+        };
+        if from.same_as(to) {
+            self.fail("两侧指向同一份文件，无需复制", cx);
+            return;
+        }
+        if !to.store.writable() {
+            self.fail("目标位置只支持读取", cx);
+            return;
+        }
+        let transfer =
+            Transfer { from: from.clone(), to: to.clone(), source: source.clone(), old: Some(old.clone()) };
+        self.show(Dialog::Transfer(Arc::new(transfer)), cx);
+    }
+
     pub(super) fn wants_folder(&self, slot: Slot) -> bool {
         self.mode.folder() || self.mode == Mode::Transfer && slot == Slot::Path(Side::Right)
     }
@@ -28,8 +60,15 @@ impl Tab {
         let Some(Dialog::Transfer(transfer)) = self.modal.take() else {
             return;
         };
-        if self.loaded.as_ref() != Some(&self.session(cx)) {
+        let copying = self.mode != Mode::Transfer;
+        let current = self.session(cx);
+        if self.loaded.as_ref().is_none_or(|s| if copying { s.paths != current.paths } else { *s != current })
+        {
             self.fail("传输位置已改变，请重新预览", cx);
+            return;
+        }
+        if copying && self.dirty(cx) {
+            self.fail("有未保存的修改，请先保存再复制整份文件", cx);
             return;
         }
         let dest = transfer.to.path();
@@ -43,8 +82,12 @@ impl Tab {
                 let stamp = transfer.run(&cfg, &job)?;
                 Ok((stamp, at.elapsed()))
             },
-            move |s, (stamp, time), _, cx| {
+            move |s, (stamp, time), w, cx| {
                 cx.emit(TabEvent::Written(written));
+                if copying && s.session(cx).paths == current.paths && !s.dirty(cx) {
+                    s.load(false, w, cx);
+                    return;
+                }
                 s.info(
                     format!(
                         "传输完成    {}    {:.2} 秒    {}",
@@ -172,14 +215,20 @@ impl Tab {
         }
         modal(
             645.,
-            "快速传输预览",
+            if self.mode == Mode::Transfer { "快速传输预览" } else { "整份文件复制预览" },
             p,
             body,
             h().gap(px(10.)).child(self.cancel("取消", p, cx)).child(
                 btn(
                     "run-transfer",
                     "send",
-                    if t.old.is_some() { "确认覆盖并传输" } else { "确认传输" },
+                    if self.mode != Mode::Transfer {
+                        "确认覆盖并复制"
+                    } else if t.old.is_some() {
+                        "确认覆盖并传输"
+                    } else {
+                        "确认传输"
+                    },
                     Tone::Primary,
                     p,
                 )

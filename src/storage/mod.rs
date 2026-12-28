@@ -197,22 +197,20 @@ impl Hub {
         if !prefix.is_empty() {
             validate_key(prefix)?;
         }
-        let profile = profile.clone().with_password()?;
-        profile.check()?;
         let id = if profile.protocol.drive() {
-            digest(format!("{}\0{}", profile.id(), profile.password))
+            digest(format!("{}\0{}", profile.id(), profile.password()))
         } else {
             profile.id()
         };
-        let key = digest(format!("{id}\0{}\0{}", profile.trust_first, profile.password));
+        let key = digest(format!("{id}\0{}\0{}", profile.trust_first, profile.password()));
         let smb = if profile.protocol == Protocol::Smb {
-            Some(fs::canonicalize(local::smb_root(&profile)?)?)
+            Some(fs::canonicalize(local::smb_root(profile)?)?)
         } else {
             None
         };
         let local_root = smb.as_ref().map(|root| root.join(prefix));
         let identity = if profile.protocol.drive() {
-            PathBuf::from(digest(format!("{}:{}", profile.protocol.name(), profile.password)))
+            PathBuf::from(digest(format!("{}:{}", profile.protocol.name(), profile.password())))
                 .join(profile.address.trim_matches('/'))
                 .join(prefix)
         } else if smb.is_some() {
@@ -238,10 +236,10 @@ impl Hub {
             existing
         } else {
             let created: Arc<dyn Backend> = match profile.protocol {
-                Protocol::WebDav => Arc::new(dav::Dav::new(&profile)?),
-                Protocol::Ftp | Protocol::Ftps => Arc::new(ftp::Ftp::new(&profile)?),
+                Protocol::WebDav => Arc::new(dav::Dav::new(profile)?),
+                Protocol::Ftp | Protocol::Ftps => Arc::new(ftp::Ftp::new(profile)?),
                 Protocol::Smb => Arc::new(local::Local::new(smb.as_ref().context("共享目录为空")?)?),
-                _ => Arc::new(cloud::Cloud::new(&profile)?),
+                _ => Arc::new(cloud::Cloud::new(profile)?),
             };
             self.connections.lock().unwrap().entry(key).or_insert(created).clone()
         };

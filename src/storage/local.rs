@@ -239,7 +239,7 @@ pub fn smb_root(profile: &Profile) -> Result<PathBuf> {
     if !profile.user.is_empty() {
         let mut unc: Vec<u16> = format!("\\\\{host}\\{share}\0").encode_utf16().collect();
         let user: Vec<u16> = format!("{}\0", profile.user).encode_utf16().collect();
-        let password: Vec<u16> = format!("{}\0", profile.password).encode_utf16().collect();
+        let password: Vec<u16> = format!("{}\0", profile.password()).encode_utf16().collect();
         let resource = NETRESOURCEW {
             dwType: RESOURCETYPE_DISK,
             lpRemoteName: PWSTR(unc.as_mut_ptr()),
