@@ -19,10 +19,7 @@ use bucolic::{
 use files::FileUi;
 use folders::FolderUi;
 use gpui::{
-    component::{
-        input::{Input, InputEvent},
-        scroll::Scrollbar,
-    },
+    component::{input::InputEvent, scroll::Scrollbar},
     prelude::*,
     *,
 };
@@ -573,17 +570,19 @@ impl Tab {
             .flex_1()
             .gap(px(5.))
             .child(
-                strong(name, 12.5, if side == Side::Left { p.blue } else { p.green })
+                text(name, 12., if side == self.side { p.accent } else { p.muted })
                     .mr(px(2.))
                     .flex_shrink_0(),
             )
-            .child(flex().child(Input::new(&self.paths[index]).disabled(self.working()).cleanable(true)))
             .child(
-                btn(("browse", index), "folder-open", "", Tone::Border, p)
+                flex().child(compact_input(&self.paths[index], p).disabled(self.working()).cleanable(true)),
+            )
+            .child(
+                btn(("browse", index), "folder-open", "", Tone::Ghost, p)
                     .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
             )
             .child(
-                btn(("remote", index), "cloud", "", Tone::Border, p)
+                btn(("remote", index), "cloud", "", Tone::Ghost, p)
                     .on_click(cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx))),
             )
             .on_drop(cx.listener(move |s, files: &ExternalPaths, w, cx| {
@@ -592,13 +591,13 @@ impl Tab {
             }))
     }
 
-    fn header(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn header(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
         let s = self.session(cx);
         let starred = self.shared.settings.borrow().favorites.iter().any(|item| item.same_setup(&s));
-        let mut paths = h().gap(px(12.)).w_full().child(self.select_input(Side::Left, p, cx));
+        let mut paths = h().gap(px(6.)).w_full().child(self.select_input(Side::Left, p, cx));
         if self.mode != Mode::Edit {
             paths = paths
-                .when(self.mode == Mode::Transfer, |pnl| pnl.child(icon("arrow-right", 21., p.accent)))
+                .when(self.mode == Mode::Transfer, |pnl| pnl.child(icon("arrow-right", 16., p.accent)))
                 .when(self.mode != Mode::Transfer, |pnl| {
                     pnl.child(
                         btn("swap", "arrow-left-right", "", Tone::Ghost, p)
@@ -619,18 +618,18 @@ impl Tab {
             "开始比较"
         };
         let mut root = v()
-            .gap(px(10.))
+            .gap(px(3.))
             .bg(p.panel)
             .border_b_1()
             .border_color(p.line)
-            .px(px(16.))
-            .pt(px(11.))
-            .pb(px(13.))
+            .px(px(9.))
+            .pt(px(3.))
+            .pb(px(5.))
             .flex_shrink_0();
         let mut bar = h()
-            .gap(px(7.))
-            .child(art(self.mode, 28.))
-            .child(strong(self.mode.label(), 16., p.text))
+            .gap(px(4.))
+            .child(icon(icon_name(self.mode), 16., p.muted))
+            .child(strong(self.mode.label(), 13., p.text).flex_shrink_0())
             .child(btn("star", "star", "", if starred { Tone::On } else { Tone::Ghost }, p).on_click(
                 cx.listener(|s, _, _, cx| {
                     let session = s.session(cx);
@@ -677,14 +676,18 @@ impl Tab {
                 }),
             ));
         }
+        if self.mode.folder() && self.folder_actions_inline(w) {
+            bar = bar.child(sep(p)).child(self.folder_toolbar(p, false, cx).flex_1()).child(sep(p));
+        } else {
+            bar = bar.child(flex());
+        }
         bar = bar
-            .child(flex())
             .child(
                 btn("reload", "refresh-cw", "强制刷新", Tone::Ghost, p)
                     .on_click(cx.listener(|s, _, w, cx| s.load(true, w, cx))),
             )
             .child(
-                btn("start", "play", title, Tone::Primary, p)
+                btn("start", "play", title, Tone::On, p)
                     .on_click(cx.listener(|s, _, w, cx| s.load(false, w, cx))),
             );
         root = root.child(bar).child(paths);
@@ -715,25 +718,25 @@ impl Tab {
         }
         if self.mode.merge() {
             root = root.child(
-                h().gap(px(9.))
+                h().gap(px(6.))
                     .child(strong("原稿", 12.5, p.muted))
-                    .child(flex().child(Input::new(&self.base).cleanable(true)))
+                    .child(flex().child(compact_input(&self.base, p).cleanable(true)))
                     .child(
-                        btn("base", "folder-open", "", Tone::Border, p)
+                        btn("base", "folder-open", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.pick(Slot::Base, w, cx))),
                     )
                     .child(
-                        btn("base-cloud", "cloud", "", Tone::Border, p)
+                        btn("base-cloud", "cloud", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.remote(Slot::Base, w, cx))),
                     )
                     .child(strong("输出", 12.5, p.muted).ml(px(16.)))
-                    .child(flex().child(Input::new(&self.output).cleanable(true)))
+                    .child(flex().child(compact_input(&self.output, p).cleanable(true)))
                     .child(
-                        btn("out", "folder-open", "", Tone::Border, p)
+                        btn("out", "folder-open", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.pick(Slot::Output, w, cx))),
                     )
                     .child(
-                        btn("out-cloud", "cloud", "", Tone::Border, p)
+                        btn("out-cloud", "cloud", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.remote(Slot::Output, w, cx))),
                     ),
             );
@@ -743,9 +746,9 @@ impl Tab {
 
     fn footer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let base = h()
-            .h(px(37.))
-            .gap(px(9.))
-            .px(px(16.))
+            .h(px(26.))
+            .gap(px(6.))
+            .px(px(9.))
             .flex_shrink_0()
             .border_t_1()
             .border_color(p.line)
@@ -769,7 +772,7 @@ impl Tab {
                         Tone::Ghost,
                         p,
                     )
-                    .h(px(26.))
+                    .h(px(23.))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if let Some(a) = &s.busy {
                             a.job.pause(!paused);
@@ -813,7 +816,7 @@ impl Tab {
             .child(sep(p))
             .child(
                 btn("global-settings", "settings", "", Tone::Ghost, p)
-                    .h(px(26.))
+                    .h(px(23.))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Settings))),
             )
         }
@@ -950,7 +953,7 @@ impl Render for Tab {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keys))
-            .child(self.header(p, cx))
+            .child(self.header(p, w, cx))
             .child(body)
             .child(self.footer(p, cx));
         if let Some(pending) = &self.confirm {

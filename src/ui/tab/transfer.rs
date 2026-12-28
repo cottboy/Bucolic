@@ -78,13 +78,11 @@ impl Tab {
                     .flex_1()
                     .px(px(20.))
                     .gap(px(13.))
-                    .child(
-                        h().size(px(68.))
-                            .rounded(px(17.))
-                            .justify_center()
-                            .bg(if left { p.blue_bg } else { p.green_bg })
-                            .child(icon(if left { "file-up" } else { "folder-down" }, 30., color)),
-                    )
+                    .child(h().size(px(40.)).justify_center().child(icon(
+                        if left { "file-up" } else { "folder-down" },
+                        30.,
+                        color,
+                    )))
                     .child(strong(name, 18., p.text))
                     .child(cut(
                         if path.is_empty() {
@@ -134,7 +132,7 @@ impl Tab {
                     p.muted,
                 )))
                 .child(text("目标文件名", 13., p.muted))
-                .child(div().w(px(235.)).child(Input::new(&self.output).cleanable(true)))
+                .child(div().w(px(235.)).child(compact_input(&self.output, p).cleanable(true)))
                 .child(
                     btn("check-transfer", "send", "传输预览", Tone::Primary, p)
                         .on_click(cx.listener(|s, _, w, cx| s.load(false, w, cx))),

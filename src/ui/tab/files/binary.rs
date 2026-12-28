@@ -320,12 +320,11 @@ impl Tab {
         Ok(())
     }
 
-    fn hex_move(&mut self, key: &str, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
+    fn hex_move(&mut self, key: &str, ctrl: bool, shift: bool, w: &Window, cx: &mut Context<Self>) {
         let c = &self.file.binary.cursor;
         let bytes = &self.file.hex().bytes[self.side.index()];
         let pos = c.at;
-        let page =
-            (self.scroll.0.borrow().base_handle.bounds().size.height / px(29.)).floor().max(1.) as usize * 16;
+        let page = page_rows(&self.scroll, self.hex_sizes(w).2) * 16;
         let next = match key {
             "left" if c.text => char_start(bytes, pos.saturating_sub(1)),
             "right" if c.text => char_end(bytes, pos),
@@ -404,7 +403,7 @@ impl Tab {
                         }
                     }
                     (false, "left" | "right" | "up" | "down" | "pageup" | "pagedown")
-                    | (_, "home" | "end") => self.hex_move(key, ctrl, k.modifiers.shift, cx),
+                    | (_, "home" | "end") => self.hex_move(key, ctrl, k.modifiers.shift, w, cx),
                     _ => return,
                 }
                 Ok(())
@@ -640,7 +639,7 @@ impl Tab {
         let dual = self.single.is_none();
         let compact = w.viewport_size().width < px(1130.);
         let mut bar =
-            h().flex_shrink_0().h(px(47.)).px(px(10.)).gap(px(4.)).border_b_1().border_color(p.line);
+            h().flex_shrink_0().h(px(33.)).px(px(10.)).gap(px(4.)).border_b_1().border_color(p.line);
         if dual {
             let only = self.file.only_diff;
             bar = bar
@@ -738,7 +737,7 @@ impl Tab {
 
     fn hex_search_bar(&self, panel: Panel, p: Palette, cx: &mut Context<Self>) -> Div {
         let b = &self.file.binary;
-        let mut bar = h().h(px(46.)).flex_shrink_0().bg(p.subtle).gap(px(6.)).px(px(12.)).child(strong(
+        let mut bar = h().h(px(33.)).flex_shrink_0().bg(p.subtle).gap(px(6.)).px(px(12.)).child(strong(
             self.side.label(),
             12.,
             p.accent,
@@ -746,7 +745,7 @@ impl Tab {
         if panel == Panel::Go {
             bar = bar
                 .child(text("跳转到", 13., p.muted))
-                .child(div().w(px(290.)).child(Input::new(&b.offset).cleanable(true)))
+                .child(div().w(px(290.)).child(compact_input(&b.offset, p).cleanable(true)))
                 .child(
                     btn("jump", "arrow-right", "跳转", Tone::Primary, p)
                         .on_click(cx.listener(|s, _, w, cx| s.hex_jump(w, cx))),
@@ -763,7 +762,7 @@ impl Tab {
                 ));
             }
             bar = bar
-                .child(flex().child(Input::new(&self.search).cleanable(true)))
+                .child(flex().child(compact_input(&self.search, p).cleanable(true)))
                 .child(
                     btn("before", "chevron-up", "", Tone::Border, p)
                         .on_click(cx.listener(|s, _, _, cx| s.hex_find(true, cx))),
@@ -774,7 +773,7 @@ impl Tab {
                 );
             if panel == Panel::Replace {
                 bar = bar
-                    .child(flex().child(Input::new(&b.replacement).cleanable(true)))
+                    .child(flex().child(compact_input(&b.replacement, p).cleanable(true)))
                     .child(
                         btn("replace-next", "", "替换", Tone::Border, p)
                             .on_click(cx.listener(|s, _, w, cx| s.hex_replace(false, w, cx))),
@@ -800,13 +799,13 @@ impl Tab {
         let width = f32::from(w.viewport_size().width) / if self.single.is_some() { 1. } else { 2. };
         let address = if width < 550. { 62. } else { 82. };
         let unit = ((width - address - 26.) / 48.).clamp(7.4, 17.);
-        let font = (unit * 1.38).clamp(10.5, self.shared.settings.borrow().font_size as f32 + 1.);
+        let font = (unit * 1.38).min(self.shared.settings.borrow().font_size as f32);
         (address, unit, font)
     }
 
     fn hex_heading(&self, p: Palette, w: &Window) -> Div {
         let (address, unit, font) = self.hex_sizes(w);
-        let mut header = h().h(px(27.)).bg(p.bg).border_b_1().border_color(p.line).flex_shrink_0();
+        let mut header = h().h(px(22.)).bg(p.bg).border_b_1().border_color(p.line).flex_shrink_0();
         for side in Side::BOTH {
             if self.single.is_some_and(|active| active != side) {
                 continue;
@@ -838,7 +837,7 @@ impl Tab {
         let (address, unit, font) = self.hex_sizes(w);
         let mut line = h()
             .id(("binary-row", row))
-            .h(px((font + 15.).max(29.)))
+            .h(px(row_height(font)))
             .w_full()
             .bg(if f.cursor == Some(row) { p.subtle } else { p.panel })
             .when(f.marked.contains(&row), |s| s.border_l_2().border_color(p.amber));
@@ -859,7 +858,7 @@ impl Tab {
                     h().w(px(address)).flex_shrink_0().justify_center().child(
                         text(
                             format!("{:08X}", 16 * row),
-                            if address < 70. { 11. } else { 12.5 },
+                            font.min(if address < 70. { 11. } else { 12.5 }),
                             if self.side == side && f.cursor == Some(row) { p.accent } else { p.faint },
                         )
                         .font_family(mono()),
@@ -1002,7 +1001,7 @@ impl Tab {
         let c = &f.binary.cursor;
         let at = c.at;
         root.child(
-            h().h(px(31.))
+            h().h(px(24.))
                 .gap(px(14.))
                 .px(px(14.))
                 .flex_shrink_0()
@@ -1074,7 +1073,7 @@ impl EntityInputHandler for Tab {
         &mut self,
         _: Range<usize>,
         bounds: Bounds<Pixels>,
-        _: &mut Window,
+        w: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let state = self.scroll.0.borrow();
@@ -1084,11 +1083,13 @@ impl EntityInputHandler for Tab {
         } else {
             c.at / 16
         };
-        let height = state.last_item_size?.item.height;
+        let (address, unit, font) = self.hex_sizes(w);
+        let height = px(row_height(font));
         let y = (height * row + state.base_handle.offset().y).clamp(px(0.), bounds.size.height);
         let width = bounds.size.width / if self.single.is_some() { 1. } else { 2. };
         let x = if self.single.is_some() { px(0.) } else { width * self.side.index() }
-            + width * if c.text { 0.72 } else { 0.2 };
+            + px(address
+                + if c.text { 14. + unit * (32 + c.at % 16) as f32 } else { unit * 2. * (c.at % 16) as f32 });
         Some(Bounds::new(bounds.origin + point(x, y), size(px(1.), height)))
     }
     fn character_index_for_point(

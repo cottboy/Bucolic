@@ -24,6 +24,7 @@ pub struct Palette {
     pub primary: Hsla,
     pub hover: Hsla,
     pub active: Hsla,
+    pub pane: Hsla,
     pub blue: Hsla,
     pub blue_bg: Hsla,
     pub amber: Hsla,
@@ -39,26 +40,27 @@ impl Palette {
         let c = |light: u32, night: u32| Hsla::from(rgb(if dark { night } else { light }));
         Self {
             dark,
-            bg: c(0xf7f9fb, 0x16191e),
-            panel: c(0xffffff, 0x1e2229),
-            side: c(0xf1f5f8, 0x1a1e24),
-            line: c(0xdfe5ec, 0x353c46),
-            subtle: c(0xeff3f7, 0x282e36),
-            text: c(0x182331, 0xe5ebf3),
-            muted: c(0x58687b, 0xb1bdce),
-            faint: c(0x8593a4, 0x8997a9),
-            accent: c(0x007a65, 0x55dfbc),
-            primary: c(0x00836b, 0x068971),
-            hover: c(0xe8eef3, 0x303842),
-            active: c(0xe0f4ef, 0x163f3b),
-            blue: c(0x2369bb, 0x86bafe),
-            blue_bg: c(0xeaf3ff, 0x1c344f),
-            amber: c(0xab6312, 0xf2bc69),
-            amber_bg: c(0xfff4dd, 0x41341e),
-            red: c(0xc14349, 0xff9796),
-            red_bg: c(0xffeeee, 0x46272e),
-            green: c(0x197c52, 0x74ddaa),
-            green_bg: c(0xe7f8ed, 0x1c392d),
+            bg: c(0xefefef, 0x202122),
+            panel: c(0xfafafa, 0x292a2b),
+            side: c(0xe8e8e8, 0x212223),
+            line: c(0xd9dada, 0x404244),
+            subtle: c(0xf2f3f3, 0x313334),
+            text: c(0x222324, 0xededed),
+            muted: c(0x515354, 0xbfc2c3),
+            faint: c(0x6c7072, 0x999fa1),
+            accent: c(0x006c70, 0x81cfcd),
+            primary: c(0x116c70, 0x1b7377),
+            hover: c(0xe4e6e6, 0x3a3d3e),
+            active: c(0xd7e9e9, 0x304d50),
+            pane: c(0xf1f5f5, 0x282f30),
+            blue: c(0x37628a, 0x9fc7e9),
+            blue_bg: c(0xe9f0f6, 0x293944),
+            amber: c(0x895610, 0xecc17d),
+            amber_bg: c(0xf9f0dc, 0x433927),
+            red: c(0xad3236, 0xffa4a4),
+            red_bg: c(0xfbe9e9, 0x492d30),
+            green: c(0x236b58, 0x92d4b8),
+            green_bg: c(0xe4f2eb, 0x253f36),
         }
     }
     pub fn status(self, s: Status) -> (Hsla, Hsla) {
@@ -79,7 +81,8 @@ pub fn set_theme(settings: &Settings, cx: &mut App) {
     Theme::update(cx, |t| {
         t.font_family = font_name().into();
         t.mono_font_family = mono().into();
-        t.font_size = px(settings.font_size as f32);
+        // 控件保持易读，正文字号只影响列表和编辑器。
+        t.font_size = px(14.);
         t.mono_font_size = px(settings.font_size as f32);
         t.radius = px(6.);
         t.colors.primary = p.primary;
@@ -104,6 +107,8 @@ pub fn mono() -> &'static str {
     if cfg!(windows) { "Consolas" } else { "monospace" }
 }
 
+pub const TAB_HEIGHT: f32 = 34.;
+
 pub fn h() -> Div {
     div().flex().flex_row().items_center().min_w_0()
 }
@@ -116,8 +121,37 @@ pub fn flex() -> Div {
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_shrink_0().text_color(color)
 }
+pub fn file_icon(kind: bucolic::model::Kind, name: &str, font: f32, p: Palette) -> AnyElement {
+    use bucolic::model::Kind;
+    let size = (font + 1.).clamp(12., 19.);
+    match kind {
+        Kind::Folder => {
+            static FOLDER: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
+            let image = FOLDER.get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Svg,
+                    include_bytes!("../../assets/directory.svg").to_vec(),
+                ))
+            });
+            img(image.clone()).size(px(size)).flex_shrink_0().into_any_element()
+        }
+        Kind::Link => icon("link-2", size, p.accent).into_any_element(),
+        Kind::File => {
+            let (glyph, tint) = match Mode::for_path(name) {
+                Mode::Folders => ("file-archive", p.amber),
+                Mode::Image => ("file-image", p.blue),
+                Mode::Media => ("file-music", p.blue),
+                Mode::Table => ("file-spreadsheet", p.green),
+                Mode::Version | Mode::Registry => ("file-cog", p.blue),
+                Mode::Hex => ("file-digit", p.faint),
+                _ => ("file-text", p.faint),
+            };
+            icon(glyph, size, tint).into_any_element()
+        }
+    }
+}
 pub fn text(value: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
-    div().text_size(px(size)).text_color(color).line_height(px(size * 1.52)).child(value.into())
+    div().text_size(px(size)).text_color(color).line_height(px(size * 1.32)).child(value.into())
 }
 pub fn strong(value: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
     text(value, size, color).font_weight(FontWeight::SEMIBOLD)
@@ -127,7 +161,7 @@ pub fn cut(value: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
 }
 
 pub fn sep(p: Palette) -> Div {
-    div().w_px().h(px(18.)).flex_shrink_0().mx(px(3.)).bg(p.line)
+    div().w_px().h(px(15.)).flex_shrink_0().mx(px(4.)).bg(p.line)
 }
 pub fn rule(p: Palette) -> Div {
     div().w_full().h_px().flex_shrink_0().bg(p.line)
@@ -195,18 +229,18 @@ pub fn btn(
 ) -> Stateful<Div> {
     let (bg, fg, border, over) = match tone {
         Tone::Ghost => (transparent_black(), p.muted, transparent_black(), p.hover),
-        Tone::Border => (p.panel, p.text, p.line, p.subtle),
-        Tone::Primary => (p.primary, white(), p.primary, rgb(0x006e59).into()),
-        Tone::On => (p.active, p.accent, p.active, p.active),
+        Tone::Border => (p.panel, p.text, p.line, p.hover),
+        Tone::Primary => (p.primary, white(), p.primary, rgb(0x125c60).into()),
+        Tone::On => (p.active, p.text, p.active, p.active),
         Tone::Destructive => (rgb(0xc84445).into(), white(), rgb(0xc84445).into(), rgb(0xb52e38).into()),
         Tone::Danger => (p.red_bg, p.red, p.red_bg, p.hover),
     };
     let label = label.into();
     let compact = label.is_empty();
     h().id(id)
-        .h(px(32.))
-        .px(px(if compact { 7. } else { 11. }))
-        .gap(px(6.))
+        .h(px(26.))
+        .px(px(if compact { 5. } else { 8. }))
+        .gap(px(4.))
         .justify_center()
         .flex_shrink_0()
         .rounded(px(6.))
@@ -215,12 +249,13 @@ pub fn btn(
         .bg(bg)
         .cursor_pointer()
         .text_color(fg)
-        .text_size(px(13.))
+        .text_size(px(12.5))
+        .line_height(px(17.))
         .whitespace_nowrap()
         .font_weight(FontWeight::MEDIUM)
         .hover(move |s| s.bg(over))
         .active(move |s| s.opacity(0.8))
-        .when(!name.is_empty(), |b| b.child(icon(name, 16., fg)))
+        .when(!name.is_empty(), |b| b.child(icon(name, 15., fg)))
         .when(!compact, |b| b.child(label))
 }
 
@@ -230,7 +265,7 @@ pub fn chip(
     enabled: bool,
     p: Palette,
 ) -> Stateful<Div> {
-    btn(id, "", label, if enabled { Tone::On } else { Tone::Ghost }, p).h(px(28.)).px(px(9.))
+    btn(id, "", label, if enabled { Tone::On } else { Tone::Ghost }, p).h(px(24.)).px(px(7.))
 }
 
 pub fn check(
@@ -241,14 +276,14 @@ pub fn check(
 ) -> Stateful<Div> {
     h().id(id)
         .gap(px(8.))
-        .h(px(30.))
+        .h(px(24.))
         .cursor_pointer()
         .px(px(4.))
         .rounded(px(5.))
         .hover(move |s| s.bg(p.hover))
         .child(
             h().justify_center()
-                .size(px(16.))
+                .size(px(14.))
                 .rounded(px(4.))
                 .border_1()
                 .border_color(if selected { p.primary } else { p.faint })
@@ -269,8 +304,31 @@ pub fn set_input(input: &Field, value: impl Into<String>, w: &mut Window, cx: &m
     let val: String = value.into();
     input.update(cx, |s, cx| s.set_value(val, w, cx));
 }
+pub fn compact_input(field: &Field, p: Palette) -> Input {
+    Input::new(field)
+        .bordered(true)
+        .bg(p.hover.opacity(0.68))
+        .border_1()
+        .border_color(transparent_black())
+        .px(px(8.))
+        .py_0()
+        .h(px(26.))
+        .text_size(px(13.))
+        .line_height(px(18.))
+}
+
+// 文件行、折叠动画和翻页共用同一高度。
+pub fn row_height(font: f32) -> f32 {
+    (font * 1.36).ceil().max(14.)
+}
+
+pub fn page_rows(scroll: &UniformListScrollHandle, font: f32) -> usize {
+    let view = scroll.0.borrow().base_handle.bounds().size.height;
+    (view / px(row_height(font))).floor().max(1.) as usize
+}
+
 pub fn input(label: &str, i: &Field, p: Palette) -> Div {
-    v().gap(px(6.)).flex_1().child(strong(label.to_owned(), 13., p.muted)).child(Input::new(i))
+    v().gap(px(4.)).flex_1().child(strong(label.to_owned(), 13., p.muted)).child(compact_input(i, p))
 }
 
 pub fn modal(
@@ -284,7 +342,7 @@ pub fn modal(
         .absolute()
         .inset_0()
         .size_full()
-        .bg(rgba(0x101b2b62))
+        .bg(rgba(0x15171852))
         .occlude()
         .items_center()
         .justify_center()
@@ -296,21 +354,21 @@ pub fn modal(
                 .bg(p.panel)
                 .border_1()
                 .border_color(p.line)
-                .rounded(px(13.))
-                .shadow_xl()
+                .rounded(px(9.))
+                .shadow_md()
                 .overflow_hidden()
                 .child(
-                    strong(title.to_owned(), 18., p.text).px(px(24.)).pt(px(20.)).pb(px(14.)).flex_shrink_0(),
+                    strong(title.to_owned(), 16., p.text).px(px(18.)).pt(px(14.)).pb(px(10.)).flex_shrink_0(),
                 )
-                .child(v().id("modal-body").overflow_y_scroll().px(px(24.)).pb(px(18.)).child(body))
+                .child(v().id("modal-body").overflow_y_scroll().px(px(18.)).pb(px(18.)).child(body))
                 .child(
                     h().gap(px(8.))
                         .justify_end()
                         .border_t_1()
                         .border_color(p.line)
                         .bg(p.bg)
-                        .py(px(14.))
-                        .px(px(24.))
+                        .py(px(10.))
+                        .px(px(18.))
                         .flex_shrink_0()
                         .child(footer),
                 ),
@@ -332,9 +390,7 @@ pub fn empty(name: &str, title: &str, hint: &str, p: Palette) -> Div {
         .justify_center()
         .gap(px(10.))
         .p(px(22.))
-        .child(
-            h().justify_center().size(px(58.)).rounded(px(17.)).bg(p.active).child(icon(name, 28., p.accent)),
-        )
+        .child(h().justify_center().size(px(40.)).child(icon(name, 30., p.muted)))
         .child(strong(title.to_owned(), 17., p.text).mt(px(5.)))
         .child(text(hint.to_owned(), 13., p.muted))
 }

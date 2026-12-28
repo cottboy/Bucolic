@@ -376,6 +376,8 @@ pub fn atomic_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl Settings {
+    pub const FONT_RANGE: std::ops::RangeInclusive<u16> = 8..=23;
+
     const LIMIT: u64 = 8 * 1024 * 1024;
 
     fn read_file(path: &Path) -> Result<Vec<u8>> {
@@ -395,7 +397,7 @@ impl Settings {
         let mut settings: Self = serde_json::from_slice(&data).context("设置文件读取失败")?;
         settings.workers = settings.workers.clamp(1, 32);
         settings.cache_seconds = settings.cache_seconds.min(86400);
-        settings.font_size = settings.font_size.clamp(12, 23);
+        settings.font_size = settings.font_size.clamp(*Self::FONT_RANGE.start(), *Self::FONT_RANGE.end());
         Ok(settings)
     }
 

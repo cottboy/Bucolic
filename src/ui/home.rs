@@ -21,21 +21,21 @@ fn hint(mode: Mode) -> &'static str {
 impl Shell {
     pub(super) fn sidebar(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
         let narrow = w.viewport_size().width < px(1120.);
-        let width = if narrow { 190. } else { 226. };
+        let width = if narrow { 164. } else { 198. };
         let nav = |page: Page, name: &'static str, label: &'static str| {
             let selected = self.page == page;
-            let color = if selected { p.accent } else { p.muted };
+            let color = if selected { p.text } else { p.muted };
             h().id(("nav", page as usize))
-                .h(px(40.))
+                .h(px(31.))
                 .flex_shrink_0()
-                .px(px(14.))
-                .gap(px(12.))
-                .rounded(px(8.))
+                .px(px(10.))
+                .gap(px(9.))
+                .rounded(px(6.))
                 .cursor_pointer()
                 .bg(if selected { p.active } else { transparent_black() })
                 .hover(move |s| s.bg(if selected { p.active } else { p.hover }))
-                .child(icon(name, 17., color))
-                .child(text(label, 14., color).font_weight(if selected {
+                .child(icon(name, 15., color))
+                .child(text(label, 13., color).font_weight(if selected {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::MEDIUM
@@ -45,16 +45,14 @@ impl Shell {
         v().w(px(width))
             .h_full()
             .flex_shrink_0()
-            .bg(p.panel)
-            .border_r_1()
-            .border_color(p.line)
-            .px(px(14.))
-            .pt(px(if narrow { 17. } else { 23. }))
+            .bg(p.bg)
+            .px(px(10.))
+            .pt(px(11.))
             .pb(px(14.))
             .gap(px(4.))
             .child(
-                h().h(px(41.)).gap(px(10.)).pl(px(12.)).mb(px(21.)).flex_shrink_0().child(logo(36.)).child(
-                    strong("Bucolic", 24., p.text).font_family("Segoe UI").font_weight(FontWeight::BOLD),
+                h().h(px(33.)).gap(px(8.)).pl(px(9.)).mb(px(10.)).flex_shrink_0().child(logo(24.)).child(
+                    strong("Bucolic", 19., p.text).font_family("Segoe UI").font_weight(FontWeight::BOLD),
                 ),
             )
             .child(nav(Page::Home, "layout-grid", "新建会话"))
@@ -70,27 +68,27 @@ impl Shell {
 
     pub(super) fn welcome(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let width = f32::from(w.viewport_size().width);
-        let height = f32::from(w.viewport_size().height) - if self.tabs.is_empty() { 0. } else { 47. };
+        let height = f32::from(w.viewport_size().height) - if self.tabs.is_empty() { 0. } else { TAB_HEIGHT };
         let narrow = width < 1120.;
         let compact = height < 720.;
-        let pad = if narrow { 25. } else { 42. };
-        let gap = if narrow || compact { 12. } else { 16. };
-        let card_h = ((height - if compact { 249. } else { 322. }) / 4.).clamp(75., 112.);
+        let pad = if narrow { 16. } else { 26. };
+        let gap = if narrow || compact { 6. } else { 10. };
+        let card_h = if compact { 54. } else { 66. };
         let mut main = v().w_full().max_w(px(1190.)).mx_auto().flex_shrink_0();
-        let title = v()
-            .gap(px(6.))
-            .flex_1()
-            .child(strong("新建会话", if narrow { 25. } else { 28. }, p.text))
-            .child(text("拖入一个文件或文件夹直接打开，拖入两个进行比较", 13.5, p.muted));
+        let title = v().gap(px(6.)).flex_1().child(strong("新建会话", 20., p.text)).child(text(
+            "拖入一个文件或文件夹直接打开，拖入两个进行比较",
+            13.,
+            p.muted,
+        ));
         main = main.child(
             h().gap(px(9.))
                 .child(title)
                 .child(
                     btn("transfer-one", "send", "快速传文件", Tone::Primary, p)
-                        .h(px(35.))
+                        .h(px(28.))
                         .on_click(cx.listener(|s, _, w, cx| s.open_mode(Mode::Transfer, w, cx))),
                 )
-                .child(btn("sample", "play", "打开示例", Tone::Border, p).h(px(35.)).on_click(cx.listener(
+                .child(btn("sample", "play", "打开示例", Tone::Border, p).h(px(28.)).on_click(cx.listener(
                     |s, _, w, cx| {
                         s.open_mode(Mode::Text, w, cx);
                         if let Some(t) = s.tabs.last() {
@@ -100,16 +98,16 @@ impl Shell {
                 )))
                 .child(
                     btn("theme", if p.dark { "sun" } else { "moon" }, "", Tone::Border, p)
-                        .size(px(35.))
+                        .size(px(28.))
                         .on_click(cx.listener(|s, _, _, cx| s.toggle_theme(cx))),
                 ),
         );
         for (group, indices) in [("文件夹", 0..3), ("文本", 3..6), ("专用比较", 6..12)] {
             main = main.child(
-                h().gap(px(12.))
-                    .mt(px(if compact { 17. } else { 26. }))
-                    .mb(px(if compact { 8. } else { 12. }))
-                    .child(strong(group, 15., p.text))
+                h().gap(px(9.))
+                    .mt(px(if compact { 12. } else { 19. }))
+                    .mb(px(if compact { 5. } else { 8. }))
+                    .child(strong(group, 13., p.muted))
                     .child(div().flex_1().h_px().bg(p.line)),
             );
             for (j, row) in Mode::ALL[indices].chunks(3).enumerate() {
@@ -120,30 +118,19 @@ impl Shell {
                         .flex_1()
                         .min_w_0()
                         .h(px(card_h))
-                        .gap(px(if narrow { 10. } else { 15. }))
-                        .px(px(if narrow { 12. } else { 18. }))
+                        .gap(px(if narrow { 7. } else { 10. }))
+                        .px(px(if narrow { 7. } else { 11. }))
                         .cursor_pointer()
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
-                        .rounded(px(11.))
-                        .hover(move |s| {
-                            s.border_color(p.accent)
-                                .bg(if p.dark { p.subtle } else { rgb(0xfafffe).into() })
-                                .shadow_sm()
-                        })
+                        .rounded(px(6.))
+                        .hover(move |s| s.bg(p.hover))
                         .active(move |s| s.bg(p.active))
-                        .child(art(mode, if compact || narrow { 42. } else { 52. }))
+                        .child(art(mode, if compact || narrow { 24. } else { 29. }))
                         .child(
                             v().flex_1()
                                 .gap(px(5.))
-                                .child(
-                                    strong(mode.label(), if narrow { 14.5 } else { 16. }, p.text)
-                                        .whitespace_nowrap(),
-                                )
-                                .child(cut(hint(mode), if narrow { 12. } else { 13. }, p.muted)),
+                                .child(strong(mode.label(), 14., p.text).whitespace_nowrap())
+                                .child(cut(hint(mode), 12., p.muted)),
                         )
-                        .when(width > 1240., |s| s.child(icon("chevron-right", 16., p.faint)))
                         .on_click(cx.listener(move |s, _, w, cx| s.open_mode(mode, w, cx)));
                     line = line.child(card);
                 }
@@ -151,7 +138,7 @@ impl Shell {
             }
         }
         main = main.child(
-            h().mt(px(if compact { 18. } else { 27. }))
+            h().mt(px(if compact { 12. } else { 20. }))
                 .gap(px(8.))
                 .child(icon("cloud", 16., p.faint))
                 .child(text("WebDAV、FTP、SFTP、S3 和 SMB", 12.5, p.muted))
@@ -172,7 +159,7 @@ impl Shell {
             .flex_1()
             .overflow_y_scroll()
             .px(px(pad))
-            .pt(px(if compact { 20. } else { 34. }))
+            .pt(px(if compact { 14. } else { 20. }))
             .pb(px(20.))
             .child(main)
     }
@@ -185,12 +172,12 @@ impl Shell {
             .id("sessions")
             .h_full()
             .flex_1()
-            .px(px(38.))
-            .py(px(30.))
-            .gap(px(14.))
+            .px(px(22.))
+            .py(px(16.))
+            .gap(px(7.))
             .overflow_y_scroll()
             .child(
-                h().child(strong(if favorite { "收藏会话" } else { "最近打开" }, 25., p.text))
+                h().child(strong(if favorite { "收藏会话" } else { "最近打开" }, 20., p.text))
                     .child(flex())
                     .when(!favorite && !items.is_empty(), |b| {
                         b.child(btn("clear-history", "trash", "清空记录", Tone::Border, p).on_click(
@@ -228,20 +215,18 @@ impl Shell {
             let saved = settings.favorites.iter().any(|item| item.same_setup(&session));
             body = body.child(
                 h().id(("open-session", index))
-                    .p(px(16.))
-                    .gap(px(18.))
-                    .rounded(px(9.))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .hover(move |s| s.border_color(p.accent))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .gap(px(12.))
+                    .rounded(px(6.))
+                    .hover(move |s| s.bg(p.subtle))
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .child(art(session.mode, 44.))
+                    .child(art(session.mode, 24.))
                     .child(
                         v().flex_1()
                             .gap(px(4.))
-                            .child(cut(session.label(), 15., p.text).font_weight(FontWeight::SEMIBOLD))
+                            .child(cut(session.label(), 13., p.text).font_weight(FontWeight::SEMIBOLD))
                             .child(cut(session.paths[0].clone(), 12.5, p.muted))
                             .when(!session.paths[1].is_empty(), |s| {
                                 s.child(cut(session.paths[1].clone(), 12.5, p.muted))
@@ -285,15 +270,19 @@ impl Shell {
             .id("guide")
             .h_full()
             .flex_1()
-            .px(px(40.))
-            .py(px(28.))
-            .gap(px(14.))
+            .px(px(22.))
+            .py(px(16.))
+            .gap(px(7.))
             .overflow_y_scroll()
-            .child(h().gap(px(14.)).child(logo(41.)).child(strong("Bucolic 使用指南", 24., p.text)));
+            .child(h().gap(px(7.)).child(logo(25.)).child(strong("Bucolic 使用指南", 20., p.text)));
         for (title, desc) in [
             (
                 "快速比较",
                 "拖入一个文件或文件夹即可单独打开，补选另一侧就能比较。双击文件夹可展开或收起，双击文件查看内容。遇到无法访问的项目，点击红色提示查看原因，其他项目仍可操作。",
+            ),
+            (
+                "调整字号",
+                "在设置的“外观与启动”里输入 8 到 23 之间的整数，点击“保存设置”。字号越小，一页能看到的文件和正文越多。工具栏保持原来的大小。",
             ),
             (
                 "只传一个文件",
@@ -338,14 +327,13 @@ impl Shell {
         ] {
             body = body.child(
                 v().flex_shrink_0()
-                    .p(px(18.))
-                    .gap(px(8.))
-                    .rounded(px(9.))
-                    .border_1()
+                    .py(px(9.))
+                    .gap(px(5.))
+                    .border_b_1()
                     .border_color(p.line)
                     .bg(p.panel)
                     .child(strong(title, 15., p.text))
-                    .child(text(desc, 14., p.muted).line_height(px(24.))),
+                    .child(text(desc, 13., p.muted).line_height(px(21.))),
             );
         }
         body
@@ -419,7 +407,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let body = v()
-            .gap(px(12.))
+            .gap(px(9.))
             .child(input("收藏名称", f, p))
             .child(text("名称留空时会使用文件或目录名。收藏只记录位置和规则。", 12.5, p.muted))
             .child(cut(session.paths[0].clone(), 13., p.blue))

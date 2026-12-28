@@ -711,12 +711,13 @@ impl Tab {
             (true, "right") => self.propose(Strategy::Copy(Side::Left), w, cx),
             (true, "left") => self.propose(Strategy::Copy(Side::Right), w, cx),
             (false, "up" | "down" | "home" | "end" | "pageup" | "pagedown") => {
+                let page = page_rows(&self.scroll, self.shared.settings.borrow().font_size as f32);
                 let pos = match k.key.as_str() {
                     "home" => 0,
                     "end" => n - 1,
                     "up" => f.cursor.unwrap_or(0).saturating_sub(1),
-                    "pageup" => f.cursor.unwrap_or(0).saturating_sub(16),
-                    "pagedown" => (f.cursor.unwrap_or(0) + 16).min(n - 1),
+                    "pageup" => f.cursor.unwrap_or(0).saturating_sub(page),
+                    "pagedown" => (f.cursor.unwrap_or(0) + page).min(n - 1),
                     _ => f.cursor.map_or(0, |i| (i + 1).min(n - 1)),
                 };
                 f.select(pos, k.modifiers.shift, false);
@@ -747,7 +748,7 @@ impl Tab {
     }
 }
 
-const MIDDLE: f32 = 108.;
+const MIDDLE: f32 = 88.;
 
 fn sortable(
     id: &'static str,
@@ -766,7 +767,8 @@ fn sortable(
         .hover(move |s| s.bg(p.hover))
         .when(width > 0., |s| s.w(px(width)).flex_shrink_0())
         .when(width == 0., |s| s.flex_1())
-        .child(strong(label, 12., p.muted))
+        .when(matches!(sort, Sort::Size(_)), |s| s.justify_end())
+        .child(text(label, 12., if current == sort { p.text } else { p.muted }))
         .when(sort == current, |s| {
             s.child(icon(if reverse { "chevron-down" } else { "chevron-up" }, 13., p.accent))
         })
@@ -783,43 +785,39 @@ fn sortable(
 }
 
 impl Tab {
-    fn folder_toolbar(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
-        let mut bar = h()
-            .gap(px(4.))
-            .flex_shrink_0()
-            .h(px(47.))
-            .px(px(12.))
-            .bg(p.panel)
-            .border_b_1()
-            .border_color(p.line);
+    fn has_folder_list(&self) -> bool {
+        self.folders.cmp.is_some() && (self.single.is_some() || self.issues.iter().all(Option::is_none))
+    }
+
+    pub(super) fn folder_actions_inline(&self, w: &Window) -> bool {
+        self.has_folder_list() && w.viewport_size().width >= px(1280.)
+    }
+
+    pub(super) fn folder_toolbar(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let mut bar = h().gap(px(2.)).h(px(28.));
         if let Some(side) = self.single {
             return bar
                 .child(strong(format!("{side}预览"), 13., p.accent))
                 .child(
-                    btn("add-other", "folder-open", format!("打开{}进行比较", side.other()), Tone::Border, p)
+                    btn("add-other", "folder-open", format!("打开{}进行比较", side.other()), Tone::Ghost, p)
                         .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side.other()), w, cx))),
                 )
                 .child(
                     btn("more", "ellipsis", "更多操作", Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, _, cx| s.show(Dialog::More, cx))),
                 )
-                .child(flex())
-                .child(
-                    div()
-                        .w(px(210.))
-                        .child(Input::new(&self.search).prefix(icon("search", 14., p.muted)).cleanable(true)),
-                );
+                .child(flex());
         }
         if self.mode == Mode::FolderMerge {
             let n = self.folders.merge.as_ref().map_or(0, FolderMerge::conflicts);
             bar = bar
                 .child(
-                    btn("take-left", "arrow-left", "取左侧", Tone::Border, p).on_click(
+                    btn("take-left", "arrow-left", "取左侧", Tone::Ghost, p).on_click(
                         cx.listener(|s, _, w, cx| s.choose_merge(Decision::Use(Side::Left), w, cx)),
                     ),
                 )
                 .child(
-                    btn("take-right", "arrow-right", "取右侧", Tone::Border, p).on_click(
+                    btn("take-right", "arrow-right", "取右侧", Tone::Ghost, p).on_click(
                         cx.listener(|s, _, w, cx| s.choose_merge(Decision::Use(Side::Right), w, cx)),
                     ),
                 )
@@ -844,11 +842,11 @@ impl Tab {
         } else {
             bar = bar
                 .child(
-                    btn("copy-l", "arrow-left", "向左复制", Tone::Border, p)
+                    btn("copy-l", "arrow-left", "向左复制", Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.propose(Strategy::Copy(Side::Right), w, cx))),
                 )
                 .child(
-                    btn("copy-r", "arrow-right", "向右复制", Tone::Border, p)
+                    btn("copy-r", "arrow-right", "向右复制", Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.propose(Strategy::Copy(Side::Left), w, cx))),
                 )
                 .child(
@@ -882,16 +880,11 @@ impl Tab {
                 btn("next-diff", "chevron-down", if narrow { "" } else { "下一处" }, Tone::Ghost, p)
                     .on_click(cx.listener(|s, _, w, cx| s.folder_next(false, w, cx))),
             )
-            .child(
-                div()
-                    .w(px(if narrow { 150. } else { 200. }))
-                    .child(Input::new(&self.search).prefix(icon("search", 14., p.muted)).cleanable(true)),
-            )
     }
 
     fn filters(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
         let f = &self.folders;
-        let mut bar = h().gap(px(3.)).h(px(41.)).px(px(13.)).flex_shrink_0().bg(p.bg);
+        let mut bar = h().gap(px(2.)).h(px(32.)).px(px(7.)).flex_shrink_0().bg(p.panel);
         if let Some(cmp) = &f.cmp {
             let r = &cmp.summary;
             for (i, (filter, label, n)) in [
@@ -926,6 +919,10 @@ impl Tab {
             let collapsed = !f.collapsed.is_empty();
             bar = bar
                 .child(flex())
+                .child(div().w(px(if narrow { 168. } else { 238. })).child(
+                    compact_input(&self.search, p).prefix(icon("search", 14., p.muted)).cleanable(true),
+                ))
+                .child(sep(p))
                 .child(chip("tree-mode", if flat { "切换树形" } else { "平铺路径" }, flat, p).on_click(
                     cx.listener(move |s, _, _, cx| {
                         s.folders.sort = if flat { Sort::Tree } else { Sort::Name };
@@ -943,7 +940,7 @@ impl Tab {
                             Tone::Ghost,
                             p,
                         )
-                        .h(px(28.))
+                        .h(px(24.))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             let f = &mut s.folders;
                             if collapsed {
@@ -970,9 +967,12 @@ impl Tab {
             let left = s == Side::Left;
             h().flex_1()
                 .h_full()
-                .pl(px(16.))
-                .pr(px(5.))
-                .gap(px(6.))
+                .pl(px(10.))
+                .pr(px(10.))
+                .gap(px(12.))
+                .border_b_1()
+                .border_color(if s == self.side { p.accent } else { p.line })
+                .when(s == self.side, |b| b.bg(p.pane))
                 .child(sortable(
                     if left { "ln" } else { "rn" },
                     if left { "左侧名称" } else { "右侧名称" },
@@ -982,18 +982,18 @@ impl Tab {
                     p,
                     cx,
                 ))
-                .child(sortable(if left { "ls" } else { "rs" }, "大小", 78., Sort::Size(s), f, p, cx))
+                .child(sortable(if left { "ls" } else { "rs" }, "大小", 70., Sort::Size(s), f, p, cx))
                 .child(sortable(
                     if left { "lt" } else { "rt" },
                     "修改时间",
-                    if narrow { 89. } else { 152. },
+                    if narrow { 80. } else { 138. },
                     Sort::Time(s),
                     f,
                     p,
                     cx,
                 ))
         };
-        let header = h().bg(p.subtle).border_y_1().border_color(p.line).h(px(33.)).flex_shrink_0();
+        let header = h().bg(p.panel).border_t_1().border_color(p.line).h(px(24.)).flex_shrink_0();
         if let Some(active) = self.single {
             return header.child(side(active, cx));
         }
@@ -1010,6 +1010,8 @@ impl Tab {
                     cx,
                 )
                 .justify_center()
+                .bg(p.subtle)
+                .border_b_1()
                 .border_x_1()
                 .border_color(p.line),
             )
@@ -1031,8 +1033,10 @@ impl Tab {
         let flat = f.sort != Sort::Tree || f.filtered();
         let depth = if flat { 0 } else { row.path.matches('/').count().min(8) };
         let size = self.shared.settings.borrow().font_size as f32;
+        let detail_size = size.min(12.);
+        let height = row_height(size);
         let issue = row.status == Status::Error;
-        let (fg, bg) = if self.single.is_some() && !issue { (p.text, p.panel) } else { p.status(row.status) };
+        let (fg, bg) = p.status(row.status);
         let status = if issue {
             "读取失败"
         } else if let Some(m) = &f.merge {
@@ -1045,24 +1049,28 @@ impl Tab {
             let item = row.item(side);
             let mut line = h()
                 .id(if side == Side::Left { "left-cell" } else { "right-cell" })
-                .group(if side == Side::Left { "left-cell" } else { "right-cell" })
                 .h_full()
                 .flex_1()
-                .gap(px(6.))
-                .pl(px(11.))
-                .pr(px(5.))
+                .gap(px(12.))
+                .pl(px(4.))
+                .pr(px(10.))
+                .border_l_2()
+                .border_color(transparent_black())
                 .cursor_pointer()
                 .overflow_hidden()
-                .when(selected && self.side == side, |s| s.border_l_2().border_color(p.accent))
+                .when(selected && self.side == side, |s| s.border_color(p.accent))
                 .on_click(cx.listener(move |s, e, w, cx| s.activate_row(pos, side, e, w, cx)));
             if let Some(item) = item {
                 let is_dir = item.stamp.is_dir();
                 let name = if flat { item.path.as_str() } else { leaf(&item.path) };
-                let mut title = h().flex_1().gap(px(6.)).pl(px(depth as f32 * 15.)).overflow_hidden();
+                let mut title =
+                    h().flex_1().h_full().gap(px(4.)).pl(px(depth as f32 * 13.)).overflow_hidden();
                 if is_dir && !flat {
                     title = title.child(
                         h().id(if side == Side::Left { "toggle-l" } else { "toggle-r" })
-                            .size(px(17.))
+                            .w(px(15.))
+                            .h_full()
+                            .flex_shrink_0()
                             .justify_center()
                             .rounded(px(4.))
                             .hover(move |s| s.bg(p.hover))
@@ -1077,30 +1085,18 @@ impl Tab {
                             })),
                     );
                 } else if !flat {
-                    title = title.child(div().w(px(17.)).flex_shrink_0());
+                    title = title.child(div().w(px(15.)).flex_shrink_0());
                 }
-                let glyph = match item.stamp.kind {
-                    Kind::Folder => {
-                        if collapsed {
-                            "folder"
-                        } else {
-                            "folder-open"
-                        }
-                    }
-                    Kind::Link => "link-2",
-                    Kind::File => icon_name(Mode::for_path(name)),
+                let ink = match row.status {
+                    Status::Error | Status::Conflict => p.red,
+                    Status::Skipped => p.faint,
+                    _ => p.text,
                 };
-                let tint = if is_dir {
-                    p.amber
-                } else if row.status == Status::Same {
-                    p.faint
-                } else {
-                    fg
-                };
-                title = title.child(icon(glyph, 16., tint)).child(
-                    cut(name.to_string(), size, if row.status == Status::Same { p.text } else { fg })
-                        .font_weight(if is_dir { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }),
-                );
+                title = title.child(file_icon(item.stamp.kind, name, size, p)).child(cut(
+                    name.to_owned(),
+                    size,
+                    ink,
+                ));
                 if issue
                     && (self.single.is_some()
                         || item.stamp.issue.is_some()
@@ -1111,7 +1107,7 @@ impl Tab {
                         h().id("read-error")
                             .gap(px(4.))
                             .child(icon("circle-alert", 14., p.red))
-                            .child(cut(format!("无法读取 · {message}"), 12., p.red))
+                            .child(cut(format!("无法读取 · {message}"), detail_size, p.red))
                             .w(px(if narrow { 160. } else { 230. }))
                             .flex_shrink_0()
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -1129,28 +1125,30 @@ impl Tab {
                 line = line
                     .child(title)
                     .child(
-                        cut(if is_dir { String::new() } else { format_size(item.stamp.size) }, 12., p.muted)
-                            .w(px(78.))
-                            .flex_shrink_0(),
+                        cut(
+                            if is_dir { String::new() } else { format_size(item.stamp.size) },
+                            detail_size,
+                            p.muted,
+                        )
+                        .text_right()
+                        .w(px(70.))
+                        .flex_shrink_0(),
                     )
                     .child(
                         cut(
                             time,
-                            12.,
+                            detail_size,
                             if row.newer() == Some(side) && row.status == Status::Changed {
                                 p.amber
                             } else {
                                 p.muted
                             },
                         )
-                        .w(px(if narrow { 89. } else { 152. }))
+                        .w(px(if narrow { 80. } else { 138. }))
                         .flex_shrink_0(),
                     );
-            } else {
-                line = line.when(!selected, |b| b.bg(p.bg));
-                if issue {
-                    line = line.child(cut(row.detail.clone(), 12., p.red));
-                }
+            } else if issue {
+                line = line.child(cut(row.detail.clone(), detail_size, p.red));
             }
             line
         };
@@ -1161,12 +1159,10 @@ impl Tab {
                 fg
             };
         h().id(("row", index))
-            .h(px((size + 16.).max(30.)))
+            .h(px(height))
             .w_full()
-            .bg(if selected { p.active } else { p.panel })
-            .border_b_1()
-            .border_color(if selected { p.line } else { p.subtle })
-            .hover(move |s| s.bg(if selected { p.active } else { p.subtle }))
+            .when(selected, |s| s.bg(p.active))
+            .hover(move |s| s.bg(if selected { p.active } else { p.hover }))
             .child(cell(self.single.unwrap_or(Side::Left)))
             .when(self.single.is_none(), |line| {
                 line.child(
@@ -1179,7 +1175,7 @@ impl Tab {
                         .border_x_1()
                         .border_color(p.line)
                         .cursor_pointer()
-                        .child(strong(status, 12., center_color))
+                        .child(text(status, detail_size, center_color).whitespace_nowrap())
                         .on_click(cx.listener(move |s, e, w, cx| {
                             if issue {
                                 if let Some(row) = s.folders.cmp.as_ref().and_then(|c| c.rows.get(index)) {
@@ -1226,7 +1222,7 @@ impl Tab {
         if view <= 0. {
             return;
         }
-        let height = (self.shared.settings.borrow().font_size as f32 + 16.).max(30.);
+        let height = row_height(self.shared.settings.borrow().font_size as f32);
         let start = f32::from(scroll.base_handle.offset().y);
         let end = start.max((view - height * f.visible.len() as f32).min(0.));
         let visible = |items: &[usize], offset: f32| {
@@ -1271,7 +1267,7 @@ impl Tab {
     pub(super) fn folder_view(&mut self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
         let narrow = w.viewport_size().width < px(1150.);
         let mut root = v().flex_1().size_full().overflow_hidden().bg(p.panel);
-        if self.folders.cmp.is_none() || self.single.is_none() && self.issues.iter().any(Option::is_some) {
+        if !self.has_folder_list() {
             let mut row = h().flex_1().items_stretch().min_h_0();
             for side in Side::BOTH {
                 let left = side == Side::Left;
@@ -1289,13 +1285,11 @@ impl Tab {
                         .gap(px(12.))
                         .px(px(18.))
                         .pb(px(35.))
-                        .child(
-                            h().size(px(64.))
-                                .justify_center()
-                                .rounded(px(17.))
-                                .bg(if left { p.blue_bg } else { p.green_bg })
-                                .child(icon(if shown { "folder-check" } else { "folder-open" }, 31., color)),
-                        )
+                        .child(h().size(px(40.)).justify_center().child(icon(
+                            if shown { "folder-check" } else { "folder-open" },
+                            31.,
+                            color,
+                        )))
                         .child(strong(
                             if shown { compact_path(&path, 36) } else { format!("选择{side}文件夹") },
                             17.,
@@ -1342,10 +1336,10 @@ impl Tab {
             }
             return root.child(row);
         }
-        root = root
-            .child(self.folder_toolbar(p, narrow, cx))
-            .child(self.filters(p, narrow, cx))
-            .child(self.columns(p, narrow, cx));
+        if !self.folder_actions_inline(w) {
+            root = root.child(self.folder_toolbar(p, narrow, cx).px(px(7.)).flex_shrink_0());
+        }
+        root = root.child(self.filters(p, narrow, cx)).child(self.columns(p, narrow, cx));
         if self.folders.visible.is_empty() {
             return root.child(empty(
                 "list-filter",
@@ -1354,12 +1348,24 @@ impl Tab {
                 p,
             ));
         }
+        // 底色延伸到列表末尾，短目录和展开动画都能看清当前一侧。
+        let mut area = v().relative().flex_1().overflow_hidden();
+        if self.single.is_none() {
+            let pane = |side| flex().h_full().when(self.side == side, |s| s.bg(p.pane));
+            area = area.child(
+                h().absolute()
+                    .inset_0()
+                    .child(pane(Side::Left))
+                    .child(div().w(px(MIDDLE)).h_full().border_x_1().border_color(p.line).bg(p.subtle))
+                    .child(pane(Side::Right)),
+            );
+        }
         if let Some(fold) = &self.folders.fold {
             let t = (fold.start.elapsed().as_secs_f32() / 0.185).min(1.);
             if t < 1. {
                 w.request_animation_frame();
                 let eased = 1. - (1. - t).powi(3);
-                let mut layer = v().flex_1().relative().overflow_hidden();
+                let mut layer = area;
                 for row in &fold.rows {
                     let opacity = match row.fade {
                         1 => t,
@@ -1391,9 +1397,7 @@ impl Tab {
         .track_scroll(&self.scroll)
         .size_full();
         root.child(
-            v().relative()
-                .flex_1()
-                .child(list)
+            area.child(list)
                 .child(self.motion.list(&self.scroll, cx))
                 .child(Scrollbar::vertical(&self.scroll)),
         )

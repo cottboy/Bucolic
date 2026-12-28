@@ -477,7 +477,7 @@ impl Shell {
     }
 
     fn tabs_bar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut tabs = h().id("tabs").gap(px(4.)).flex_1().h_full().overflow_x_scroll();
+        let mut tabs = h().id("tabs").gap(px(2.)).flex_1().h_full().overflow_x_scroll();
         for (index, tab) in self.tabs.iter().enumerate() {
             let selected = self.active == Some(index);
             let t = tab.read(cx);
@@ -486,8 +486,8 @@ impl Shell {
             tabs = tabs.child(
                 h().id(("tab", index))
                     .gap(px(8.))
-                    .h(px(34.))
-                    .w(px(188.))
+                    .h(px(27.))
+                    .w(px(202.))
                     .flex_shrink_0()
                     .px(px(10.))
                     .bg(if selected { p.panel } else { transparent_black() })
@@ -501,7 +501,7 @@ impl Shell {
                         15.,
                         if selected { p.accent } else { p.muted },
                     ))
-                    .child(cut(name, 13., if selected { p.text } else { p.muted }).flex_1())
+                    .child(cut(name, 12.5, if selected { p.text } else { p.muted }).flex_1())
                     .when(modified, |d| d.child(div().size(px(6.)).bg(p.amber).rounded_full()))
                     .child(
                         h().id(("close-tab", index))
@@ -518,23 +518,23 @@ impl Shell {
                     .on_click(cx.listener(move |s, _, w, cx| s.select(index, w, cx))),
             );
         }
-        h().h(px(47.))
+        h().h(px(TAB_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .gap(px(8.))
-            .px(px(12.))
+            .px(px(6.))
             .bg(p.side)
             .border_b_1()
             .border_color(p.line)
             .child(
                 h().id("home")
                     .gap(px(6.))
-                    .h(px(33.))
+                    .h(px(26.))
                     .px(px(8.))
                     .cursor_pointer()
                     .rounded(px(6.))
                     .hover(move |s| s.bg(p.hover))
-                    .child(logo(24.))
+                    .child(logo(18.))
                     .child(strong("主页", 13., p.text))
                     .on_click(cx.listener(|s, _, w, cx| s.page(Page::Home, w, cx))),
             )
@@ -573,7 +573,7 @@ impl Render for Shell {
                 h().bg(p.amber_bg)
                     .px(px(20.))
                     .gap(px(10.))
-                    .min_h(px(40.))
+                    .min_h(px(30.))
                     .flex_shrink_0()
                     .child(icon("info", 16., p.amber))
                     .child(text(message, 13., p.amber).flex_1())
@@ -599,6 +599,11 @@ impl Render for Shell {
                     v().relative()
                         .flex_1()
                         .h_full()
+                        .bg(p.panel)
+                        .rounded_l(px(9.))
+                        .border_l_1()
+                        .border_color(p.line)
+                        .overflow_hidden()
                         .child(body.track_scroll(&self.page_scroll))
                         .child(self.motion.area(self.page_scroll.clone(), cx)),
                 ),

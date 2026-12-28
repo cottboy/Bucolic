@@ -340,7 +340,11 @@ impl Tab {
                     }
                 },
             )))
-            .child(flex().child(Input::new(&b.address).prefix(text(format!("{}/", b.root), 12., p.accent))))
+            .child(flex().child(compact_input(&b.address, p).prefix(text(
+                format!("{}/", b.root),
+                12.,
+                p.accent,
+            ))))
             .child(
                 btn("browse-refresh", "refresh-cw", "强制刷新", Tone::Border, p)
                     .on_click(cx.listener(|s, _, w, cx| s.refresh_browser(w, cx))),
@@ -356,22 +360,19 @@ impl Tab {
                         let (name, stamp) = &b.entries[i];
                         let selected = b.selected == Some(i);
                         let dir = stamp.is_dir();
+                        let size = s.shared.settings.borrow().font_size as f32;
                         Some(
                             h().id(("remote-entry", i))
                                 .w_full()
-                                .h(px(33.))
-                                .gap(px(10.))
-                                .px(px(12.))
+                                .h(px(row_height(size)))
+                                .gap(px(6.))
+                                .px(px(8.))
                                 .cursor_pointer()
                                 .bg(if selected { p.active } else { p.panel })
                                 .hover(move |s| s.bg(if selected { p.active } else { p.subtle }))
-                                .child(icon(
-                                    if dir { "folder" } else { icon_name(Mode::for_path(name)) },
-                                    16.,
-                                    if dir { p.amber } else { p.faint },
-                                ))
+                                .child(file_icon(stamp.kind, name, size, p))
                                 .child(
-                                    cut(name.clone(), 13.5, if dir || !b.folder { p.text } else { p.faint })
+                                    cut(name.clone(), size, if dir || !b.folder { p.text } else { p.faint })
                                         .flex_1(),
                                 )
                                 .child(
@@ -383,7 +384,7 @@ impl Tab {
                                         } else {
                                             format_size(stamp.size)
                                         },
-                                        12.,
+                                        size.min(12.),
                                         if stamp.issue.is_some() { p.red } else { p.muted },
                                     )
                                     .w(px(84.)),
@@ -391,7 +392,7 @@ impl Tab {
                                 .child(
                                     cut(
                                         stamp.issue.clone().unwrap_or_else(|| format_time(stamp.modified)),
-                                        12.,
+                                        size.min(12.),
                                         if stamp.issue.is_some() { p.red } else { p.muted },
                                     )
                                     .w(px(147.)),
@@ -406,51 +407,51 @@ impl Tab {
         )
         .track_scroll(&self.preview_scroll)
         .size_full();
-        let mut body =
-            v().flex_shrink_0()
-                .gap(px(10.))
-                .child(bar)
-                .child(
-                    h().gap(px(12.))
-                        .child(div().w(px(222.)).child(
-                            Input::new(&b.filter).prefix(icon("search", 15., p.faint)).cleanable(true),
-                        ))
-                        .child(flex())
-                        .when(!b.virtual_dirs && !(b.slot == Slot::Output && !b.folder), |row| {
-                            row.child(
-                                btn(
-                                    "new-remote-dir",
-                                    "folder-plus",
-                                    if b.new_dir { "确认新建" } else { "新建文件夹" },
-                                    Tone::Ghost,
-                                    p,
-                                )
-                                .on_click(cx.listener(|s, _, w, cx| s.create_remote_dir(w, cx))),
-                            )
-                        }),
-                )
-                .child(
-                    v().relative()
-                        .h(px(281.))
-                        .flex_shrink_0()
-                        .border_1()
-                        .border_color(p.line)
-                        .rounded(px(6.))
-                        .overflow_hidden()
-                        .when(b.visible.is_empty(), |s| {
-                            s.child(empty(
-                                "folder-open",
-                                if self.working() { "正在读取…" } else { "没有匹配的项目" },
-                                "",
+        let mut body = v()
+            .flex_shrink_0()
+            .gap(px(10.))
+            .child(bar)
+            .child(
+                h().gap(px(12.))
+                    .child(div().w(px(222.)).child(
+                        compact_input(&b.filter, p).prefix(icon("search", 15., p.faint)).cleanable(true),
+                    ))
+                    .child(flex())
+                    .when(!b.virtual_dirs && !(b.slot == Slot::Output && !b.folder), |row| {
+                        row.child(
+                            btn(
+                                "new-remote-dir",
+                                "folder-plus",
+                                if b.new_dir { "确认新建" } else { "新建文件夹" },
+                                Tone::Ghost,
                                 p,
-                            ))
-                        })
-                        .when(!b.visible.is_empty(), |s| {
-                            s.child(list)
-                                .child(self.preview_motion.list(&self.preview_scroll, cx))
-                                .child(Scrollbar::vertical(&self.preview_scroll))
-                        }),
-                );
+                            )
+                            .on_click(cx.listener(|s, _, w, cx| s.create_remote_dir(w, cx))),
+                        )
+                    }),
+            )
+            .child(
+                v().relative()
+                    .h(px(281.))
+                    .flex_shrink_0()
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .when(b.visible.is_empty(), |s| {
+                        s.child(empty(
+                            "folder-open",
+                            if self.working() { "正在读取…" } else { "没有匹配的项目" },
+                            "",
+                            p,
+                        ))
+                    })
+                    .when(!b.visible.is_empty(), |s| {
+                        s.child(list)
+                            .child(self.preview_motion.list(&self.preview_scroll, cx))
+                            .child(Scrollbar::vertical(&self.preview_scroll))
+                    }),
+            );
         if b.new_dir || b.slot == Slot::Output && !b.folder {
             body = body.child(input(if b.new_dir { "文件夹名称" } else { "输出文件名" }, &b.name, p));
         }

@@ -503,11 +503,19 @@ impl Tab {
         }
         let ctrl = k.modifiers.control || k.modifiers.platform;
         match (ctrl, k.key.as_str()) {
-            (false, "up" | "down") if !self.file.rows.is_empty() => {
-                let down = k.key == "down";
+            (false, "up" | "down" | "pageup" | "pagedown") if !self.file.rows.is_empty() => {
+                let step = if matches!(k.key.as_str(), "pageup" | "pagedown") {
+                    page_rows(&self.scroll, self.shared.settings.borrow().font_size as f32)
+                } else {
+                    1
+                };
                 let pos =
                     self.file.cursor.and_then(|i| self.file.rows.binary_search(&i).ok()).map_or(0, |i| {
-                        if down { (i + 1).min(self.file.rows.len() - 1) } else { i.saturating_sub(1) }
+                        if matches!(k.key.as_str(), "down" | "pagedown") {
+                            (i + step).min(self.file.rows.len() - 1)
+                        } else {
+                            i.saturating_sub(step)
+                        }
                     });
                 self.file.cursor = Some(self.file.rows[pos]);
                 self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
@@ -568,7 +576,7 @@ impl Tab {
                     .justify_center()
                     .gap(px(15.))
                     .px(px(20.))
-                    .child(art(self.mode, 66.))
+                    .child(art(self.mode, 38.))
                     .child(strong(
                         if path.is_empty() { format!("选择{side}文件") } else { compact_path(&path, 33) },
                         17.,
@@ -659,7 +667,7 @@ impl Tab {
             || self.mode == Mode::Table && cols > 3
         {
             root = root.child(
-                h().h(px(31.))
+                h().h(px(26.))
                     .border_t_1()
                     .border_color(p.line)
                     .bg(p.panel)

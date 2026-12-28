@@ -5,7 +5,7 @@ impl Tab {
         let f = &self.file;
         let narrow = w.viewport_size().width < px(1130.);
         let mut bar =
-            h().gap(px(5.)).h(px(47.)).px(px(12.)).flex_shrink_0().border_b_1().border_color(p.line);
+            h().gap(px(5.)).h(px(33.)).px(px(12.)).flex_shrink_0().border_b_1().border_color(p.line);
         if let Some(Data::Image(pic)) = f.data() {
             return self.picture_bar(bar, pic, p, narrow, cx);
         }
@@ -70,11 +70,10 @@ impl Tab {
                         .on_click(cx.listener(|s, _, w, cx| s.edit_current(w, cx))),
                 );
             }
-            bar = bar.child(flex()).child(
-                div()
-                    .w(px(200.))
-                    .child(Input::new(&self.search).prefix(icon("search", 14., p.muted)).cleanable(true)),
-            );
+            bar =
+                bar.child(flex()).child(div().w(px(200.)).child(
+                    compact_input(&self.search, p).prefix(icon("search", 14., p.muted)).cleanable(true),
+                ));
         } else {
             bar = bar
                 .child(chip("show-all", "全部", !f.only_diff, p).on_click(cx.listener(|s, _, _, cx| {
@@ -136,11 +135,10 @@ impl Tab {
                     .on_click(cx.listener(|s, _, w, cx| s.table_options(w, cx))),
                 );
             }
-            bar = bar.child(flex()).child(
-                div()
-                    .w(px(if narrow { 135. } else { 180. }))
-                    .child(Input::new(&self.search).prefix(icon("search", 14., p.muted)).cleanable(true)),
-            );
+            bar =
+                bar.child(flex()).child(div().w(px(if narrow { 135. } else { 180. })).child(
+                    compact_input(&self.search, p).prefix(icon("search", 14., p.muted)).cleanable(true),
+                ));
         }
         if !matches!(self.file.data(), Some(Data::Properties(_))) {
             let save = match self.mode {
@@ -167,7 +165,7 @@ impl Tab {
     }
 
     pub(super) fn file_columns(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut header = h().h(px(35.)).bg(p.subtle).border_b_1().border_color(p.line).flex_shrink_0();
+        let mut header = h().h(px(27.)).bg(p.subtle).border_b_1().border_color(p.line).flex_shrink_0();
         let f = &self.file;
         if matches!(f.data(), Some(Data::Properties(_))) {
             header = header.child(strong("比较项目", 12.5, p.muted).w(px(232.)).pl(px(16.)).flex_shrink_0());
@@ -250,15 +248,14 @@ impl Tab {
         let size = self.shared.settings.borrow().font_size as f32;
         let mut line = h()
             .id(("line", i))
-            .h(px((size + 13.).max(27.)))
+            .h(px(row_height(size)))
             .w_full()
             .bg(if selected { p.active } else { p.panel })
             .when(marked, |b| b.border_l_2().border_color(p.amber))
-            .when(selected, |b| b.border_y_1().border_color(p.accent))
             .hover(move |s| s.bg(if selected { p.active } else { p.subtle }));
         if let Some(Data::Properties(props)) = f.data() {
             line = line.child(
-                cut(props[i].key.clone(), 13., if changed { p.amber } else { p.muted })
+                cut(props[i].key.clone(), size.min(13.), if changed { p.amber } else { p.muted })
                     .pl(px(15.))
                     .w(px(232.))
                     .flex_shrink_0(),
@@ -313,7 +310,9 @@ impl Tab {
                     .justify_end()
                     .border_r_1()
                     .border_color(p.line)
-                    .child(text(value, 12.5, if changed { fg } else { p.faint }).font_family(mono()))
+                    .child(
+                        text(value, size.min(12.5), if changed { fg } else { p.faint }).font_family(mono()),
+                    )
             };
             match f.data() {
                 Some(Data::Text(t)) => {
@@ -345,6 +344,7 @@ impl Tab {
                                 .whitespace_nowrap()
                                 .px(px(10.))
                                 .text_size(px(size))
+                                .line_height(px(row_height(size)))
                                 .font_family(mono())
                                 .text_color(if r.ignored { p.faint } else { p.text })
                                 .child(styled),
@@ -390,7 +390,7 @@ impl Tab {
                                 })
                                 .child(cut(
                                     val.unwrap_or("—").to_owned(),
-                                    size - 1.,
+                                    size,
                                     if ignored {
                                         p.faint
                                     } else if diff {
@@ -417,7 +417,7 @@ impl Tab {
                     cell = cell.child(
                         cut(
                             props[i].values[n].as_deref().unwrap_or("—").to_string(),
-                            size - 1.,
+                            size,
                             if changed { fg } else { p.text },
                         )
                         .px(px(10.)),
@@ -439,7 +439,7 @@ impl Tab {
         };
         let mut bar = h()
             .px(px(12.))
-            .h(px(41.))
+            .h(px(32.))
             .bg(p.subtle)
             .gap(px(6.))
             .flex_shrink_0()

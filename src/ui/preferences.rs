@@ -7,7 +7,6 @@ use bucolic::{
     storage::CacheStats,
     sync::{Backup, BackupRecord, restore_file, restore_group},
 };
-use gpui::component::input::Input;
 use std::time::Instant;
 
 pub(super) struct RemoteForm {
@@ -113,7 +112,7 @@ impl Preferences {
             remote: None,
             workers: field(&config.workers.to_string(), "1–32", w, cx),
             ttl: field(&config.cache_seconds.to_string(), "0 表示不缓存", w, cx),
-            font: field(&config.font_size.to_string(), "12–23", w, cx),
+            font: field(&config.font_size.to_string(), "8–23", w, cx),
             draft: config.clone(),
             backups: vec![],
             restoring: None,
@@ -129,17 +128,17 @@ impl Preferences {
 }
 
 fn panel(p: Palette) -> Div {
-    v().gap(px(13.))
+    v().gap(px(7.))
         .flex_shrink_0()
-        .px(px(21.))
-        .py(px(18.))
-        .rounded(px(10.))
+        .px(px(15.))
+        .py(px(11.))
+        .rounded(px(7.))
         .border_1()
         .border_color(p.line)
         .bg(p.panel)
 }
 fn page(id: &'static str) -> Stateful<Div> {
-    v().id(id).h_full().flex_1().px(px(38.)).py(px(30.)).gap(px(16.)).overflow_y_scroll()
+    v().id(id).h_full().flex_1().px(px(22.)).py(px(16.)).gap(px(10.)).overflow_y_scroll()
 }
 
 impl Shell {
@@ -259,7 +258,7 @@ impl Shell {
     pub(super) fn remotes(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let cfg = self.shared.settings.borrow();
         let mut body = page("remotes").child(
-            h().child(strong("远端连接", 25., p.text)).child(flex()).child(
+            h().child(strong("远端连接", 20., p.text)).child(flex()).child(
                 btn("add-connect", "plus", "添加连接", Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.edit_profile(None, w, cx))),
             ),
@@ -297,27 +296,26 @@ impl Shell {
                         h().id(("protocol", line * 2 + j))
                             .flex_1()
                             .gap(px(13.))
-                            .rounded(px(10.))
+                            .rounded(px(7.))
                             .bg(p.panel)
                             .border_1()
                             .border_color(p.line)
-                            .p(px(17.))
+                            .px(px(11.))
+                            .py(px(9.))
                             .cursor_pointer()
                             .hover(move |s| s.border_color(p.accent))
-                            .child(h().size(px(40.)).justify_center().bg(p.active).rounded(px(10.)).child(
-                                icon(
-                                    match protocol {
-                                        Protocol::Smb => "network",
-                                        Protocol::Sftp | Protocol::Ftp | Protocol::Ftps => "server",
-                                        Protocol::S3 | Protocol::Azure => "database",
-                                        _ => "cloud",
-                                    },
-                                    20.,
-                                    p.accent,
-                                ),
-                            ))
+                            .child(h().size(px(25.)).justify_center().child(icon(
+                                match protocol {
+                                    Protocol::Smb => "network",
+                                    Protocol::Sftp | Protocol::Ftp | Protocol::Ftps => "server",
+                                    Protocol::S3 | Protocol::Azure => "database",
+                                    _ => "cloud",
+                                },
+                                20.,
+                                p.accent,
+                            )))
                             .child(
-                                v().flex_1().gap(px(3.)).child(strong(protocol.name(), 15., p.text)).child(
+                                v().flex_1().gap(px(3.)).child(strong(protocol.name(), 14., p.text)).child(
                                     cut(
                                         if protocol.drive() {
                                             "使用访问令牌连接网盘"
@@ -475,7 +473,7 @@ impl Shell {
                     13.,
                     p.muted,
                 ))
-                .child(Input::new(&f.password).mask_toggle()),
+                .child(compact_input(&f.password, p).mask_toggle()),
         );
         form = form.child(auth);
         if f.protocol == Protocol::Sftp {
@@ -568,7 +566,7 @@ impl Shell {
         cfg.font_size = value(&self.prefs.font, cx).trim().parse().context("字号请填写整数")?;
         ensure!((1..=32).contains(&cfg.workers), "并行数量可设为 1 到 32");
         ensure!(cfg.cache_seconds <= 86400, "缓存时间最长 86400 秒");
-        ensure!((12..=23).contains(&cfg.font_size), "字号可设为 12 到 23");
+        ensure!(Settings::FONT_RANGE.contains(&cfg.font_size), "字号可设为 8 到 23");
         cfg.verify = draft.verify;
         cfg.resume = draft.resume;
         cfg.restore = draft.restore;
@@ -595,9 +593,25 @@ impl Shell {
                 cx.notify();
             }))
         };
-        page("settings-page").child(h().child(strong("设置",25.,p.text)).child(flex()).child(btn("save-settings","check","保存设置",Tone::Primary,p)
-            .on_click(cx.listener(|s,_,_,cx|{if let Err(e)=s.apply_settings(cx){s.message=Some(format!("{e:#}"));}cx.notify();}))))
-            .child(panel(p).child(strong("传输与速度",16.,p.text))
+        let save = btn("save-settings", "check", "保存设置", Tone::Primary, p).on_click(cx.listener(
+            |s, _, _, cx| {
+                if let Err(e) = s.apply_settings(cx) {
+                    s.message = Some(format!("{e:#}"));
+                }
+                cx.notify();
+            },
+        ));
+        let appearance = panel(p).child(strong("外观与启动", 14., p.text)).child(
+            h().gap(px(20.))
+                .child(v().w(px(210.)).child(input("文件列表和正文字号（8–23）", &self.prefs.font, p)))
+                .child(option("restore", "下次启动时恢复上次打开的标签", cfg.restore, |c| {
+                    c.restore = !c.restore
+                })),
+        );
+        page("settings-page")
+            .child(h().child(strong("设置", 20., p.text)).child(flex()).child(save))
+            .child(appearance)
+            .child(panel(p).child(strong("传输与速度",14.,p.text))
                 .child(h().gap(px(20.)).items_start()
                     .child(input("同时处理的文件数（1–32）",&self.prefs.workers,p))
                     .child(input("远端列表保留时间（秒）",&self.prefs.ttl,p)))
@@ -607,13 +621,10 @@ impl Shell {
                 .child(h().gap(px(12.)).child(btn("clear-cache","eraser","清理缓存",Tone::Border,p).on_click(cx.listener(|s,_,_,cx|{
                     s.message=Some(match s.shared.hub.clear_cache().and_then(|_|bucolic::sync::clear_downloads()){Ok(())=>"已清理缓存".into(),Err(e)=>format!("清理失败，{e:#}")});cx.notify();
                 }))).child(text("清除列表、同步记录和未完成的下载，保留原文件和备份。",12.,p.muted))))
-            .child(panel(p).child(strong("文件保护",16.,p.text))
+            .child(panel(p).child(strong("文件保护",14.,p.text))
                 .child(option("backup","覆盖和删除前，将原文件保存在本机备份中",cfg.backup,|c|c.backup = !c.backup))
                 .child(option("verify","传输完成后，再次读取两侧并核对内容",cfg.verify,|c|c.verify = !c.verify))
                 .child(text("备份会占用本机空间。额外核对会增加远端流量和等待时间。",13.,p.muted)))
-            .child(panel(p).child(strong("外观与启动",16.,p.text))
-                .child(option("restore","下次启动时恢复上次打开的标签",cfg.restore,|c|c.restore = !c.restore))
-                .child(h().child(v().w(px(235.)).child(input("文件列表和正文字号（12–23）",&self.prefs.font,p)))))
     }
 
     pub(super) fn load_backups(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -714,7 +725,7 @@ impl Shell {
         let bytes = self.prefs.backups.iter().fold(0u64, |s, r| s.saturating_add(r.stamp.size));
         let mut body = page("backup-list")
             .child(
-                h().child(strong("本地备份", 25., p.text)).child(flex()).child(
+                h().child(strong("本地备份", 20., p.text)).child(flex()).child(
                     btn("refresh-backups", "refresh-cw", "刷新", Tone::Border, p)
                         .on_click(cx.listener(|s, _, w, cx| s.load_backups(w, cx))),
                 ),

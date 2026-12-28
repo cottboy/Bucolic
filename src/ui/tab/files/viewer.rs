@@ -89,7 +89,7 @@ impl Tab {
                 .border_1()
                 .border_color(if selected { p.accent } else { p.line })
                 .child(
-                    h().h(px(34.))
+                    h().h(px(27.))
                         .px(px(14.))
                         .flex_shrink_0()
                         .bg(if selected { p.active } else { p.panel })
@@ -186,7 +186,7 @@ impl Tab {
             })));
         }
         let mut bar =
-            h().h(px(38.)).flex_shrink_0().gap(px(14.)).px(px(12.)).border_t_1().border_color(p.line);
+            h().h(px(30.)).flex_shrink_0().gap(px(14.)).px(px(12.)).border_t_1().border_color(p.line);
         if self.single.is_none() && pic.mode == View::Pair {
             bar = bar.child(check("link-pic", "联动平移", self.file.viewer.linked, p).on_click(cx.listener(
                 |s, _, _, cx| {
