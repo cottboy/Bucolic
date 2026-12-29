@@ -589,17 +589,6 @@ impl Tab {
                 })
                 .child(self.select_input(Side::Right, p, cx));
         }
-        let title = if self.mode == Mode::Transfer {
-            "传输预览"
-        } else if self.mode == Mode::Edit {
-            "打开文件"
-        } else if s.single_side().is_some() {
-            "打开"
-        } else if self.mode == Mode::FolderMerge {
-            "分析合并"
-        } else {
-            "开始比较"
-        };
         let mut root = v()
             .gap(px(3.))
             .bg(p.panel)
@@ -664,15 +653,10 @@ impl Tab {
         } else {
             bar = bar.child(flex());
         }
-        bar = bar
-            .child(
-                btn("reload", "refresh-cw", "强制刷新", Tone::Ghost, p)
-                    .on_click(cx.listener(|s, _, w, cx| s.load(true, w, cx))),
-            )
-            .child(
-                btn("start", "play", title, Tone::On, p)
-                    .on_click(cx.listener(|s, _, w, cx| s.load(false, w, cx))),
-            );
+        bar = bar.child(
+            btn("reload", "refresh-cw", "强制刷新", Tone::Ghost, p)
+                .on_click(cx.listener(|s, _, w, cx| s.load(true, w, cx))),
+        );
         root = root.child(bar).child(paths);
         if self.issues.iter().any(Option::is_some) {
             let mut errors = h().gap(px(16.));
