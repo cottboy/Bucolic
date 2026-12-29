@@ -416,7 +416,6 @@ impl Shell {
                     });
                 }
             }
-            TabEvent::Settings => this.page(Page::Settings, w, cx),
             TabEvent::Refresh => cx.notify(),
         })
         .detach();
@@ -570,7 +569,7 @@ impl Render for Shell {
                     }
                     cx.notify();
                 }))
-                .child(auto.marker(p, cx));
+                .child(auto.marker(p, w, cx));
         }
         root
     }

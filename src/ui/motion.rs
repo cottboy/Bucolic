@@ -50,6 +50,7 @@ impl Surface {
 #[derive(Clone)]
 pub(super) struct AutoScroll {
     origin: Point<Pixels>,
+    pointer: Point<Pixels>,
     surface: Surface,
     view: EntityId,
     last: Option<Instant>,
@@ -59,34 +60,67 @@ impl EventEmitter<AutoScroll> for Tab {}
 impl EventEmitter<AutoScroll> for Shell {}
 
 impl AutoScroll {
-    // 原点附近留出静止区，轻移便于逐行浏览，远移时加速。
-    fn speed(&self, y: Pixels) -> f32 {
-        let dy = f32::from(self.origin.y - y);
-        let d = (dy.abs() - 9.).max(0.);
-        dy.signum() * (d * (3. + d * 0.035)).min(3000.)
+    fn speed(&self) -> f32 {
+        // 只看上下距离。起点附近暂停，拉远后逐渐接近最高速度，避免过早封顶。
+        let dy = f32::from(self.origin.y - self.pointer.y);
+        let distance = (dy.abs() - 6.).max(0.);
+        let speed = distance * (4. + 0.075 * distance);
+        dy.signum() * speed / (1. + speed / 12000.)
     }
 
-    pub fn marker(&self, p: Palette, cx: &Context<Shell>) -> Div {
+    pub fn marker(&self, p: Palette, w: &Window, cx: &Context<Shell>) -> Div {
+        let speed = self.speed();
+        let arrow = match speed {
+            s if s >= 1200. => "chevrons-up",
+            s if s > 0. => "chevron-up",
+            s if s <= -1200. => "chevrons-down",
+            s if s < 0. => "chevron-down",
+            _ => "chevrons-up-down",
+        };
+        // 圆点标记按下位置，箭头跟随指针，在窗口右边缘时放到指针左侧。
+        let size = px(26.);
+        let gap = px(14.);
+        let bounds = w.viewport_size();
+        let left = if self.pointer.x + gap + size > bounds.width {
+            self.pointer.x - gap - size
+        } else {
+            self.pointer.x + gap
+        };
+        let top = (self.pointer.y - size / 2.).clamp(px(0.), bounds.height - size);
         div()
             .absolute()
             .inset_0()
             .occlude()
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
-                if let Some(auto) = &mut s.auto_scroll
-                    && auto.last.is_none()
-                    && auto.speed(e.position.y) != 0.
-                {
+                let Some(auto) = &mut s.auto_scroll else { return };
+                if auto.pointer == e.position {
+                    return;
+                }
+                auto.pointer = e.position;
+                if auto.last.is_none() && auto.speed() != 0. {
                     auto.last = Some(Instant::now());
                     cx.on_next_frame(w, Shell::scroll_frame);
                 }
+                cx.notify();
             }))
             .capture_any_mouse_down(cx.listener(|s, _, _, cx| s.end_scroll(cx)))
             .on_scroll(cx.listener(|s, _, _, cx| s.end_scroll(cx)))
             .child(
+                div()
+                    .absolute()
+                    .left(self.origin.x - px(4.))
+                    .top(self.origin.y - px(4.))
+                    .size(px(8.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(p.panel)
+                    .bg(p.accent),
+            )
+            .child(
                 v().absolute()
-                    .left(self.origin.x - px(15.))
-                    .top(self.origin.y - px(15.))
-                    .size(px(30.))
+                    .left(left)
+                    .top(top)
+                    .size(size)
                     .rounded_full()
                     .items_center()
                     .justify_center()
@@ -94,9 +128,7 @@ impl AutoScroll {
                     .border_color(p.accent)
                     .bg(p.panel)
                     .shadow_sm()
-                    .child(icon("chevron-up", 12., p.accent))
-                    .child(div().size(px(4.)).rounded_full().bg(p.accent))
-                    .child(icon("chevron-down", 12., p.accent)),
+                    .child(icon(arrow, 18., p.accent)),
             )
     }
 }
@@ -116,7 +148,7 @@ impl Shell {
     fn scroll_frame(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(auto) = &mut self.auto_scroll else { return };
         let Some(last) = auto.last.take() else { return };
-        let speed = auto.speed(w.mouse_position().y);
+        let speed = auto.speed();
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f32().min(0.05);
         let y = auto.surface.position(cx);
@@ -207,6 +239,7 @@ impl Smooth {
                         let _ = host.update(cx, |_, cx| {
                             cx.emit(AutoScroll {
                                 origin: event.position,
+                                pointer: event.position,
                                 surface: target.clone(),
                                 view,
                                 last: None,

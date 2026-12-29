@@ -49,7 +49,6 @@ pub(super) enum TabEvent {
     Favorite(Session),
     Written(Arc<bucolic::storage::FileRef>),
     Unreadable(String, String),
-    Settings,
     Refresh,
 }
 
@@ -780,12 +779,6 @@ impl Tab {
                 ))
             })
             .when(self.mode.folder(), |b| b.child(text(self.folders.selection_label(), 12., p.muted)))
-            .child(sep(p))
-            .child(
-                btn("global-settings", "settings", "", Tone::Ghost, p)
-                    .h(px(23.))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Settings))),
-            )
         }
     }
 
