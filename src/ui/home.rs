@@ -138,6 +138,9 @@ impl Shell {
         let settings = self.shared.settings.borrow();
         let favorite = self.page == Page::Favorites;
         let items = if favorite { &settings.favorites } else { &settings.recent };
+        let count = items.len();
+        let (id, label) =
+            if favorite { ("clear-favorites", "清空收藏") } else { ("clear-history", "清空记录") };
         let mut body = v()
             .id("sessions")
             .h_full()
@@ -149,22 +152,34 @@ impl Shell {
             .child(
                 h().child(strong(if favorite { "收藏会话" } else { "最近打开" }, 20., p.text))
                     .child(flex())
-                    .when(!favorite && !items.is_empty(), |b| {
-                        b.child(btn("clear-history", "trash", "清空记录", Tone::Border, p).on_click(
-                            cx.listener(|s, _, w, cx| {
-                                s.confirm(
-                                    "清空最近记录",
-                                    "只会移除历史记录，文件不受影响。确定清空吗？",
-                                    "清空记录",
-                                    w,
-                                    cx,
-                                    |s, _, cx| {
-                                        s.shared.settings.borrow_mut().recent.clear();
-                                        s.save(cx);
-                                    },
-                                );
-                            }),
-                        ))
+                    .when(count > 0, |b| {
+                        b.child(btn(id, "trash", label, Tone::Border, p).on_click(cx.listener(
+                            move |s, _, w, cx| {
+                                let detail = if favorite {
+                                    format!(
+                                        "确定移除全部 {count} 个收藏会话吗？文件和最近打开的记录都会保留。"
+                                    )
+                                } else {
+                                    format!("确定清空全部 {count} 条最近记录吗？文件和收藏都会保留。")
+                                };
+                                s.confirm(label, detail, label, w, cx, move |s, _, cx| {
+                                    let mut cfg = s.shared.config();
+                                    if favorite {
+                                        cfg.favorites.clear();
+                                    } else {
+                                        cfg.recent.clear();
+                                    }
+                                    match cfg.save() {
+                                        Ok(()) => {
+                                            *s.shared.settings.borrow_mut() = cfg;
+                                            s.message = None;
+                                        }
+                                        Err(e) => s.message = Some(format!("{label}失败，{e:#}")),
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        )))
                     }),
             );
         if items.is_empty() {

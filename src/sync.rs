@@ -665,6 +665,18 @@ pub fn backups_dir() -> Result<PathBuf> {
     Ok(app_dir()?.join("backups"))
 }
 
+fn is_backup_directory(path: &std::path::Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(meta.is_dir())
+}
+
 impl Backup {
     pub fn new(enabled: bool) -> Result<Self> {
         let folder = if enabled {
@@ -727,9 +739,10 @@ impl Backup {
         if !dir.try_exists()? {
             return Ok(entries);
         }
+        ensure!(is_backup_directory(&dir)?, "备份目录不能是链接");
         for group in fs::read_dir(dir)? {
             let group = group?;
-            if !group.file_type()?.is_dir() {
+            if !is_backup_directory(&group.path())? {
                 continue;
             }
             for f in fs::read_dir(group.path())? {
@@ -941,6 +954,28 @@ impl Review {
 }
 
 impl BackupRecord {
+    pub fn remove(&self) -> Result<()> {
+        // 只删除本机备份列表里的副本和说明文件，不使用记录中保存的原文件地址。
+        let root = backups_dir()?;
+        let group = self.file.parent().context("备份路径不完整")?;
+        let info = self.file.with_extension("json");
+        ensure!(
+            group.parent() == Some(root.as_path())
+                && group.file_name().is_some()
+                && self.file.extension().is_some_and(|ext| ext == "bak")
+                && is_backup_directory(&root)?
+                && is_backup_directory(group)?
+                && fs::symlink_metadata(&self.file)?.is_file()
+                && fs::symlink_metadata(&info)?.is_file(),
+            "备份位置已改变，请刷新后重试"
+        );
+        fs::remove_file(&self.file)?;
+        fs::remove_file(info)?;
+        // 同一批次可能还有其他备份，只尝试移除空目录。
+        let _ = fs::remove_dir(group);
+        Ok(())
+    }
+
     fn verified(&self, job: &Job) -> Result<File> {
         ensure!(fs::symlink_metadata(&self.file)?.is_file(), "备份文件已被替换");
         let mut file = File::open(&self.file)?;

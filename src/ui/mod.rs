@@ -203,6 +203,11 @@ impl Shell {
         if self.confirm.is_some() {
             return false;
         }
+        if self.prefs.deleting_backups() {
+            self.message = Some("正在删除备份，请稍后再退出".into());
+            cx.notify();
+            return false;
+        }
         if self.prefs.restoring.is_some() || self.tabs.iter().any(|t| t.read(cx).working()) {
             self.message = Some("仍有任务正在运行，请先停止或等它完成".into());
             cx.notify();
@@ -460,8 +465,9 @@ impl Shell {
                 self.editing_favorite = None;
                 self.focus.focus(w, cx);
                 cx.notify();
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
+            // 普通按键交给名称输入框，同时跳过主窗口的快捷键。
             return;
         }
         let ctrl = k.modifiers.control || k.modifiers.platform;

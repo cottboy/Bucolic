@@ -42,6 +42,7 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 <p>拖入一个文件或文件夹即可单独打开。也可以先选左侧或右侧，文本直接可编辑，图片会铺满可用区域。要比较时再补选另一侧。</p>
 <p>按住标签标题左右拖动，松开后调整顺序。点击右上角<strong>新建</strong>返回新建会话页，原来打开的标签会保留。</p>
 <p>也可以把两个文件或两个文件夹一起拖到首页。点击星形按钮保存常用组合，在“收藏会话”里可以改名。选中差异后，<strong>向右</strong>用左侧内容更新右侧，<strong>向左</strong>则反过来。</p>
+<p>收藏名称可以使用数字，开头的 0 也会保留。点<strong>清空收藏</strong>并确认后，所有收藏都会移除，文件和最近打开的记录会保留。</p>
 <p class="note">只想把一份小文件送到有几千个文件的网盘目录？直接用<a href="#quick">快速传文件</a>，不用先比较整个目录。</p>
 </header>
 <section id="quick"><h2>只传一个文件</h2>
@@ -53,6 +54,7 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 </section>
 <section id="connect"><h2>连接网盘或服务器</h2>
 <p>在<strong>远端连接</strong>中添加连接，取一个容易分辨的名字，按服务商提供的地址和账号填写。先测试，再保存。以后可以点地址栏旁的云朵，也可以输入 <code>@连接名/子目录</code>。</p>
+<p>点<strong>清空连接</strong>并确认后，会移除所有连接和保存的密码，远端文件不受影响。要继续使用相关收藏，请重新添加同名连接。</p>
 <table><thead><tr><th>类型</th><th>需要填写的内容</th></tr></thead><tbody>
 <tr><td>WebDAV</td><td>填写服务商提供的完整地址，例如 <code>https://cloud.example.com/dav/</code>。普通网盘的登录网页通常不能使用。</td></tr>
 <tr><td>FTP 或 FTPS</td><td>主机地址、端口和账号。优先选择 FTPS。普通 FTP 可能明文发送密码。FTPS 使用显式加密。</td></tr>
@@ -98,6 +100,7 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 <p>备份默认关闭。可在<strong>设置 → 文件保护</strong>中开启，保存设置后，覆盖或删除前会将旧文件备份到本机。云端旧文件需要完整下载，会占用流量和本机空间。点击右上角“新建”，再打开<strong>本地备份</strong>，按时间和路径找到需要的版本。</p>
 <ul><li><strong>恢复到…</strong> 可为单个文件选择新的位置和名称。</li><li><strong>恢复整批…</strong> 会在所选位置创建新文件夹，把同一次操作的备份按相对路径放回去。多个来源会分开放置。</li></ul>
 <p>恢复前先核对备份内容。自动备份占用本机空间，不包含本来就不存在的新文件，也不会自动撤销整次同步。备份很重要时，请另存一份到其他设备。</p>
+<p>点<strong>清空备份</strong>可查看待删除的份数和大小。确认后会永久删除列表所有页里的本地备份，原文件不受影响。此操作无法撤销。</p>
 </section>
 <section id="text"><h2>文字比较与合并</h2>
 <p>两侧都已打开文件时，点击更多操作中的<strong>整份文件复制到左侧</strong>或<strong>整份文件复制到右侧</strong>。先保存编辑中的修改，再确认覆盖。复制会保留目标文件名，用来源文件的全部内容替换目标。</p>

@@ -100,6 +100,13 @@ impl RemoteForm {
     }
 }
 
+#[derive(PartialEq)]
+enum BackupState {
+    Ready,
+    Loading,
+    Deleting,
+}
+
 pub(super) struct Preferences {
     pub remote: Option<RemoteForm>,
     workers: Field,
@@ -107,6 +114,7 @@ pub(super) struct Preferences {
     font: Field,
     draft: Settings,
     backups: Vec<BackupRecord>,
+    backup_state: BackupState,
     pub(super) restoring: Option<bucolic::job::Job>,
     page: usize,
 }
@@ -120,9 +128,13 @@ impl Preferences {
             font: field(&config.font_size.to_string(), "8–23", w, cx),
             draft: config.clone(),
             backups: vec![],
+            backup_state: BackupState::Ready,
             restoring: None,
             page: 0,
         }
+    }
+    pub(super) fn deleting_backups(&self) -> bool {
+        self.backup_state == BackupState::Deleting
     }
     pub fn refresh(&mut self, config: &Settings, w: &mut Window, cx: &mut App) {
         self.draft = config.clone();
@@ -254,10 +266,43 @@ impl Shell {
         .detach();
     }
 
+    fn remove_profiles(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let mut cfg = self.shared.config();
+        if let Some(i) = index {
+            cfg.profiles.remove(i);
+        } else {
+            cfg.profiles.clear();
+        }
+        match cfg.save() {
+            Ok(()) => {
+                *self.shared.settings.borrow_mut() = cfg;
+                self.prefs.draft.profiles.clear();
+                self.shared.hub.disconnect();
+                self.message = None;
+            }
+            Err(e) => self.message = Some(format!("未能移除连接，{e:#}")),
+        }
+        cx.notify();
+    }
+
     pub(super) fn remotes(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let cfg = self.shared.settings.borrow();
+        let count = cfg.profiles.len();
+        let mut header = h().gap(px(8.)).child(strong("远端连接", 20., p.text)).child(flex());
+        if count > 0 {
+            header = header.child(btn("clear-remotes", "trash", "清空连接", Tone::Border, p).on_click(
+                cx.listener(move |s, _, w, cx| {
+                    let detail = format!(
+                        "确定移除全部 {count} 个连接和保存的密码吗？远端文件会保留。相关收藏需要重新添加同名连接才能使用。"
+                    );
+                    s.confirm("清空远端连接", detail, "清空连接", w, cx, |s, _, cx| {
+                        s.remove_profiles(None, cx)
+                    });
+                }),
+            ));
+        }
         let mut body = page("remotes").child(
-            h().child(strong("远端连接", 20., p.text)).child(flex()).child(
+            header.child(
                 btn("add-connect", "plus", "添加连接", Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.edit_profile(None, w, cx))),
             ),
@@ -369,17 +414,7 @@ impl Shell {
                                     "移除连接",
                                     w,
                                     cx,
-                                    move |s, _, cx| {
-                                        let mut cfg = s.shared.config();
-                                        cfg.profiles.remove(i);
-                                        if let Err(e) = cfg.save() {
-                                            s.message = Some(format!("未能移除连接，{e:#}"));
-                                        } else {
-                                            *s.shared.settings.borrow_mut() = cfg;
-                                            s.shared.hub.disconnect();
-                                        }
-                                        cx.notify();
-                                    },
+                                    move |s, _, cx| s.remove_profiles(Some(i), cx),
                                 );
                             },
                         )))
@@ -655,12 +690,46 @@ impl Shell {
 
     pub(super) fn load_backups(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.prefs.page = 0;
+        self.update_backups(Vec::new(), w, cx);
+    }
+
+    fn update_backups(&mut self, remove: Vec<BackupRecord>, w: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.backup_state != BackupState::Ready {
+            return;
+        }
+        self.prefs.backup_state =
+            if remove.is_empty() { BackupState::Loading } else { BackupState::Deleting };
+        self.message = None;
+        cx.notify();
         cx.spawn_in(w, async move |this, cx| {
-            let list = cx.background_spawn(async { Backup::list() }).await;
+            let (list, failures, first_error) = cx
+                .background_spawn(async move {
+                    let mut failures = 0;
+                    let mut first_error = None;
+                    // 仅处理确认时的列表，之后新生成的备份会保留。
+                    for record in remove {
+                        if let Err(error) = record.remove() {
+                            failures += 1;
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                    (Backup::list(), failures, first_error)
+                })
+                .await;
             let _ = this.update(cx, |s, cx| {
+                s.prefs.backup_state = BackupState::Ready;
                 match list {
-                    Ok(list) => s.prefs.backups = list,
-                    Err(e) => s.message = Some(format!("读取备份失败，{e:#}")),
+                    Ok(list) => {
+                        s.prefs.backups = list;
+                        s.prefs.page = s.prefs.page.min(s.prefs.backups.len().saturating_sub(1) / 50);
+                        if let Some(error) = first_error {
+                            s.message = Some(format!("有 {failures} 份备份未能完整删除，{error:#}"));
+                        }
+                    }
+                    Err(e) => {
+                        s.prefs.backups.clear();
+                        s.message = Some(format!("读取备份失败，请刷新重试，{e:#}"));
+                    }
                 }
                 cx.notify();
             });
@@ -677,7 +746,7 @@ impl Shell {
             w,
             cx,
             move |s, dest, w, cx| {
-                if s.prefs.restoring.is_some() {
+                if s.prefs.restoring.is_some() || s.prefs.deleting_backups() {
                     return;
                 }
                 let job = Progress::new();
@@ -718,7 +787,7 @@ impl Shell {
     ) {
         let config = self.shared.config();
         let hub = self.shared.hub.clone();
-        if self.prefs.restoring.is_some() {
+        if self.prefs.restoring.is_some() || self.prefs.deleting_backups() {
             return;
         }
         let job = Progress::new();
@@ -748,10 +817,30 @@ impl Shell {
     pub(super) fn backups(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let n = self.prefs.backups.len();
         let from = self.prefs.page * 50;
+        let mut header = h().gap(px(8.)).child(strong("本地备份", 20., p.text)).child(flex());
+        if self.prefs.backup_state != BackupState::Ready {
+            let status =
+                if self.prefs.deleting_backups() { "正在删除备份…" } else { "正在读取备份…" };
+            return page("backup-list").child(header).child(text(status, 13., p.muted));
+        }
         let bytes = self.prefs.backups.iter().fold(0u64, |s, r| s.saturating_add(r.stamp.size));
+        if n > 0 && self.prefs.restoring.is_none() {
+            header = header.child(btn("clear-backups", "trash", "清空备份", Tone::Border, p).on_click(
+                cx.listener(move |s, _, w, cx| {
+                    let detail = format!(
+                        "将永久删除列表中全部 {n} 份本地备份，共 {}，包括其他页的备份。原文件不受影响。此操作无法撤销，确定清空吗？",
+                        format_size(bytes)
+                    );
+                    s.confirm("清空本地备份", detail, "清空备份", w, cx, |s, w, cx| {
+                        let records = std::mem::take(&mut s.prefs.backups);
+                        s.update_backups(records, w, cx);
+                    });
+                }),
+            ));
+        }
         let mut body = page("backup-list")
             .child(
-                h().child(strong("本地备份", 20., p.text)).child(flex()).child(
+                header.child(
                     btn("refresh-backups", "refresh-cw", "刷新", Tone::Border, p)
                         .on_click(cx.listener(|s, _, w, cx| s.load_backups(w, cx))),
                 ),
@@ -805,7 +894,7 @@ impl Shell {
         for (i, r) in self.prefs.backups.iter().enumerate().skip(from).take(50) {
             let record = r.clone();
             let item = r.clone();
-            let path = r.file.clone();
+            let to_delete = r.clone();
             body = body.child(
                 panel(p).child(
                     h().gap(px(14.))
@@ -828,28 +917,14 @@ impl Shell {
                         )
                         .child(btn(("delete-backup", i), "trash", "", Tone::Ghost, p).on_click(cx.listener(
                             move |s, _, w, cx| {
-                                let path = path.clone();
+                                let record = to_delete.clone();
                                 s.confirm(
                                     "移除这个备份",
                                     "只删除此备份副本，不能撤销。确定删除吗？",
                                     "删除备份",
                                     w,
                                     cx,
-                                    move |s, _, cx| {
-                                        match std::fs::remove_file(&path)
-                                            .and_then(|_| std::fs::remove_file(path.with_extension("json")))
-                                        {
-                                            Ok(()) => {
-                                                s.prefs.backups.retain(|r| r.file != path);
-                                                s.prefs.page = s
-                                                    .prefs
-                                                    .page
-                                                    .min(s.prefs.backups.len().saturating_sub(1) / 50);
-                                            }
-                                            Err(e) => s.message = Some(format!("删除备份失败，{e}")),
-                                        }
-                                        cx.notify();
-                                    },
+                                    move |s, w, cx| s.update_backups(vec![record], w, cx),
                                 );
                             },
                         ))),
