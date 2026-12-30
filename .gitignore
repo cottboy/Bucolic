@@ -1,7 +1,38 @@
+# 编译和打包产物。保留 Cargo.lock，确保每次打包使用相同的组件版本。
 /target/
 /dist/
+*.pdb
+*.wixpdb
+**/*.rs.bk
+
+# 本地测试、开发工具和日志
 /tests/
 /.bucolic-dev/
-*.pdb
 *.log
+
+# 打包工具的本地环境和缓存
+.venv/
 __pycache__/
+*.pyc
+*.pyo
+
+# 本机配置和登录凭据，允许提交不含真实信息的示例
+.env
+.env.*
+!.env.example
+/.cargo/credentials.toml
+
+# 编辑器设置和临时文件
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 系统自动生成的文件
+Thumbs.db
+[Dd]esktop.ini
+.DS_Store
+._*
+.directory
