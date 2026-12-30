@@ -38,17 +38,20 @@ fn directory(key: &str) -> String {
     if key.is_empty() { String::new() } else { format!("{key}/") }
 }
 
+pub(super) fn runtime() -> &'static Runtime {
+    IO.get_or_init(|| {
+        Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_stack_size(8 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .expect("无法创建网络线程")
+    })
+}
+
 impl Cloud {
     pub fn new(p: &Profile) -> Result<Self> {
-        let runtime = IO.get_or_init(|| {
-            Builder::new_multi_thread()
-                .worker_threads(4)
-                .thread_stack_size(8 * 1024 * 1024)
-                .enable_all()
-                .build()
-                .expect("无法创建网络线程")
-        });
-        let _guard = runtime.enter();
+        let _guard = runtime().enter();
         let op = match p.protocol {
             Protocol::Sftp => {
                 let u = url::Url::parse(&p.address)?;

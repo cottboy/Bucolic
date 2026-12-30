@@ -4,3 +4,4 @@
 /.bucolic-dev/
 *.pdb
 *.log
+__pycache__/

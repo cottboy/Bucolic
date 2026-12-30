@@ -5,9 +5,16 @@ mod dav;
 mod ftps;
 mod guard;
 pub(crate) use guard::Reservation;
+#[cfg(not(windows))]
+#[path = "portable/unix.rs"]
+mod devices;
 mod local;
+#[cfg(not(windows))]
+pub use devices::device_list;
 #[cfg(windows)]
 mod portable;
+#[cfg(not(windows))]
+mod smb;
 #[cfg(windows)]
 pub use portable::{save_location, shell_location};
 
@@ -30,7 +37,7 @@ use std::{
 
 pub const DEVICE_ROOT: &str = "mtp://";
 
-fn device_key(location: &str) -> Result<String> {
+pub fn device_key(location: &str) -> Result<String> {
     let raw = location.strip_prefix(DEVICE_ROOT).context("设备地址应以 mtp:// 开头")?.trim_end_matches('/');
     if raw.is_empty() {
         return Ok(String::new());
@@ -47,9 +54,12 @@ fn device_key(location: &str) -> Result<String> {
     Ok(path)
 }
 
-fn device_address(path: &str) -> String {
-    let escaped = path.replace('%', "%25").replace('#', "%23").replace(' ', "%20").replace('@', "%40");
-    format!("{DEVICE_ROOT}{escaped}")
+fn escape_device_path(path: &str) -> String {
+    path.replace('%', "%25").replace('#', "%23").replace('?', "%3F").replace(' ', "%20").replace('@', "%40")
+}
+
+pub fn device_address(path: &str) -> String {
+    format!("{DEVICE_ROOT}{}", escape_device_path(path))
 }
 
 pub(crate) fn file_url(input: &str) -> Result<PathBuf> {
@@ -110,6 +120,9 @@ trait Backend: Send + Sync {
     fn virtual_dirs(&self) -> bool {
         false
     }
+    fn case_sensitive(&self) -> bool {
+        true
+    }
 }
 
 pub(crate) fn check_expected(expected: Option<&Stamp>, actual: Option<&Stamp>) -> Result<()> {
@@ -167,26 +180,27 @@ impl Hub {
             return self.folder(path.to_str().context("磁盘路径无法识别")?, settings);
         }
         if location.starts_with(DEVICE_ROOT) {
-            #[cfg(not(windows))]
-            bail!("请先在系统中打开设备，再选择已挂载的目录");
+            let path = device_key(location)?;
+            ensure!(!path.is_empty(), "请选择设备里的目录");
             #[cfg(windows)]
-            {
-                let prefix = device_key(location)?;
-                ensure!(!prefix.is_empty(), "请在“此电脑”中选择设备里的目录");
-                let (backend, id) = portable::Portable::new(&prefix)?;
-                return Ok(Store {
-                    backend: Arc::new(backend),
-                    location: device_address(&prefix),
-                    identity: PathBuf::from(&id).join(&prefix),
-                    id,
-                    prefix,
-                    local_root: None,
-                    remote: true,
-                    cache: self.cache.clone(),
-                    ttl: Duration::ZERO,
-                    disk: false,
-                });
-            }
+            let (backend, id, prefix) = {
+                let (backend, id) = portable::Portable::new(&path)?;
+                (Arc::new(backend), id, path.clone())
+            };
+            #[cfg(not(windows))]
+            let (backend, id, prefix) = devices::open(self, &path)?;
+            return Ok(Store {
+                backend,
+                location: device_address(&path),
+                identity: PathBuf::from(&id).join(&prefix),
+                id,
+                prefix,
+                local_root: None,
+                remote: true,
+                cache: self.cache.clone(),
+                ttl: Duration::ZERO,
+                disk: false,
+            });
         }
         if let Some(raw) = location.strip_prefix('@') {
             let (name, prefix) = raw.split_once('/').unwrap_or((raw, ""));
@@ -197,7 +211,11 @@ impl Hub {
                 .with_context(|| format!("找不到连接「{name}」，请先在远端连接中添加"))?;
             return self.connect(profile, prefix.trim_end_matches('/'), settings);
         }
-        if location.contains("://") {
+        #[cfg(not(windows))]
+        if location.starts_with(r"\\") {
+            return self.folder(&smb::address(location)?, settings);
+        }
+        if location.contains("://") && !Path::new(location).is_absolute() {
             let u = url::Url::parse(location).context("请检查远端地址")?;
             let protocol = match u.scheme() {
                 "http" | "https" => Protocol::WebDav,
@@ -263,14 +281,25 @@ impl Hub {
         }
         let id = profile.id();
         let key = digest(format!("{id}\0{}\0{}", profile.trust_first, profile.password()));
+        #[cfg(windows)]
         let smb = if profile.protocol == Protocol::Smb {
             Some(fs::canonicalize(local::smb_root(profile)?)?)
         } else {
             None
         };
+        #[cfg(windows)]
         let local_root = smb.as_ref().map(|root| root.join(prefix));
-        let identity = if smb.is_some() {
-            PathBuf::from(&id).join(prefix)
+        #[cfg(not(windows))]
+        let local_root = None;
+        let identity = if profile.protocol == Protocol::Smb {
+            #[cfg(windows)]
+            {
+                PathBuf::from(&id).join(prefix)
+            }
+            #[cfg(not(windows))]
+            {
+                smb::identity(&profile.address)?.join(prefix)
+            }
         } else {
             let url = url::Url::parse(&profile.address)?;
             let endpoint = format!(
@@ -294,7 +323,10 @@ impl Hub {
             let created: Arc<dyn Backend> = match profile.protocol {
                 Protocol::WebDav => Arc::new(dav::Dav::new(profile)?),
                 Protocol::Ftps => Arc::new(ftps::Ftps::new(profile)?),
+                #[cfg(windows)]
                 Protocol::Smb => Arc::new(local::Local::new(smb.as_ref().context("共享目录为空")?)?),
+                #[cfg(not(windows))]
+                Protocol::Smb => Arc::new(smb::Smb::connect(profile)?),
                 Protocol::S3 | Protocol::Sftp => Arc::new(cloud::Cloud::new(profile)?),
             };
             self.connections.lock().unwrap().entry(key).or_insert(created).clone()
@@ -319,6 +351,10 @@ impl Hub {
         if input.starts_with("file://") {
             let path = file_url(input)?;
             return self.file(path.to_str().context("磁盘路径无法识别")?, settings);
+        }
+        #[cfg(not(windows))]
+        if input.starts_with(r"\\") {
+            return self.file(&smb::address(input)?, settings);
         }
         if input.starts_with(DEVICE_ROOT) {
             let path = device_key(input)?;
@@ -373,6 +409,9 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn case_sensitive(&self) -> bool {
+        !self.location.starts_with(DEVICE_ROOT) && self.backend.case_sensitive()
+    }
     pub(crate) fn staged(&self) -> Option<Self> {
         self.backend.staged().map(|backend| Self { backend, ..self.clone() })
     }
@@ -399,7 +438,7 @@ impl Store {
 
     pub fn path(&self, key: &str) -> String {
         if self.location.starts_with(DEVICE_ROOT) {
-            device_address(&combine(&self.prefix, key))
+            combine(&self.location, &escape_device_path(key))
         } else if self.location.contains("://")
             && let Ok(mut url) = url::Url::parse(&self.location)
         {
@@ -422,22 +461,9 @@ impl Store {
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
-        match (&self.local_root, &other.local_root) {
-            (Some(a), Some(b)) => {
-                let norm = |p: &Path| {
-                    #[cfg(windows)]
-                    {
-                        PathBuf::from(p.to_string_lossy().to_lowercase())
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        p.to_owned()
-                    }
-                };
-                norm(a).starts_with(norm(b)) || norm(b).starts_with(norm(a))
-            }
-            _ => self.identity.starts_with(&other.identity) || other.identity.starts_with(&self.identity),
-        }
+        let a = self.identity_path("");
+        let b = other.identity_path("");
+        a.starts_with(&b) || b.starts_with(&a)
     }
 
     pub fn list(&self, dir: &str, refresh: bool, stats: &CacheStats) -> Result<Arc<Listing>> {
@@ -635,17 +661,7 @@ impl FileRef {
     }
 
     pub fn same_as(&self, other: &Self) -> bool {
-        match (&self.store.local_root, &other.store.local_root) {
-            (Some(a), Some(b)) => {
-                let (x, y) = (a.join(&self.key), b.join(&other.key));
-                if cfg!(windows) {
-                    x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase()
-                } else {
-                    x == y
-                }
-            }
-            _ => self.store.identity.join(&self.key) == other.store.identity.join(&other.key),
-        }
+        self.store.identity_path(&self.key) == other.store.identity_path(&other.key)
     }
     pub fn stat(&self) -> Result<Option<Stamp>> {
         self.store.stat(&self.key)

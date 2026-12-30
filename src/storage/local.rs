@@ -1,9 +1,6 @@
 use super::{Backend, Listing, Reader, check_expected};
-use crate::{
-    config::Profile,
-    model::{Kind, Stamp, millis, validate_key},
-};
-use anyhow::{Context, Result, bail, ensure};
+use crate::model::{Kind, Stamp, millis};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, Metadata},
     io::{self, ErrorKind, Write},
@@ -13,6 +10,7 @@ use std::{
 
 pub struct Local {
     root: PathBuf,
+    case_sensitive: bool,
 }
 
 fn stamp(meta: Metadata) -> Stamp {
@@ -46,7 +44,23 @@ impl Local {
     pub fn new(root: &Path) -> Result<Self> {
         let root = fs::canonicalize(root)?;
         ensure!(root.is_dir(), "该位置不是文件夹");
-        Ok(Self { root })
+        // 在后台打开目录时只查询一次磁盘规则，写入预览和占用检查使用同一结果。
+        #[cfg(target_os = "macos")]
+        let case_sensitive = {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            let path = CString::new(root.as_os_str().as_bytes())?;
+            // 此处路径为以零结尾的有效字符串，在系统调用返回前保持存活。
+            unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) > 0 }
+        };
+        #[cfg(target_os = "linux")]
+        let case_sensitive = {
+            // FAT、exFAT、NTFS 和 SMB 默认按不区分大小写的规则保护写入目标。
+            let kind = rustix::fs::statfs(&root)?.f_type as u32;
+            !matches!(kind, 0x4d44 | 0x2011_bab0 | 0x5346_544e | 0xff53_4d42 | 0xfe53_4d42)
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let case_sensitive = !cfg!(windows);
+        Ok(Self { root, case_sensitive })
     }
 
     fn path(&self, key: &str) -> Result<PathBuf> {
@@ -67,9 +81,32 @@ impl Local {
         }
         Ok(self.root.join(key))
     }
+
+    fn open_file(&self, key: &str) -> Result<File> {
+        let path = self.path(key)?;
+        ensure!(stamp(fs::symlink_metadata(&path)?).file(), "不能读取链接或目录");
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        ensure!(stamp(file.metadata()?).file(), "文件类型发生了变化，已停止读取");
+        Ok(file)
+    }
 }
 
 impl Backend for Local {
+    fn case_sensitive(&self) -> bool {
+        self.case_sensitive
+    }
     fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
         let path = self.path(key)?;
         ensure!(stamp(fs::symlink_metadata(&path)?).is_dir(), "已跳过目录链接");
@@ -114,24 +151,13 @@ impl Backend for Local {
     }
 
     fn read(&self, key: &str) -> Result<Reader> {
-        let path = self.path(key)?;
-        ensure!(stamp(fs::symlink_metadata(&path)?).file(), "不能读取链接或目录");
-        let mut options = File::options();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0);
-        }
-        let file = options.open(&path)?;
-        ensure!(stamp(file.metadata()?).file(), "文件类型发生了变化，已停止读取");
-        Ok(Box::new(file))
+        Ok(Box::new(self.open_file(key)?))
     }
 
     fn read_from(&self, key: &str, offset: u64, expected: &Stamp) -> Result<(Reader, u64)> {
         use std::io::{Seek, SeekFrom};
         check_expected(Some(expected), self.stat(key)?.as_ref())?;
-        let mut file = File::open(self.path(key)?)?;
+        let mut file = self.open_file(key)?;
         file.seek(SeekFrom::Start(offset))?;
         Ok((Box::new(file), offset))
     }
@@ -149,8 +175,14 @@ impl Backend for Local {
             f.as_file().set_modified(timestamp.into())?;
         }
         if let Some(_old) = expected {
-            let permissions = fs::metadata(&dest)?.permissions();
+            let permissions = fs::symlink_metadata(&dest)?.permissions();
             ensure!(!permissions.readonly(), "文件为只读，不能覆盖");
+            #[cfg(unix)]
+            let permissions = {
+                use std::os::unix::fs::PermissionsExt;
+                // 只延续普通读写和执行权限，新内容不能继承特殊身份权限。
+                fs::Permissions::from_mode(permissions.mode() & 0o777)
+            };
             f.as_file().set_permissions(permissions)?;
         }
         f.as_file().sync_all()?;
@@ -183,8 +215,16 @@ impl Backend for Local {
         Ok(())
     }
 
-    fn rename(&self, key: &str, dest: &str, _: &Stamp) -> Result<()> {
-        fs::rename(self.path(key)?, self.path(dest)?)?;
+    fn rename(&self, key: &str, dest: &str, old: &Stamp) -> Result<()> {
+        check_expected(Some(old), self.stat(key)?.as_ref())?;
+        let (from, to) = (self.path(key)?, self.path(dest)?);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        fs::rename(from, to)?;
         Ok(())
     }
 }
@@ -212,7 +252,8 @@ pub fn is_network(_: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub fn smb_root(profile: &Profile) -> Result<PathBuf> {
+pub fn smb_root(profile: &crate::config::Profile) -> Result<PathBuf> {
+    use crate::model::validate_key;
     use windows::{
         Win32::NetworkManagement::WNet::*,
         core::{PCWSTR, PWSTR},
@@ -264,13 +305,8 @@ pub fn smb_root(profile: &Profile) -> Result<PathBuf> {
     for part in pieces {
         root.push(part);
         if !stamp(fs::symlink_metadata(&root)?).is_dir() {
-            bail!("共享路径内含有链接或文件");
+            anyhow::bail!("共享路径内含有链接或文件");
         }
     }
     Ok(root)
-}
-
-#[cfg(not(windows))]
-pub fn smb_root(_: &Profile) -> Result<PathBuf> {
-    bail!("请先挂载 SMB 共享，然后选择挂载目录")
 }

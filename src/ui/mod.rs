@@ -192,6 +192,8 @@ impl Shell {
             })
             .detach();
         }
+        #[cfg(target_os = "linux")]
+        window.request_decorations(WindowDecorations::Client);
         let restore = if start.is_none() && config.restore { config.workspace.clone() } else { vec![] };
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -608,6 +610,19 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keys))
             .on_drop(cx.listener(Self::dropped));
+        #[cfg(not(windows))]
+        {
+            let weak = cx.weak_entity();
+            let title = gpui::component::TitleBar::new()
+                .bg(p.side)
+                .child(strong("Bucolic", 13., p.text))
+                .on_close_window(move |_, w, cx| {
+                    if weak.update(cx, |s, cx| s.can_quit(w, cx)).unwrap_or(true) {
+                        w.remove_window();
+                    }
+                });
+            root = root.child(title);
+        }
         if !self.tabs.is_empty() {
             root = root.child(self.tabs_bar(p, cx));
         }

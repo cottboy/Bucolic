@@ -37,7 +37,7 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 <article>
 <header id="first"><small>BUCOLIC · 使用说明</small>
 <h1>先看差异，再决定怎么改</h1>
-<p>解压后双击 <code>Bucolic.exe</code>。从首页选择比较方式，或把文件、文件夹拖进窗口。</p>
+<p>Windows 解压后双击 <code>Bucolic.exe</code>，也可用 MSI 安装。macOS 把 <code>Bucolic.app</code> 拖到“应用程序”。Linux 解压后运行 <code>./Bucolic</code>。从首页选择比较方式，或把文件、文件夹拖进窗口。</p>
 <div class="diagram"><div>左侧<span>例如电脑里的工作文件</span></div><b>⇄</b><div>右侧<span>例如网盘里的备份</span></div></div>
 <p>拖入一个文件或文件夹即可单独打开。也可以先选左侧或右侧，文本直接可编辑，图片会铺满可用区域。要比较时再补选另一侧。</p>
 <p>按住标签标题左右拖动，松开后调整顺序。点击右上角<strong>新建</strong>返回新建会话页，原来打开的标签会保留。</p>
@@ -54,11 +54,11 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 </section>
 <section id="devices"><h2>手机和磁盘</h2>
 <ol><li>用能传数据的线连接手机并解锁。安卓和原生鸿蒙请选择<strong>传输文件</strong>并允许访问。iPhone 请点<strong>信任</strong>，通常能看到手机本地的照片和视频。</li>
-<li>比较文件夹时点<strong>选择文件夹</strong>，比较单个文件时点<strong>打开文件</strong>。在系统窗口的<strong>此电脑</strong>中打开手机，进入存储空间，再选所需的文件夹或文件。也可在地址栏输入 <code>mtp://</code> 后按回车，从“此电脑”选择。</li>
-<li>在<strong>快速传文件</strong>中，左侧选文件，右侧选目标目录。两侧均可从“此电脑”选择已连接的设备。设备允许写入时，可以把电脑里的文件复制过去，也可以保存修改。设备仅开放读取时仍可浏览和复制出来。</li></ol>
+<li>电脑里已能看到手机文件夹时，直接点<strong>选择文件夹</strong>或<strong>打开文件</strong>。也可在地址栏输入 <code>mtp://</code> 后按回车。Windows 从“此电脑”选择，macOS 和 Linux 从列表选择设备，再进入需要的文件夹。换电脑后请重新选择。</li>
+<li>在<strong>快速传文件</strong>中，左侧选文件，右侧选目标目录。两侧均可使用设备地址。设备允许写入时，可以把电脑里的文件复制过去，也可以保存修改。设备仅开放读取时仍可浏览和复制出来。</li></ol>
 <p>打开大文件夹时，可以切换到其他标签继续工作。软件会显示已查询的项目数，查找上级目录时也会计入。点<strong>停止</strong>可以退出本次读取。写入时，进度条显示已经处理的数据量，请等软件确认写入结果再拔线。</p>
-<p class="note">只能看到手机允许 Windows 读取的部分。没有看到设备或目录时，请保持手机解锁，检查手机授权，再重新打开选择窗口。手机仅充电、应用私有目录、仅在云端的原件或需要厂商专用软件的内容可能无法读取。</p>
-<p>硬盘、U 盘、移动硬盘、存储卡和已挂载的磁盘，请直接点<strong>选择文件夹</strong>或<strong>打开文件</strong>。地址栏也可以输入 <code>D:\照片</code> 或 <code>file:///D:/照片</code>。NTFS、FAT32、exFAT 等磁盘由 Windows 读取。请先解锁加密磁盘，确认电脑可以正常打开其中的文件。</p>
+<p class="note">只能看到手机允许共享的部分。安卓和鸿蒙设备需要支持标准文件传输。苹果设备要先通过系统配对，Linux 还需要安装并运行 <code>usbmuxd</code>。应用私有目录、仅在云端的原件或需要厂商专用软件的内容可能无法读取。设备被其他程序占用时，可直接选择系统已打开的设备目录。macOS 和 Linux 向设备传输大文件时请预留本机临时空间。</p>
+<p>硬盘、U 盘、移动硬盘、存储卡和已挂载的磁盘，请直接点<strong>选择文件夹</strong>或<strong>打开文件</strong>。地址栏也可以输入 <code>file:///D:/照片</code>、<code>file:///Volumes/资料</code> 或 <code>file:///mnt/资料</code>。NTFS、FAT32、exFAT、APFS、ext4 等磁盘由电脑系统负责读取。请先解锁加密磁盘，确认电脑可以正常打开其中的文件。</p>
 </section>
 <section id="connect"><h2>连接网盘或服务器</h2>
 <p>在<strong>远端连接</strong>中添加连接，取一个容易分辨的名字，按服务商提供的地址和账号填写。先测试，再保存。以后可以点地址栏旁的云朵，也可以输入 <code>@连接名/子目录</code>。</p>
@@ -68,7 +68,7 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 <tr><td>FTPS</td><td>例如 <code>ftps://files.example.com:21/目录</code>。先加密并验证证书，再登录。加密失败时会停止连接。</td></tr>
 <tr><td>SFTP</td><td>例如 <code>sftp://files.example.com:22/data</code>。密码和密钥文件选一种。首次信任主机前，请向管理者核实服务器身份。若已记录的主机信息发生变化，先联系管理者。</td></tr>
 <tr><td>S3</td><td>服务地址、存储桶、区域、访问密钥和密钥密码。使用服务商发给你的地址，不要在地址里重复填桶名。空文件夹可能要写入文件才能显示。</td></tr>
-<tr><td>SMB</td><td>可以直接把 <code>\\服务器\共享名\目录</code> 填进左右地址栏。要单独指定账号时，再添加 SMB 连接。</td></tr>
+<tr><td>SMB</td><td>可把 <code>smb://服务器/共享名/目录</code> 或 <code>\\服务器\共享名\目录</code> 填进左右地址栏。需要账号时请添加 SMB 连接。</td></tr>
 </tbody></table>
 <p>WebDAV 和 S3 请优先填写以 <code>https://</code> 开头的地址，避免明文传输。</p>
 <p class="warning">不要把密码放进地址里。勾选记住后，Bucolic 将密码或密钥密码明文保存在本机的 <code>settings.json</code>。能读取这个文件的人也能看到密码。取消勾选并保存连接会从设置文件中移除密码，本次运行仍能使用。不要把个人配置或密钥文件分享给别人。</p>
@@ -132,8 +132,8 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 <p class="warning">文字区按 UTF-8 显示，不能显示的字节和多字节字符的后续位置用小圆点表示。一个中文字可能占多个字节。用不同长度的文字替换、插入或删除会改变后面数据的位置。编辑程序或专用格式的文件时，建议先另存副本。</p>
 <h3>其他格式</h3>
 <ul><li>PDF、Word、PowerPoint、ODT 和 RTF 主要提取文字。扫描图片、排版、批注和样式可能不会显示。</li>
-<li>媒体比较可读取支持的音视频标签、分辨率、帧率、音轨和字幕属性。本机超过 64 MB 的文件只读媒体属性，无法据此确认画面和声音完全一致，版本比较读取 Windows 程序或组件的版本信息。</li>
-<li>注册表比较可打开 <code>.reg</code> 文件或输入本机注册表路径，例如 <code>HKCU\Software</code>。它只读数据，不修改系统注册表。</li>
+<li>媒体比较可读取支持的音视频标签、分辨率、帧率、音轨和字幕属性。本机超过 64 MB 的文件只读媒体属性，无法据此确认画面和声音完全一致。版本比较可以读取 Windows 程序版本，以及 macOS 和 Linux 程序的架构和构建标识。没有扩展名的程序请直接在版本比较里打开。</li>
+<li>注册表比较可打开 <code>.reg</code> 导出文件。Windows 也能输入本机注册表路径，例如 <code>HKCU\Software</code>。macOS 和 Linux 可以读取 Wine 保存在本机的 HKCU、HKLM 或 HKCR 子项。此功能只读，不会修改注册表。</li>
 <li>文件夹窗口的<strong>压缩包 / 快照</strong>可以打开 ZIP、7z、TAR 等。普通未加密 ZIP 支持写入，其余压缩格式主要用于读取。目录快照只保存名称等信息，不含文件内容。</li>
 <li>在更多操作中可导出网页、表格或 JSON 报告。分享前检查文件路径、文件名及正文中是否有私人信息。</li></ul>
 </section>
@@ -157,10 +157,10 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 <p>强制刷新保留同步记录，用于判断两侧是否都改过。它仍按你设定的比较规则工作。如需逐字节确认内容，请选择<strong>核对所选</strong>。设置中的<strong>清理缓存</strong>会清除所有目录列表、同步记录和未完成的下载，保留原文件、备份和最近打开的记录。</p>
 <h3>小文件仍然很慢</h3><p>单个文件优先用快速传文件。批量操作默认同时处理 8 份，服务商限制连接数时可以降到 4 或 2。开启写后核对会重新读取内容。服务器的限速和网络延迟也会影响速度。</p>
 <h3>提示文件发生变化</h3><p>程序会停下有冲突的操作。按 F5 重新比较，确认哪一份是你想保留的版本，再预览或合并。不要反复强制覆盖。</p>
-<h3>在文件管理器里使用</h3><p>安装时可以选装右键菜单。先右键一个项目，选择“Bucolic 选作左侧”，再右键另一份选择“Bucolic 与左侧比较”。Windows 11 可在“显示更多选项”里找。选择记录在 24 小时后失效。</p>
+<h3>在文件管理器里使用</h3><p>Windows 安装时可以选装右键菜单。macOS 可双击磁盘映像里的两个快速操作进行安装。Linux 在解压目录运行 <code>sh 安装到当前用户.sh --menus</code> 可为 Nautilus、Nemo 和 Dolphin 添加菜单。先右键一个项目，选择“Bucolic 选作左侧”，再右键另一份选择“Bucolic 与左侧比较”。Windows 11 可在“显示更多选项”里找。选择记录在 24 小时后失效。</p>
 </section>
 <section id="privacy"><h2>数据和许可</h2>
-<p>设置、会话、远端清单、未完成的下载和备份保存在当前 Windows 用户的 <code>%LOCALAPPDATA%\Bucolic\data</code>。清理缓存不会删除本地备份。备份和暂存下载含实际文件内容，请注意这台电脑的访问权限。</p>
+<p>设置、会话、远端清单、未完成的下载和备份保存在当前用户的应用数据目录。Windows 默认在 <code>%LOCALAPPDATA%\Bucolic\data</code>，macOS 在 <code>~/Library/Application Support/Bucolic</code>，Linux 默认在 <code>~/.local/share/bucolic</code>。清理缓存不会删除本地备份。备份和暂存下载含实际文件内容，请注意这台电脑的访问权限。</p>
 <p>Bucolic 是免费开源软件，采用 GNU GPL 第 3 版。参阅同目录中的 <a href="LICENSE">LICENSE</a> 和<a href="第三方许可.txt">第三方许可</a>。安装或解压后都可离线使用本地比较功能。</p>
 </section>
 <footer>Bucolic · <a href="#first">返回顶部</a></footer>

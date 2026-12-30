@@ -177,7 +177,7 @@ impl Report<'_> {
                     let original = root.join(&input.key);
                     ensure!(
                         original != out
-                            && (!cfg!(windows)
+                            && (input.store.case_sensitive()
                                 || original.to_string_lossy().to_lowercase()
                                     != out.to_string_lossy().to_lowercase()),
                         "报告不能覆盖正在比较的文件"

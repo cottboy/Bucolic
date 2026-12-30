@@ -306,7 +306,7 @@ impl Plan {
                 plan.skipped.push((index, "未展开的目录或虚拟目录不会删除".into()));
                 continue;
             }
-            let guard = canonical(&key, cmp.stores[dest.index()].local_root.is_none() || !cfg!(windows));
+            let guard = canonical(&key, cmp.stores[dest.index()].case_sensitive());
             ensure!(targets.insert((dest, guard)), "有多个项目会写入同一路径，已取消计划");
             plan.operations.push(Operation { row: index, action: actual, key, source, old });
         }

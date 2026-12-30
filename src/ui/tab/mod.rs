@@ -135,8 +135,10 @@ impl Tab {
     pub fn new(session: Session, shared: Shared, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let hint = if session.mode.folder() {
             r"选择文件夹、压缩包或 @连接名/目录"
-        } else if session.mode == Mode::Registry {
+        } else if session.mode == Mode::Registry && cfg!(windows) {
             r"选择 .reg 或输入 HKCU\Software\子项"
+        } else if session.mode == Mode::Registry {
+            r"选择 .reg 或输入 Wine 的 HKCU\Software\子项"
         } else {
             "选择文件，或输入 @连接名/文件"
         };
@@ -412,7 +414,6 @@ impl Tab {
             return;
         }
         let session = self.session(cx);
-        #[cfg(windows)]
         {
             use bucolic::storage::DEVICE_ROOT;
             for side in Side::BOTH {
@@ -573,6 +574,11 @@ impl Tab {
             Slot::Base => &self.base,
             Slot::Output => &self.output,
         };
+        #[cfg(not(windows))]
+        if value(current, cx).trim().starts_with(bucolic::storage::DEVICE_ROOT) {
+            self.browse(slot, value(current, cx).trim(), w, cx);
+            return;
+        }
         let kind = if self.wants_folder(slot) {
             Picker::Folder
         } else if slot == Slot::Output {

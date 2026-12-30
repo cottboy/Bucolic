@@ -205,7 +205,7 @@ impl Default for Options {
         Self {
             compare: CompareBy::Smart,
             recursive: true,
-            match_case: !cfg!(windows),
+            match_case: !cfg!(any(windows, target_os = "macos")),
             time_slop: 2,
             attributes: false,
             pairing: Default::default(),

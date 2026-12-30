@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::Path, time::SystemTime};
@@ -70,11 +70,11 @@ impl Mode {
             "mp3" | "wav" | "ogg" | "flac" | "m4a" | "wma" | "mp4" | "mkv" | "aac" | "opus" | "mov"
             | "avi" | "webm" | "m4v" | "mka" | "wmv" | "asf" | "mpeg" | "mpg" | "flv" | "m2ts" | "aiff"
             | "ape" => Self::Media,
-            "exe" | "dll" | "sys" | "ocx" | "cpl" => Self::Version,
+            "exe" | "dll" | "sys" | "ocx" | "cpl" | "so" | "dylib" | "elf" => Self::Version,
             "zip" | "bcsnap" | "jar" | "apk" | "7z" | "tar" | "tgz" | "tbz2" | "txz" | "gz" | "xz"
             | "bz2" | "zst" => Self::Folders,
             "reg" => Self::Registry,
-            "bin" | "dat" | "obj" | "lib" | "o" | "so" | "db" | "sqlite" => Self::Hex,
+            "bin" | "dat" | "obj" | "lib" | "o" | "db" | "sqlite" => Self::Hex,
             _ => Self::Text,
         }
     }
@@ -254,7 +254,7 @@ pub fn validate_name(name: &str) -> Result<()> {
                 && stem.chars().count() == 4
                 && stem.ends_with(|c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
         {
-            bail!("Windows 不支持这个文件名 {name:?}");
+            anyhow::bail!("Windows 不支持这个文件名 {name:?}");
         }
     }
     Ok(())

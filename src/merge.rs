@@ -145,7 +145,7 @@ impl FolderMerge {
                 "「{key}」的上级目录存在冲突，请忽略整个冲突目录"
             );
             ensure!(
-                output_names.insert(canonical(key, target.local_root.is_none() || !cfg!(windows))),
+                output_names.insert(canonical(key, target.case_sensitive())),
                 "有多个项目会写入相同位置「{key}」"
             );
             let mut up = parent(key);

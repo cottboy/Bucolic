@@ -2,7 +2,7 @@ use super::Store;
 use anyhow::{Result, ensure};
 use std::{
     collections::BTreeSet,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{LazyLock, Mutex},
 };
 
@@ -11,16 +11,10 @@ static BUSY: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// 同一进程中允许不同文件并行写入，禁止标签页同时改动同一路径或其上级目录。
 pub(crate) struct Reservation(BTreeSet<PathBuf>);
 
-fn normalized(path: &Path) -> PathBuf {
-    if cfg!(windows) { PathBuf::from(path.to_string_lossy().to_lowercase()) } else { path.to_owned() }
-}
-
 impl Store {
     pub(super) fn identity_path(&self, key: &str) -> PathBuf {
-        if let Some(root) = &self.local_root {
-            return normalized(&root.join(key));
-        }
-        self.identity.join(key)
+        let path = self.local_root.as_ref().unwrap_or(&self.identity).join(key);
+        if self.case_sensitive() { path } else { PathBuf::from(path.to_string_lossy().to_lowercase()) }
     }
     fn write_path(&self, key: &str) -> PathBuf {
         if !self.remote && self.local_root.is_none() {

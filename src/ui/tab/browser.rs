@@ -1,7 +1,7 @@
 use super::*;
 use bucolic::{
     model::{Kind, Stamp, combine, format_time, parent, validate_key, validate_name},
-    storage::CacheStats,
+    storage::{CacheStats, DEVICE_ROOT, device_address, device_key},
 };
 
 impl std::fmt::Display for Slot {
@@ -42,8 +42,9 @@ impl Browser {
             .map(|(i, _)| i)
             .collect();
     }
-    fn current(&self) -> String {
-        combine(&self.root, &self.dir)
+    fn location(&self, name: &str) -> String {
+        let path = combine(&self.dir, name);
+        if self.root == DEVICE_ROOT { device_address(&path) } else { combine(&self.root, &path) }
     }
 }
 
@@ -75,7 +76,19 @@ impl Tab {
         if self.working() {
             return;
         }
-        let (root, path) = location.split_once('/').unwrap_or((location, ""));
+        let decoded;
+        let (root, path) = if location.starts_with(DEVICE_ROOT) {
+            decoded = match device_key(location) {
+                Ok(path) => path,
+                Err(e) => {
+                    self.fail(e.to_string(), cx);
+                    return;
+                }
+            };
+            (DEVICE_ROOT, decoded.as_str())
+        } else {
+            location.split_once('/').unwrap_or((location, ""))
+        };
         let path = path.trim_matches('/');
         let folder = self.wants_folder(slot);
         let (dir, name) = if folder || path.is_empty() { (path, "") } else { (parent(path), leaf(path)) };
@@ -145,16 +158,25 @@ impl Tab {
         let root = b.root.clone();
         self.run_task(
             Work::Read,
-            "正在读取远端目录",
+            "正在读取目录",
             w,
             cx,
             move |hub, cfg, job| {
                 if !dir.is_empty() {
                     validate_key(&dir)?;
                 }
-                let store = hub.folder(&root, &cfg)?;
+                #[cfg(not(windows))]
+                if root == DEVICE_ROOT && dir.is_empty() {
+                    let list = bucolic::storage::device_list()?;
+                    return Ok((dir, Ok(list.into_iter().collect::<Vec<_>>()), 0, true));
+                }
+                let (store, key) = if root == DEVICE_ROOT {
+                    (hub.folder(&device_address(&dir), &cfg)?, "")
+                } else {
+                    (hub.folder(&root, &cfg)?, dir.as_str())
+                };
                 let stats = CacheStats::default();
-                let list = match store.list_with_progress(&dir, refresh, &stats, Some(&job)) {
+                let list = match store.list_with_progress(key, refresh, &stats, Some(&job)) {
                     Ok(list) => list,
                     Err(error) => return Ok((dir, Err(format!("{error:#}")), 0, false)),
                 };
@@ -185,7 +207,7 @@ impl Tab {
                     b.note = format!(
                         "{} 项    ·    {}",
                         entries.len(),
-                        if hits > 0 { "使用已读取的列表" } else { "已从远端读取" }
+                        if hits > 0 { "使用已读取的列表" } else { "已读取目录" }
                     );
                     b.dir = dir;
                     b.entries = entries;
@@ -250,9 +272,9 @@ impl Tab {
                     self.fail("请选择一个文件夹，或双击文件夹进入", cx);
                     return;
                 }
-                combine(&b.current(), name)
+                b.location(name)
             } else {
-                b.current()
+                b.location("")
             }
         } else if slot == Slot::Output {
             let name = value(&b.name, cx);
@@ -260,7 +282,7 @@ impl Tab {
                 self.fail(format!("请填写文件名，{e}"), cx);
                 return;
             }
-            combine(&b.current(), &name)
+            b.location(&name)
         } else {
             let Some((name, stamp)) = picked else {
                 self.fail("请先在列表里选择文件", cx);
@@ -271,8 +293,12 @@ impl Tab {
                 self.fetch_dir(dir, false, w, cx);
                 return;
             }
-            combine(&b.current(), name)
+            b.location(name)
         };
+        if path == DEVICE_ROOT {
+            self.fail("请选择一个设备里的目录", cx);
+            return;
+        }
         self.dismiss(w, cx);
         match slot {
             Slot::Path(side) => self.set_path(side, &path, w, cx),
@@ -310,8 +336,12 @@ impl Tab {
             w,
             cx,
             move |hub, cfg, _| {
-                let store = hub.folder(&root, &cfg)?;
-                store.create_directory(&path)?;
+                let (store, key) = if root == DEVICE_ROOT {
+                    (hub.folder(&device_address(&parent), &cfg)?, name.as_str())
+                } else {
+                    (hub.folder(&root, &cfg)?, path.as_str())
+                };
+                store.create_directory(key)?;
                 store.flush();
                 Ok(parent)
             },
@@ -342,7 +372,7 @@ impl Tab {
                 },
             )))
             .child(flex().child(compact_input(&b.address, p).prefix(text(
-                format!("{}/", b.root),
+                if b.root == DEVICE_ROOT { b.root.clone() } else { format!("{}/", b.root) },
                 12.,
                 p.accent,
             ))))
@@ -476,6 +506,6 @@ impl Tab {
                 btn("browse-choose", "check", action, Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.use_selection(w, cx))),
             );
-        modal(795., &format!("选择{}位置    ·    {}", b.slot, b.current()), p, body, footer)
+        modal(795., &format!("选择{}位置    ·    {}", b.slot, b.location("")), p, body, footer)
     }
 }

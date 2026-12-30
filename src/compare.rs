@@ -992,7 +992,7 @@ impl Comparison {
         for side in Side::BOTH {
             let store = &self.stores[side.index()];
             let Some(name) = file.relative_to(store) else { continue };
-            let case = self.options.match_case && (!cfg!(windows) || store.local_root.is_none());
+            let case = self.options.match_case && store.case_sensitive();
             let name = canonical(&name, case);
             let same = |key: &str| if case { key == name } else { key.to_lowercase() == name };
             for row in &self.rows {

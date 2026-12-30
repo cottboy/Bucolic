@@ -116,6 +116,45 @@ fn media(bytes: &[u8], p: &mut Properties) -> Result<()> {
 }
 
 fn version(bytes: &[u8], p: &mut Properties) -> Result<()> {
+    if !bytes.starts_with(b"MZ") {
+        use object::{
+            FileKind,
+            read::macho::{FatArch, MachOFatFile32, MachOFatFile64},
+        };
+        let slices = match FileKind::parse(bytes).context("无法识别程序文件")? {
+            FileKind::MachOFat32 => {
+                let fat = MachOFatFile32::parse(bytes)?;
+                ensure!((1..=64).contains(&fat.arches().len()), "程序架构数量异常");
+                fat.arches().iter().map(|a| a.data(bytes)).collect::<Result<Vec<_>, _>>()?
+            }
+            FileKind::MachOFat64 => {
+                let fat = MachOFatFile64::parse(bytes)?;
+                ensure!((1..=64).contains(&fat.arches().len()), "程序架构数量异常");
+                fat.arches().iter().map(|a| a.data(bytes)).collect::<Result<Vec<_>, _>>()?
+            }
+            FileKind::Elf32 | FileKind::Elf64 | FileKind::MachO32 | FileKind::MachO64 => vec![bytes],
+            _ => bail!("请选择 Windows、macOS 或 Linux 的程序和组件"),
+        };
+        for slice in &slices {
+            use object::Object;
+            let binary = object::File::parse(*slice)?;
+            let arch = format!("{:?}", binary.architecture());
+            let field =
+                |name: &str| if slices.len() == 1 { name.to_owned() } else { format!("{arch} · {name}") };
+            p.insert(field("处理器架构"), arch.clone());
+            p.insert(field("文件格式"), format!("{:?}", binary.format()));
+            p.insert(field("程序位数"), if binary.is_64() { "64" } else { "32" }.into());
+            p.insert(field("区段数量"), binary.sections().count().to_string());
+            if let Some(id) = binary.mach_uuid()? {
+                p.insert(field("构建标识"), uuid::Uuid::from_bytes(id).to_string());
+            }
+            if let Some(id) = binary.build_id()? {
+                ensure!(id.len() <= 256, "程序构建标识过长");
+                p.insert(field("构建标识"), id.iter().map(|b| format!("{b:02x}")).collect());
+            }
+        }
+        return Ok(());
+    }
     let pe = pelite::PeFile::from_bytes(bytes).context("无法识别 Windows 程序文件")?;
     let head = pe.file_header();
     let arch = match head.Machine {
@@ -168,7 +207,7 @@ fn version(bytes: &[u8], p: &mut Properties) -> Result<()> {
 
 fn reg_file(text: &str) -> Result<Properties> {
     let mut result = Properties::new();
-    let mut section = String::new();
+    let mut section = None;
     let mut pending = String::new();
     for line in text.lines() {
         let line = line.trim();
@@ -182,9 +221,10 @@ fn reg_file(text: &str) -> Result<Properties> {
         }
         let line = std::mem::take(&mut pending);
         if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].to_owned();
-            result.insert(format!("[{section}]"), String::new());
-        } else if !section.is_empty() {
+            let key = &line[1..line.len() - 1];
+            result.insert(format!("[{key}]"), String::new());
+            section = Some(key.to_owned());
+        } else if let Some(section) = &section {
             let split = if line.starts_with('"') { line.find("\"=").map(|i| i + 1) } else { line.find('=') };
             if let Some(i) = split {
                 let name = line[..i].trim_matches('"');
@@ -246,8 +286,48 @@ pub fn registry(path: &str) -> Result<Properties> {
     Ok(result)
 }
 #[cfg(not(windows))]
-pub fn registry(_: &str) -> Result<Properties> {
-    bail!("请在 Windows 上打开注册表，或选择 .reg 文件")
+pub fn registry(path: &str) -> Result<Properties> {
+    use std::{
+        fs,
+        io::{BufRead, BufReader},
+        path::PathBuf,
+    };
+    let (root, sub) = path.split_once('\\').context("请选择一个具体子项")?;
+    ensure!(!sub.is_empty() && !sub.chars().any(char::is_control), "注册表子项无效");
+    // Wine 将注册表存入文本文件。只读已保存的数据，不启动 Wine，也不创建新的环境。
+    let prefix = std::env::var_os("WINEPREFIX")
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|base| base.home_dir().join(".wine")))
+        .context("找不到 Wine 配置目录")?;
+    let (file, key) = match root.to_ascii_uppercase().as_str() {
+        "HKCU" | "HKEY_CURRENT_USER" => ("user.reg", sub.to_owned()),
+        "HKLM" | "HKEY_LOCAL_MACHINE" => ("system.reg", sub.to_owned()),
+        "HKCR" | "HKEY_CLASSES_ROOT" => ("system.reg", format!("Software\\Classes\\{sub}")),
+        _ => bail!("请选择 .reg 文件，或输入 Wine 的 HKCU、HKLM 或 HKCR 子项"),
+    };
+    let file = prefix.join(file);
+    let meta = fs::symlink_metadata(&file).context("没有找到 Wine 注册表，请选择 .reg 导出文件")?;
+    ensure!(meta.is_file() && meta.len() <= 128 * 1024 * 1024, "Wine 注册表不是普通文件或过大");
+    let key = key.trim_end_matches('\\').to_lowercase();
+    ensure!(!key.is_empty(), "请选择一个具体子项");
+    let mut selected = false;
+    let mut text = String::new();
+    for line in BufReader::new(fs::File::open(file)?).lines() {
+        let line = line?;
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.rsplit_once(']')) {
+            let name = name.0.replace("\\\\", "\\");
+            let lower = name.to_lowercase();
+            selected = lower == key || lower.strip_prefix(&key).is_some_and(|tail| tail.starts_with('\\'));
+            if selected {
+                let relative = name.split('\\').skip(key.split('\\').count()).collect::<Vec<_>>().join("\\");
+                text.push_str(&format!("[{relative}]\n"));
+            }
+        } else if selected && !line.starts_with('#') {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    reg_file(&text).context("Wine 注册表中没有这个子项")
 }
 
 pub fn media_properties(source: &super::Source, bytes: Vec<u8>) -> Result<Properties> {

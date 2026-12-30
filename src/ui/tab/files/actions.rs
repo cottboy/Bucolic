@@ -841,7 +841,12 @@ impl Tab {
             ]);
         }
         if matches!(self.mode, Mode::Table | Mode::Hex) {
-            items.extend([(19, "undo-2", "撤销   Ctrl+Z"), (20, "redo-2", "重做   Ctrl+Y")]);
+            let (undo, redo) = if cfg!(target_os = "macos") {
+                ("撤销   ⌘Z", "重做   ⇧⌘Z")
+            } else {
+                ("撤销   Ctrl+Z", "重做   Ctrl+Y")
+            };
+            items.extend([(19, "undo-2", undo), (20, "redo-2", redo)]);
         }
         if self.mode == Mode::Table {
             items.extend([

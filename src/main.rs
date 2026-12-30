@@ -38,12 +38,18 @@ fn main() {
             (space.height - px(108.)).clamp(px(580.), px(840.)),
         );
         let bounds = Bounds::centered(None, size, cx);
+        #[cfg(windows)]
+        let base = WindowOptions {
+            titlebar: Some(TitlebarOptions { title: Some("Bucolic".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        #[cfg(not(windows))]
+        let base = gpui::component::TitleBar::window_options();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(gpui::size(px(920.), px(560.))),
-            titlebar: Some(TitlebarOptions { title: Some("Bucolic".into()), ..Default::default() }),
             app_id: Some("Bucolic".into()),
-            ..Default::default()
+            ..base
         };
         gpui::open_window(options, cx, move |window, cx| {
             cx.activate(false);
