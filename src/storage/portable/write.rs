@@ -38,7 +38,7 @@ impl Device {
     fn vacant_parent(&mut self, path: &str) -> Result<String> {
         let dir = parent(path);
         let id = self.directory(dir)?;
-        let listing = self.children(dir, &id)?;
+        let listing = self.children(dir, &id, None)?;
         let name = leaf(path).to_lowercase();
         ensure!(!listing.keys().any(|k| k.to_lowercase() == name), "设备中已存在同名项目，请刷新");
         Ok(id)
@@ -100,7 +100,7 @@ impl Device {
     pub(super) fn delete(&mut self, path: &str, old: &Stamp) -> Result<()> {
         let id = self.checked(path, old)?;
         if old.is_dir() {
-            ensure!(self.children(path, &id)?.is_empty(), "目录中仍有内容，已取消删除");
+            ensure!(self.children(path, &id, None)?.is_empty(), "目录中仍有内容，已取消删除");
         }
         let fields = values()?;
         unsafe {

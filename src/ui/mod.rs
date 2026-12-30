@@ -264,9 +264,17 @@ impl Shell {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        if let Err(e) = self.shared.settings.borrow().save() {
-            self.message = Some(format!("未能保存设置，{e:#}"));
-        }
+        // 打开成功后记入最近列表，不能让界面等待磁盘写完。
+        let save = self.shared.settings.borrow().save_request();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = cx.background_spawn(async move { save() }).await {
+                let _ = this.update(cx, |s, cx| {
+                    s.message = Some(format!("未能保存设置，{e:#}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -449,15 +457,23 @@ impl Shell {
             tab.update(cx, |tab, cx| tab.dropped(paths, None, w, cx));
             return;
         }
-        let first = &paths.paths()[0];
-        let mut session = Session {
-            mode: if first.is_dir() { Mode::Folders } else { Mode::for_path(&first.to_string_lossy()) },
-            ..Default::default()
-        };
+        let mut session = Session::default();
         for (i, p) in paths.paths().iter().take(2).enumerate() {
             session.paths[i] = p.to_string_lossy().into_owned();
         }
-        self.open(session, true, w, cx);
+        // 拖入的网络目录可能要等很久才能确定类型。
+        cx.spawn_in(w, async move |this, cx| {
+            let session = cx
+                .background_spawn(async move {
+                    session.mode = bucolic::launcher::auto_mode(&session.paths[0]);
+                    session
+                })
+                .await;
+            let _ = cx.update(|w, cx| {
+                let _ = this.update(cx, |s, cx| s.open(session, true, w, cx));
+            });
+        })
+        .detach();
     }
 
     fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {

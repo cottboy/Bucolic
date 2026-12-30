@@ -6,6 +6,10 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Hash)]
@@ -353,6 +357,26 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<()> {
+        self.save_request()()
+    }
+
+    /// 按界面发起的顺序保存，避免较晚完成的旧任务覆盖新设置或清空后的历史。
+    pub fn save_request(&self) -> impl FnOnce() -> Result<()> + Send + 'static {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        static SAVED: Mutex<u64> = Mutex::new(0);
+        let order = NEXT.fetch_add(1, Ordering::Relaxed);
+        let settings = self.clone();
+        move || {
+            let mut saved = SAVED.lock().unwrap();
+            if order > *saved {
+                settings.write_settings()?;
+                *saved = order;
+            }
+            Ok(())
+        }
+    }
+
+    fn write_settings(&self) -> Result<()> {
         if self.favorites.iter().chain(&self.recent).chain(&self.workspace).any(|v| !v.safe_to_save()) {
             bail!("不能保存带有密码或查询参数的地址");
         }

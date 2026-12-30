@@ -39,7 +39,8 @@ impl Tab {
     }
 
     pub(super) fn prepare_transfer(&mut self, session: Session, w: &mut Window, cx: &mut Context<Self>) {
-        self.run(
+        self.run_task(
+            Work::Read,
             "只检查来源和目标文件",
             w,
             cx,

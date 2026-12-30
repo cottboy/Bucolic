@@ -63,6 +63,16 @@ pub(super) enum Slot {
 struct Active {
     job: Job,
     started: Instant,
+    work: Work,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Work {
+    #[cfg(windows)]
+    Choose,
+    Read,
+    Save,
+    Other,
 }
 enum Dialog {
     Browser(Box<browser::Browser>),
@@ -240,6 +250,23 @@ impl Tab {
     pub fn working(&self) -> bool {
         self.busy.is_some()
     }
+    fn waiting(&self) -> bool {
+        self.busy.as_ref().is_some_and(|active| active.work != Work::Other)
+    }
+    fn current_job(&self, job: &Job) -> bool {
+        self.busy.as_ref().is_some_and(|active| Arc::ptr_eq(&active.job, job))
+    }
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = &self.busy else { return };
+        active.job.cancel();
+        // 读取可以立即放弃结果。写入必须等设备确认完成或撤销，避免再次覆盖同一文件。
+        if active.work == Work::Read {
+            self.busy = None;
+            self.info("已停止等待，未完成的读取结果将被忽略", cx);
+            cx.emit(TabEvent::Refresh);
+        }
+        cx.notify();
+    }
     pub fn dirty(&self, cx: &App) -> bool {
         self.file.dirty(cx) || self.folders.unwritten
     }
@@ -285,24 +312,42 @@ impl Tab {
         task: impl FnOnce(Arc<Hub>, Settings, Job) -> Result<T> + Send + 'static,
         complete: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.run_task(Work::Other, desc, w, cx, task, complete);
+    }
+
+    fn run_task<T: Send + 'static>(
+        &mut self,
+        work: Work,
+        desc: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        task: impl FnOnce(Arc<Hub>, Settings, Job) -> Result<T> + Send + 'static,
+        complete: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         if self.working() {
             return;
+        }
+        if work != Work::Other && self.focus.contains_focused(w, cx) {
+            self.focus.focus(w, cx);
         }
         let job = Progress::new();
         job.start(0, desc);
         self.error = false;
         self.status = String::new();
-        self.busy = Some(Active { job: job.clone(), started: Instant::now() });
+        self.busy = Some(Active { job: job.clone(), started: Instant::now(), work });
         let settings = self.shared.config();
         let hub = self.shared.hub.clone();
-        let tick = Arc::downgrade(&job);
+        let tick = job.clone();
         cx.spawn(async move |this, cx| {
-            while tick.strong_count() > 0 {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
                 if this
                     .update(cx, |s, cx| {
+                        if !s.current_job(&tick) {
+                            return false;
+                        }
                         cx.notify();
-                        s.working()
+                        true
                     })
                     .ok()
                     != Some(true)
@@ -313,14 +358,21 @@ impl Tab {
         })
         .detach();
         cx.spawn_in(w, async move |this, cx| {
+            let current = job.clone();
             let (tx, rx) = async_channel::bounded(1);
             let spawned = std::thread::Builder::new()
                 .name("Bucolic 工作线程".into())
                 .stack_size(12 * 1024 * 1024)
                 .spawn(move || {
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(hub, settings, job)))
-                            .unwrap_or_else(|_| Err(anyhow!("无法处理这个文件，原文件未主动删除")));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.check()?;
+                        let value = task(hub, settings, job.clone())?;
+                        if !matches!(work, Work::Save | Work::Other) {
+                            job.check()?;
+                        }
+                        Ok(value)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow!("无法处理这个文件，原文件未主动删除")));
                     let _ = tx.send_blocking(result);
                 });
             let result = match spawned {
@@ -329,6 +381,10 @@ impl Tab {
             };
             let _ = cx.update(move |w, cx| {
                 let _ = this.update(cx, |s, cx| {
+                    // 已停止的慢请求可能在下一次打开之后才返回，不能清掉新任务或替换内容。
+                    if !s.current_job(&current) {
+                        return;
+                    }
                     s.busy = None;
                     match result {
                         Ok(v) => complete(s, v, w, cx),
@@ -433,14 +489,16 @@ impl Tab {
         self.begin_load(session, refresh, w, cx);
     }
     fn begin_load(&mut self, session: Session, refresh: bool, w: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(w, cx);
         if self.mode == Mode::Transfer {
             self.prepare_transfer(session, w, cx);
             return;
         }
         let current = session.clone();
         if self.mode.folder() {
-            self.run(
+            let mut folders = self.folders.for_reload();
+            let query = value(&self.search, cx);
+            self.run_task(
+                Work::Read,
                 "正在比较文件夹",
                 w,
                 cx,
@@ -454,11 +512,14 @@ impl Tab {
                     } else {
                         None
                     };
-                    Ok((cmp, merge, issues))
+                    job.check()?;
+                    job.start(0, "正在整理文件列表");
+                    folders.set(cmp, merge, &query);
+                    Ok((folders, issues))
                 },
-                move |s, (cmp, merge, issues), _, cx| {
+                move |s, (folders, issues), _, cx| {
                     s.select_loaded(&current, issues);
-                    s.folders.set(cmp, merge, &value(&s.search, cx));
+                    s.install_folders(folders, cx);
                     s.scroll = UniformListScrollHandle::new();
                     if s.single.is_none() && s.issues.iter().any(Option::is_some) {
                         s.fail("未能打开文件夹，请查看地址栏下方的原因", cx);
@@ -469,11 +530,23 @@ impl Tab {
                 },
             );
         } else {
-            self.run(
+            let previous = self
+                .merge_link
+                .as_ref()
+                .filter(|link| session.paths == link.paths && session.base == link.base)
+                .and_then(|link| link.previous.clone());
+            self.run_task(
+                Work::Read,
                 "正在打开文件",
                 w,
                 cx,
-                move |hub, settings, job| Loaded::preview(&hub, &session, &settings, &job),
+                move |hub, settings, job| {
+                    let (loaded, issues) = Loaded::preview(&hub, &session, &settings, &job)?;
+                    job.check()?;
+                    job.start(0, "正在准备显示内容");
+                    let paired = session.single_side().is_none() && issues.iter().all(Option::is_none);
+                    Ok((loaded.map(|file| files::Prepared::new(file, paired, previous)), issues))
+                },
                 move |s, (loaded, issues), w, cx| {
                     for (path, error) in current.paths.iter().zip(&issues) {
                         if let Some(reason) = error {
@@ -482,7 +555,7 @@ impl Tab {
                     }
                     s.select_loaded(&current, issues);
                     if let Some(loaded) = loaded {
-                        s.install(loaded, w, cx);
+                        s.install_prepared(loaded, w, cx);
                         cx.emit(TabEvent::Recent(current));
                     } else {
                         s.file = FileUi::new(w, cx);
@@ -673,7 +746,7 @@ impl Tab {
                 }),
             ));
         }
-        if self.mode.folder() && self.folder_actions_inline(w) {
+        if !self.waiting() && self.mode.folder() && self.folder_actions_inline(w) {
             bar = bar.child(sep(p)).child(self.folder_toolbar(p, false, cx).flex_1()).child(sep(p));
         } else {
             bar = bar.child(flex());
@@ -712,7 +785,9 @@ impl Tab {
             root = root.child(
                 h().gap(px(6.))
                     .child(strong("原稿", 12.5, p.muted))
-                    .child(flex().child(compact_input(&self.base, p).cleanable(true)))
+                    .child(
+                        flex().child(compact_input(&self.base, p).disabled(self.waiting()).cleanable(true)),
+                    )
                     .child(
                         btn("base", "folder-open", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.pick(Slot::Base, w, cx))),
@@ -722,7 +797,9 @@ impl Tab {
                             .on_click(cx.listener(|s, _, w, cx| s.remote(Slot::Base, w, cx))),
                     )
                     .child(strong("输出", 12.5, p.muted).ml(px(16.)))
-                    .child(flex().child(compact_input(&self.output, p).cleanable(true)))
+                    .child(
+                        flex().child(compact_input(&self.output, p).disabled(self.waiting()).cleanable(true)),
+                    )
                     .child(
                         btn("out", "folder-open", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.pick(Slot::Output, w, cx))),
@@ -746,11 +823,16 @@ impl Tab {
             .border_color(p.line)
             .bg(if self.error { p.red_bg } else { p.panel });
         if let Some(active) = &self.busy {
+            #[cfg(windows)]
+            if active.work == Work::Choose {
+                return base.child(text("请在系统窗口中选择位置或取消", 12.5, p.text));
+            }
             let paused = active.job.paused.load(Relaxed);
             let done = active.job.done.load(Relaxed);
             let total = active.job.total.load(Relaxed);
             base.child(icon("loader-circle", 15., p.accent))
                 .child(cut(active.job.description(active.started), 12.5, p.text).flex_1())
+                .child(text(format!("已用 {} 秒", active.started.elapsed().as_secs()), 12., p.muted))
                 .when(total > 0, |b| {
                     b.child(div().h(px(5.)).w(px(170.)).rounded_full().overflow_hidden().bg(p.line).child(
                         div().h_full().bg(p.primary).w(relative((done as f32 / total as f32).min(1.))),
@@ -772,14 +854,11 @@ impl Tab {
                         cx.notify();
                     })),
                 )
-                .child(btn("cancel", "square", "停止", Tone::Danger, p).h(px(26.)).on_click(cx.listener(
-                    |s, _, _, cx| {
-                        if let Some(a) = &s.busy {
-                            a.job.cancel();
-                        }
-                        cx.notify();
-                    },
-                )))
+                .child(
+                    btn("cancel", "square", "停止", Tone::Danger, p)
+                        .h(px(26.))
+                        .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
+                )
         } else {
             base.child(icon(
                 if self.error { "circle-alert" } else { "circle-check" },
@@ -825,6 +904,13 @@ impl Tab {
                 cx.stop_propagation();
             } else if k.key == "escape" {
                 self.dismiss(w, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.waiting() {
+            if k.key == "escape" && self.busy.as_ref().is_some_and(|a| a.work == Work::Read) {
+                self.stop(cx);
                 cx.stop_propagation();
             }
             return;
@@ -914,7 +1000,8 @@ impl Tab {
 impl Render for Tab {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.shared.palette();
-        if self.file.editing
+        if !self.waiting()
+            && self.file.editing
             && self.single.is_none()
             && self.mode == Mode::Text
             && (self.file.live.width != w.viewport_size().width || self.file.live.theme != p.dark)
@@ -922,26 +1009,34 @@ impl Render for Tab {
             self.file.live.width = w.viewport_size().width;
             cx.on_next_frame(w, |s, _, cx| s.mark_editors(cx));
         }
-        if self.file.wrap && self.file.editing && self.mode == Mode::Text {
+        if !self.waiting() && self.file.wrap && self.file.editing && self.mode == Mode::Text {
             self.align_wrapped(w, cx);
         }
-        let body = if self.mode == Mode::Transfer {
+        // 等待期间只更新进度，避免反复排版上一份大文件或让用户修改正在保存的内容。
+        let body = if let Some(active) = &self.busy
+            && self.waiting()
+        {
+            let detail = active.job.description(active.started);
+            empty("loader-circle", &detail, "可以切换到其他标签继续工作", p)
+        } else if self.mode == Mode::Transfer {
             self.transfer_view(p, cx)
         } else if self.mode.folder() {
             self.folder_view(p, w, cx)
         } else {
             self.file_view(p, w, cx)
         };
-        let mut root = v()
-            .relative()
-            .size_full()
-            .bg(p.bg)
-            .overflow_hidden()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::keys))
-            .child(self.header(p, w, cx))
-            .child(body)
-            .child(self.footer(p, cx));
+        let mut root =
+            v().relative()
+                .size_full()
+                .bg(p.bg)
+                .overflow_hidden()
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::keys))
+                .child(self.header(p, w, cx).when(self.waiting(), |header| {
+                    header.relative().child(div().absolute().inset_0().occlude())
+                }))
+                .child(body)
+                .child(self.footer(p, cx));
         if let Some(pending) = &self.confirm {
             root = root.child(pending.render(p, cx));
         } else if let Some(dialog) = &self.modal {

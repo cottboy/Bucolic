@@ -292,7 +292,7 @@ impl MergePlan {
                                     let item = row.item(s).context("输入文件缺失")?;
                                     cmp.stores[s.index()].checked(&item.path, Some(&item.stamp))?;
                                 }
-                                dest.put(data.to_vec(), file.old.as_ref())?;
+                                dest.put(data.to_vec(), file.old.as_ref(), job)?;
                             }
                             Decision::Use(side) => {
                                 let item = row.item(*side).context("所选版本已不存在")?;

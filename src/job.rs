@@ -16,6 +16,7 @@ pub struct Progress {
     pub resumed: AtomicU64,
     pub retries: AtomicUsize,
     pub scanned: AtomicUsize,
+    pub(crate) inspected: AtomicUsize,
     pub failed: AtomicUsize,
     pub paused: AtomicBool,
     pub cancelled: AtomicBool,
@@ -73,15 +74,21 @@ impl Progress {
         let total = self.total.load(Relaxed);
         let n = self.bytes.load(Relaxed);
         let scanned = self.scanned.load(Relaxed);
+        let inspected = self.inspected.load(Relaxed);
         let mut parts = vec![if self.paused.load(Relaxed) {
             "已暂停".to_owned()
         } else {
-            self.detail.lock().unwrap().clone()
+            self.detail.try_lock().map(|s| s.clone()).unwrap_or_else(|_| "正在处理".into())
         }];
         if total > 0 {
             parts.push(format!("{done} / {total}"));
-        } else if scanned > 0 {
-            parts.push(format!("已找到 {scanned} 项"));
+        } else {
+            if inspected > 0 {
+                parts.push(format!("已查询设备上的 {inspected} 项"));
+            }
+            if scanned > 0 {
+                parts.push(format!("已找到 {scanned} 项"));
+            }
         }
         let resumed = self.resumed.load(Relaxed);
         if resumed > 0 {

@@ -75,6 +75,9 @@ fn listing_issue(out: &mut Listing, reason: String) {
 /// 每个存储只接收已检查的相对路径。列目录必须同时带上大小和时间。
 trait Backend: Send + Sync {
     fn list(&self, key: &str) -> Result<Listing>;
+    fn scan_dir(&self, key: &str, _job: &crate::job::Job) -> Result<Listing> {
+        self.list(key)
+    }
     fn list_tree(&self, _key: &str, _job: &crate::job::Job) -> Result<Listing> {
         bail!("该服务不能批量列出所有子目录")
     }
@@ -441,9 +444,22 @@ impl Store {
     }
 
     pub fn list(&self, dir: &str, refresh: bool, stats: &CacheStats) -> Result<Arc<Listing>> {
+        self.list_with_progress(dir, refresh, stats, None)
+    }
+
+    pub(crate) fn list_with_progress(
+        &self,
+        dir: &str,
+        refresh: bool,
+        stats: &CacheStats,
+        job: Option<&crate::job::Job>,
+    ) -> Result<Arc<Listing>> {
         let key = if dir.is_empty() { self.prefix.clone() } else { self.key(dir)? };
         let fetch = || {
-            let mut result = self.backend.list(&key)?;
+            let mut result = match job {
+                Some(job) => self.backend.scan_dir(&key, job)?,
+                None => self.backend.list(&key)?,
+            };
             let invalid: Vec<_> = result
                 .keys()
                 .filter_map(|name| validate_name(name).err().map(|e| (name.clone(), e.to_string())))
@@ -654,8 +670,9 @@ impl FileRef {
         self.store.read_bytes(&self.key, limit)
     }
 
-    pub(crate) fn put(&self, data: Vec<u8>, old: Option<&Stamp>) -> Result<Stamp> {
+    pub(crate) fn put(&self, data: Vec<u8>, old: Option<&Stamp>, job: &crate::job::Job) -> Result<Stamp> {
         let new = Stamp::new(Kind::File, data.len() as u64, 0);
-        self.store.write(&self.key, Box::new(Cursor::new(data)), &new, old)
+        let reader = crate::job::Metered::new(Cursor::new(data), job);
+        self.store.write(&self.key, Box::new(reader), &new, old)
     }
 }

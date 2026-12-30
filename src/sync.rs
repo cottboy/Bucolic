@@ -782,7 +782,8 @@ pub fn save_file(
         Backup::new(settings.backup)?.preserve(&file.store, &file.key, old, job)?;
     }
     job.check()?;
-    let stamp = file.put(data, old)?;
+    job.start(0, "正在写入文件");
+    let stamp = file.put(data, old, job)?;
     file.store.flush();
     Ok(stamp)
 }

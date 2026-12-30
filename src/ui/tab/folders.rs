@@ -129,6 +129,20 @@ pub(super) struct FolderUi {
 }
 
 impl FolderUi {
+    // 只带上刷新后要保留的显示选项，新列表在后台排好顺序再整体换入。
+    pub(super) fn for_reload(&self) -> Self {
+        Self {
+            cmp: self.cmp.clone(),
+            filter: self.filter,
+            sort: self.sort,
+            reverse: self.reverse,
+            collapsed: self.collapsed.clone(),
+            before_search: self.before_search.clone(),
+            query: self.query.clone(),
+            ..Default::default()
+        }
+    }
+
     fn collapse_all(&mut self) {
         let Some(cmp) = &self.cmp else { return };
         self.collapsed = cmp
@@ -155,13 +169,6 @@ impl FolderUi {
             self.collapse_all();
         }
         self.merge = merge;
-        self.unwritten = false;
-        self.receipt = None;
-        self.selected.clear();
-        self.cursor = None;
-        self.anchor = None;
-        self.ignored.clear();
-        self.changed_in_tabs.clear();
         self.rebuild(query);
     }
     fn filtered(&self) -> bool {
@@ -377,6 +384,14 @@ impl FolderUi {
 }
 
 impl Tab {
+    pub(super) fn install_folders(&mut self, folders: FolderUi, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.folders, folders);
+        // 释放旧的大目录也要逐个回收文件名，不能挤占界面刷新时间。
+        if old.cmp.is_some() {
+            cx.background_spawn(async move { drop(old) }).detach();
+        }
+    }
+
     fn verify_selected(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.working() {
             return;
@@ -396,12 +411,15 @@ impl Tab {
             return;
         }
         let expand = !self.folders.filtered();
-        self.run(
+        self.run_task(
+            Work::Read,
             "正在核对内容",
             w,
             cx,
-            move |_, cfg, job| workers(cfg.workers)?.install(|| cmp.verify_rows(&selection, expand, &job)),
-            |s, updates, _, cx| {
+            move |_, cfg, job| {
+                let mut cmp = cmp;
+                let updates = workers(cfg.workers)?.install(|| cmp.verify_rows(&selection, expand, &job))?;
+                job.check()?;
                 let n = updates.len();
                 let different = updates.iter().filter(|(_, r)| r.status.different()).count();
                 let errors = updates
@@ -409,13 +427,15 @@ impl Tab {
                     .filter(|(_, r)| r.status == Status::Error)
                     .map(|(_, r)| format!("{}    {}", r.path, r.detail))
                     .collect::<Vec<_>>();
-                if let Some(cmp) = &mut s.folders.cmp {
-                    let selected = s.folders.selected.clone();
-                    Arc::make_mut(cmp).update_verified(updates);
-                    s.folders.rebuild(&value(&s.search, cx));
-                    s.folders.selected =
-                        s.folders.visible.iter().filter(|v| selected.contains(v)).copied().collect();
-                }
+                Arc::make_mut(&mut cmp).update_verified(updates);
+                Ok((cmp, n, different, errors))
+            },
+            |s, (cmp, n, different, errors), _, cx| {
+                s.folders.cmp = Some(cmp);
+                let selected = std::mem::take(&mut s.folders.selected);
+                s.folders.rebuild(&value(&s.search, cx));
+                s.folders.selected =
+                    s.folders.visible.iter().filter(|v| selected.contains(v)).copied().collect();
                 s.info(format!("已核对 {n} 个文件，发现 {different} 个差异或异常"), cx);
                 if !errors.is_empty() {
                     s.show(Dialog::Details("未能核对的文件".into(), errors), cx);
@@ -497,7 +517,11 @@ impl Tab {
             }
         };
         let Some(cmp) = self.folders.cmp.clone() else { return };
-        self.run(
+        let mut folders = self.folders.for_reload();
+        folders.ignored = self.folders.ignored.clone();
+        let query = value(&self.search, cx);
+        self.run_task(
+            Work::Save,
             "正在同步",
             w,
             cx,
@@ -524,11 +548,13 @@ impl Tab {
                 }));
                 let retry = result.apply_plan(Arc::make_mut(&mut cmp), plan);
                 let failed = result.cancelled || !result.errors.is_empty();
-                Ok((cmp, Receipt { summary, lines, retry }, failed))
+                folders.cmp = Some(cmp);
+                folders.rebuild(&query);
+                Ok((folders, Receipt { summary, lines, retry }, failed))
             },
-            |s, (cmp, receipt, failed), _, cx| {
-                s.folders.cmp = Some(cmp);
-                s.folders.rebuild(&value(&s.search, cx));
+            |s, (mut folders, receipt, failed), _, cx| {
+                folders.changed_in_tabs = std::mem::take(&mut s.folders.changed_in_tabs);
+                s.install_folders(folders, cx);
                 let receipt = Arc::new(receipt);
                 s.folders.receipt = Some(receipt.clone());
                 if failed {
@@ -681,7 +707,8 @@ impl Tab {
         if path.is_empty() {
             return;
         }
-        self.run(
+        self.run_task(
+            Work::Read,
             "正在检查输出目录",
             w,
             cx,

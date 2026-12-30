@@ -107,8 +107,11 @@ impl Loaded {
             {
                 return Ok((Source::default(), vec![]));
             }
+            job.check()?;
             let file = hub.file(path, settings)?;
+            job.check()?;
             let stamp = file.stat()?.with_context(|| format!("{path} 不存在"))?;
+            job.check()?;
             ensure!(stamp.file(), "请选择普通文件");
             if mode == Mode::Media && stamp.size > 64 * 1024 * 1024 && file.store.local_root.is_some() {
                 return Ok((Source { file: Some(file), stamp: Some(stamp), converted: false }, Vec::new()));
@@ -125,6 +128,7 @@ impl Loaded {
             );
             let mut data = Vec::with_capacity(stamp.size as usize);
             Metered::new(file.store.read(&file.key)?, job).take(stamp.size + 1).read_to_end(&mut data)?;
+            job.check()?;
             ensure!(data.len() as u64 == stamp.size, "文件长度已变化，请刷新");
             file.store.checked(&file.key, Some(&stamp))?;
             Ok((Source { file: Some(file), stamp: Some(stamp), converted: false }, data))

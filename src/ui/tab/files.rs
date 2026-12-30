@@ -32,6 +32,37 @@ pub(super) struct SaveAs {
     index: usize,
 }
 
+pub(super) struct Prepared {
+    loaded: Loaded,
+    pictures: Vec<Arc<RenderImage>>,
+    merge: Option<(String, String, usize)>,
+}
+
+impl Prepared {
+    // 转换整张图片和生成合并稿都可能耗时，完成后再交给界面显示。
+    pub(super) fn new(loaded: Loaded, paired: bool, previous: Option<Arc<[u8]>>) -> Self {
+        let mut pictures = vec![];
+        let mut merge = None;
+        match &loaded.data {
+            Data::Image(pic) => pictures = FileUi::picture_data(pic),
+            Data::Text(t) if loaded.mode == Mode::Merge && paired => {
+                let (original, n) = if let Some(base) = &t.base {
+                    text::auto_merge(&base.text, &t.docs[0].text, &t.docs[1].text)
+                } else {
+                    (t.docs[0].text.to_string(), 0)
+                };
+                let (output, conflicts) = match previous.as_deref().and_then(|b| Document::parse(b).ok()) {
+                    Some(doc) => (doc.text.to_string(), 0),
+                    None => (original.clone(), n),
+                };
+                merge = Some((original, output, conflicts));
+            }
+            _ => {}
+        }
+        Self { loaded, pictures, merge }
+    }
+}
+
 pub(super) struct FileUi {
     pub loaded: Option<Loaded>,
     binary: binary::BinaryUi,
@@ -222,6 +253,12 @@ impl FileUi {
 
 impl Tab {
     pub(super) fn install(&mut self, loaded: Loaded, w: &mut Window, cx: &mut Context<Self>) {
+        self.install_prepared(Prepared::new(loaded, self.single.is_none(), None), w, cx);
+    }
+
+    pub(super) fn install_prepared(&mut self, prepared: Prepared, w: &mut Window, cx: &mut Context<Self>) {
+        let Prepared { loaded, pictures, merge } = prepared;
+        let focused = self.focus.contains_focused(w, cx);
         let session = self.session(cx);
         if self
             .merge_link
@@ -239,7 +276,7 @@ impl Tab {
         }
         f.dirty = [false; 3];
         f.only_diff = false;
-        f.pictures.clear();
+        f.pictures = pictures;
         f.viewer = viewer::Viewer::default();
         f.zoom = 0.;
         f.col = 0;
@@ -255,26 +292,11 @@ impl Tab {
                 f.set_editor(i, t.docs[i].text.to_string(), w, cx);
             }
             f.choices = vec![Choice::Left; t.diff.hunks.len()];
-            if self.mode == Mode::Merge && self.single.is_none() {
-                let (out, n) = if let Some(base) = &t.base {
-                    text::auto_merge(&base.text, &t.docs[0].text, &t.docs[1].text)
-                } else {
-                    (t.docs[0].text.to_string(), 0)
-                };
-                f.original_merge = Some(out.clone());
-                if let Some(bytes) = self.merge_link.as_ref().and_then(|link| link.previous.as_deref())
-                    && let Ok(doc) = Document::parse(bytes)
-                {
-                    f.conflicts = 0;
-                    f.set_editor(2, doc.text.to_string(), w, cx);
-                } else {
-                    f.conflicts = n;
-                    f.set_editor(2, out, w, cx);
-                }
+            if let Some((original, output, conflicts)) = merge {
+                f.original_merge = Some(original);
+                f.conflicts = conflicts;
+                f.set_editor(2, output, w, cx);
             }
-        }
-        if let Data::Image(p) = &loaded.data {
-            f.pictures = FileUi::picture_data(p);
         }
         f.loaded = Some(loaded);
         f.reset_rows();
@@ -289,7 +311,9 @@ impl Tab {
                         w,
                         cx,
                     );
-                    e.focus(w, cx);
+                    if focused {
+                        e.focus(w, cx);
+                    }
                 });
             } else if let Some(t) = f.pair()
                 && let Some(pos) = t.diff.rows.iter().position(|r| r.lines[side.index()] == Some(line))
@@ -300,7 +324,7 @@ impl Tab {
             }
         }
         if let Some(side) = self.single {
-            if f.editing {
+            if f.editing && focused {
                 f.editors[side.index()].update(cx, |e, cx| e.focus(w, cx));
             }
             self.info(self.single_summary(side), cx);

@@ -32,45 +32,57 @@ impl Tab {
         }
         #[cfg(windows)]
         {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            use windows::Win32::{Foundation::HWND, System::Com::*};
-
-            let Ok(RawWindowHandle::Win32(handle)) = HasWindowHandle::window_handle(w).map(|h| h.as_raw())
-            else {
-                self.fail("无法打开系统选择窗口", cx);
-                return;
-            };
-            let owner = handle.hwnd.get();
+            use windows::Win32::System::Com::*;
             let computer = current.trim().starts_with(bucolic::storage::DEVICE_ROOT);
             let name = name.to_owned();
-            self.run(
+            let (selected, ready) = async_channel::bounded(1);
+            self.run_task(
+                super::Work::Choose,
                 "正在选择位置",
                 w,
                 cx,
-                move |_, _, _| {
-                    // 系统对话框在独立线程中运行，选择期间保持所属窗口有效。
+                move |_, _, job| {
                     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
-                    let result = choose(HWND(owner as _), kind, title, &name, computer);
+                    let result = choose(kind, title, &name, computer, || {
+                        job.start(0, "正在读取所选位置");
+                        let _ = selected.try_send(job);
+                    });
                     unsafe { CoUninitialize() };
                     result
                 },
                 move |s, path, w, cx| {
                     if let Some(path) = path {
                         apply(s, path, w, cx);
+                    } else {
+                        s.info("已取消选择", cx);
                     }
                 },
             );
+            // 系统窗口关闭后，读取设备名称和上级目录也可能很慢，此时允许立即停止等待。
+            cx.spawn(async move |this, cx| {
+                if let Ok(job) = ready.recv().await {
+                    let _ = this.update(cx, |s, cx| {
+                        if let Some(active) = &mut s.busy
+                            && std::sync::Arc::ptr_eq(&active.job, &job)
+                        {
+                            active.work = super::Work::Read;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
         }
     }
 }
 
 #[cfg(windows)]
 fn choose(
-    owner: windows::Win32::Foundation::HWND,
     kind: Picker,
     title: &str,
     name: &str,
     computer: bool,
+    selected: impl FnOnce(),
 ) -> anyhow::Result<Option<String>> {
     use windows::{
         Win32::{Foundation::ERROR_CANCELLED, System::Com::*, UI::Shell::*},
@@ -98,12 +110,14 @@ fn choose(
             let root: IShellItem = SHGetKnownFolderItem(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None)?;
             dialog.SetFolder(&root)?;
         }
-        if let Err(e) = dialog.Show(Some(owner)) {
+        // 选择框独立运行，不让 Windows 在等候设备时禁用整个主窗口。
+        if let Err(e) = dialog.Show(None) {
             if e.code() == ERROR_CANCELLED.to_hresult() {
                 return Ok(None);
             }
             return Err(e.into());
         }
+        selected();
         if matches!(kind, Picker::Save) {
             bucolic::storage::save_location(&dialog).map(Some)
         } else {

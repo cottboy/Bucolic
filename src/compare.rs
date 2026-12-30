@@ -729,9 +729,11 @@ fn scan_tree(
             .par_iter()
             .map(|dir| {
                 job.check()?;
-                store.list(dir, refresh, stats)
+                let page = store.list_with_progress(dir, refresh, stats, Some(job))?;
+                job.scanned.fetch_add(page.len(), Relaxed);
+                Ok(page)
             })
-            .collect::<Vec<_>>();
+            .collect::<Vec<Result<_>>>();
         let mut next = vec![];
         for (dir, page) in dirs.into_iter().zip(pages) {
             job.check()?;
@@ -745,8 +747,8 @@ fn scan_tree(
                     return Err(e).with_context(|| format!("无法列出 {}", store.path(&dir)));
                 }
             };
-            job.scanned.fetch_add(page.len(), Relaxed);
             for (name, stamp) in page.iter() {
+                job.check()?;
                 let path = combine(&dir, name);
                 if filters.excluded(name, &path) {
                     continue;

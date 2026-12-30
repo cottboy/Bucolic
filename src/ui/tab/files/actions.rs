@@ -402,7 +402,8 @@ impl Tab {
         let protected = converted || image || index == 2 || sheet && ext == "xlsx";
         let original_base = self.loaded.as_ref().map(|v| v.base.clone()).unwrap_or_default();
         let expected = source.and_then(|s| s.stamp.clone());
-        self.run(
+        self.run_task(
+            Work::Read,
             "正在检查保存位置",
             w,
             cx,
@@ -436,7 +437,8 @@ impl Tab {
     fn commit_save(&mut self, data: SaveAs, w: &mut Window, cx: &mut Context<Self>) {
         let index = data.index;
         let file = data.target.clone();
-        self.run(
+        self.run_task(
+            Work::Save,
             "正在保存文件",
             w,
             cx,

@@ -1,6 +1,7 @@
 //! Windows 便携设备。所有机型使用同一套系统接口，设备对象和文件流留在创建它们的线程。
 mod write;
 use super::{Backend, Listing, Reader, listing_issue};
+use crate::job::{Job, Progress};
 use crate::model::{Kind, Stamp, combine, digest, leaf, parent, validate_name};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
@@ -194,7 +195,8 @@ impl Device {
         let (mut device, mut writable) = Self::open(&id)?;
         if writable && !path.is_empty() {
             let volume = path.split('/').next().unwrap();
-            let object = device.resolve(volume, true)?.context("设备中的存储空间已不可用，请重新选择")?;
+            let object =
+                device.resolve(volume, true, None)?.context("设备中的存储空间已不可用，请重新选择")?;
             let values = unsafe { device.properties.GetValues(&HSTRING::from(object), &device.keys)? };
             if let Ok(access) = unsafe { values.GetUnsignedIntegerValue(&WPD_STORAGE_ACCESS_CAPABILITY) } {
                 writable = access == WPD_STORAGE_ACCESS_CAPABILITY_READWRITE.0 as u32;
@@ -280,10 +282,16 @@ impl Device {
         Ok(Some((name, stamp)))
     }
 
-    fn children(&mut self, path: &str, id: &str) -> Result<Listing> {
+    fn children(&mut self, path: &str, id: &str, job: Option<&Job>) -> Result<Listing> {
+        if let Some(job) = job {
+            job.check()?;
+        }
         let objects = unsafe { self.content.EnumObjects(0, &HSTRING::from(id), None) }.context(UNLOCK)?;
         let mut out = Listing::new();
         loop {
+            if let Some(job) = job {
+                job.check()?;
+            }
             let mut batch = [PWSTR::null(); 64];
             let mut count = 0;
             let status = unsafe { objects.Next(&mut batch, &mut count) };
@@ -294,6 +302,9 @@ impl Device {
                 break;
             }
             for child in ids {
+                if let Some(job) = job {
+                    job.check()?;
+                }
                 match self.entry(&child, id) {
                     Ok(Some((name, stamp))) => {
                         let key = combine(path, &name);
@@ -311,19 +322,23 @@ impl Device {
                     Ok(None) => {}
                     Err(e) => listing_issue(&mut out, format!("无法读取设备项目 · {e:#}")),
                 }
+                // 选中深层目录时也要先查找上级目录，查询量和最终找到的文件数分开统计。
+                if let Some(job) = job {
+                    job.inspected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         ensure!(!path.is_empty() || !out.is_empty(), "设备未开放存储空间。{UNLOCK}");
         Ok(out)
     }
 
-    fn resolve(&mut self, path: &str, directory: bool) -> Result<Option<String>> {
+    fn resolve(&mut self, path: &str, directory: bool, job: Option<&Job>) -> Result<Option<String>> {
         let mut id = "DEVICE".to_owned();
         let mut dir = String::new();
         for name in path.split('/').filter(|s| !s.is_empty()) {
             let key = combine(&dir, name);
             if !self.ids.contains_key(&key) {
-                let list = self.children(&dir, &id)?;
+                let list = self.children(&dir, &id, job)?;
                 let Some(item) = list.get(name) else {
                     ensure!(
                         list.values().all(|v| v.issue.is_none()),
@@ -346,11 +361,11 @@ impl Device {
     }
 
     fn directory(&mut self, path: &str) -> Result<String> {
-        self.resolve(path, true)?.context("设备上找不到该目录，请刷新后重新选择")
+        self.resolve(path, true, None)?.context("设备上找不到该目录，请刷新后重新选择")
     }
 
     fn stat(&mut self, path: &str) -> Result<Option<(String, Stamp)>> {
-        let Some(id) = self.resolve(path, false)? else { return Ok(None) };
+        let Some(id) = self.resolve(path, false, None)? else { return Ok(None) };
         let parent_id = self.directory(parent(path))?;
         let (name, stamp) = self.entry(&id, &parent_id)?.context("设备项目不可用")?;
         ensure!(name == leaf(path), "设备上的文件已改名，请刷新");
@@ -444,10 +459,16 @@ impl Backend for Portable {
     }
 
     fn list(&self, key: &str) -> Result<Listing> {
+        self.scan_dir(key, &Progress::new())
+    }
+
+    fn scan_dir(&self, key: &str, job: &Job) -> Result<Listing> {
         let path = relative(key).to_owned();
+        let job = job.clone();
         self.call(move |device| {
-            let id = device.directory(&path)?;
-            device.children(&path, &id)
+            let id =
+                device.resolve(&path, true, Some(&job))?.context("设备上找不到该目录，请刷新后重新选择")?;
+            device.children(&path, &id, Some(&job))
         })
     }
 
