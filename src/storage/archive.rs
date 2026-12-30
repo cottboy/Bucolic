@@ -37,11 +37,14 @@ impl Snapshot {
         atomic_file(path, &serde_json::to_vec(self)?)
     }
 
-    fn children(&self, key: &str) -> Result<Listing> {
+    fn children(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
         let prefix = if key.is_empty() { String::new() } else { format!("{key}/") };
         let mut list = Listing::new();
         for (name, s) in self.files.range(prefix.clone()..) {
             let Some(relative) = name.strip_prefix(&prefix) else { break };
+            if let Some(job) = job {
+                job.inspect_entry()?;
+            }
             if let Some((dir, _)) = relative.split_once('/') {
                 let entry = list.entry(dir.to_string()).or_insert_with(Stamp::dir);
                 ensure!(entry.is_dir(), "文件和文件夹重名，无法展开 {dir}");
@@ -54,8 +57,8 @@ impl Snapshot {
 }
 
 impl Backend for Snapshot {
-    fn list(&self, key: &str) -> Result<Listing> {
-        self.children(key)
+    fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
+        self.children(key, job)
     }
     fn stat(&self, key: &str) -> Result<Option<Stamp>> {
         Ok(self.files.get(key).cloned())
@@ -313,11 +316,11 @@ impl Backend for ZipStore {
         }
         Ok(())
     }
-    fn list(&self, key: &str) -> Result<Listing> {
+    fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
         let mut entries = {
             let state = self.state.lock().unwrap();
             self.check(&state)?;
-            state.index.children(key)?
+            state.index.children(key, job)?
         };
         if let Some(edits) = &self.changes {
             for (k, op) in edits.lock().unwrap().iter().filter(|(k, _)| parent(k) == key) {
@@ -405,7 +408,7 @@ impl Backend for ZipStore {
     fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
         check_expected(Some(old), self.stat(key)?.as_ref())?;
         if old.is_dir() {
-            ensure!(self.list(key)?.is_empty(), "不能删除非空目录");
+            ensure!(self.list(key, None)?.is_empty(), "不能删除非空目录");
         }
         self.modify(key, Change::Remove)
     }
@@ -593,14 +596,14 @@ impl Backend for Packed {
     fn writable(&self) -> bool {
         false
     }
-    fn list(&self, key: &str) -> Result<Listing> {
-        self.index.children(key)
+    fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
+        self.index.children(key, job)
     }
     fn stat(&self, key: &str) -> Result<Option<Stamp>> {
         if let Some(v) = self.index.files.get(key) {
             return Ok(Some(v.clone()));
         }
-        Ok((!self.index.children(key)?.is_empty()).then(Stamp::dir))
+        Ok((!self.index.children(key, None)?.is_empty()).then(Stamp::dir))
     }
     fn read(&self, key: &str) -> Result<Reader> {
         let offset = self.offsets.get(key).context("文件不存在")?;

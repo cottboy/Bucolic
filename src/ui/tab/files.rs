@@ -5,7 +5,7 @@ use bucolic::{
         picture::{Pictures, Transform, View},
         table::GridOptions,
     },
-    model::{Stamp, extension},
+    model::extension,
     text::{self, Choice, Codec},
 };
 use gpui::component::{
@@ -13,6 +13,7 @@ use gpui::component::{
     slider::{Slider, SliderEvent, SliderState, SliderValue},
 };
 
+pub(super) use bucolic::files::SaveAs;
 mod actions;
 mod binary;
 pub(super) use binary::Panel;
@@ -25,13 +26,6 @@ pub(super) enum EditData {
     Replace(Field, Field, bool, bool),
     Table(Field, Field, Field, bool, bool),
 }
-pub(super) struct SaveAs {
-    target: bucolic::storage::FileRef,
-    old: Option<Stamp>,
-    bytes: Arc<Vec<u8>>,
-    index: usize,
-}
-
 pub(super) struct Prepared {
     loaded: Loaded,
     pictures: Vec<Arc<RenderImage>>,

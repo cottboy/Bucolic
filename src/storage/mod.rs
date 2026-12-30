@@ -74,10 +74,7 @@ fn listing_issue(out: &mut Listing, reason: String) {
 
 /// 每个存储只接收已检查的相对路径。列目录必须同时带上大小和时间。
 trait Backend: Send + Sync {
-    fn list(&self, key: &str) -> Result<Listing>;
-    fn scan_dir(&self, key: &str, _job: &crate::job::Job) -> Result<Listing> {
-        self.list(key)
-    }
+    fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing>;
     fn list_tree(&self, _key: &str, _job: &crate::job::Job) -> Result<Listing> {
         bail!("该服务不能批量列出所有子目录")
     }
@@ -447,7 +444,7 @@ impl Store {
         self.list_with_progress(dir, refresh, stats, None)
     }
 
-    pub(crate) fn list_with_progress(
+    pub fn list_with_progress(
         &self,
         dir: &str,
         refresh: bool,
@@ -456,10 +453,7 @@ impl Store {
     ) -> Result<Arc<Listing>> {
         let key = if dir.is_empty() { self.prefix.clone() } else { self.key(dir)? };
         let fetch = || {
-            let mut result = match job {
-                Some(job) => self.backend.scan_dir(&key, job)?,
-                None => self.backend.list(&key)?,
-            };
+            let mut result = self.backend.list(&key, job)?;
             let invalid: Vec<_> = result
                 .keys()
                 .filter_map(|name| validate_name(name).err().map(|e| (name.clone(), e.to_string())))

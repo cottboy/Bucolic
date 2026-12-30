@@ -7,13 +7,35 @@ mod tabs;
 
 use bucolic::{
     config::{Session, Settings},
+    job::{Job, Progress, background},
+    launcher::{Startup, startup},
     model::{Mode, Side},
     storage::Hub,
 };
 use gpui::{prelude::*, *};
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 use style::*;
 use tab::{Slot, Tab, TabEvent};
+
+// 刷新进度不依赖存储设备返回数据，设备没有回应时仍然可以操作界面。
+fn watch_progress<T: 'static>(job: Job, cx: &mut Context<T>, current: fn(&T, &Job) -> bool) {
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+            let active = this.update(cx, |s, cx| {
+                if !current(s, &job) {
+                    return false;
+                }
+                cx.notify();
+                true
+            });
+            if !matches!(active, Ok(true)) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
 
 #[derive(Clone)]
 struct Shared {
@@ -44,6 +66,7 @@ pub struct Shell {
     shared: Shared,
     focus: FocusHandle,
     tabs: Vec<Entity<Tab>>,
+    opening: Vec<(Job, Instant)>,
     tab_scroll: ScrollHandle,
     active: Option<usize>,
     page: Page,
@@ -155,7 +178,7 @@ impl Shell {
     pub fn new(
         config: Settings,
         error: Option<String>,
-        start: Option<Session>,
+        start: Option<Vec<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -177,6 +200,7 @@ impl Shell {
             shared: Shared { settings: Rc::new(RefCell::new(config)), hub: Hub::new() },
             focus,
             tabs: vec![],
+            opening: vec![],
             tab_scroll: ScrollHandle::new(),
             active: None,
             page: Page::Home,
@@ -203,8 +227,15 @@ impl Shell {
         for session in restore.into_iter().take(30) {
             state.open(session, false, window, cx);
         }
-        if let Some(session) = start {
-            state.open(session, true, window, cx);
+        if let Some(args) = start {
+            let options = state.shared.settings.borrow().default_options.clone();
+            state.open_external(window, cx, move || match startup(args)? {
+                Startup::Open(mut session) => {
+                    session.options = options;
+                    Ok(Some(*session))
+                }
+                _ => Ok(None),
+            });
         }
         state
     }
@@ -267,7 +298,7 @@ impl Shell {
         // 打开成功后记入最近列表，不能让界面等待磁盘写完。
         let save = self.shared.settings.borrow().save_request();
         cx.spawn(async move |this, cx| {
-            if let Err(e) = cx.background_spawn(async move { save() }).await {
+            if let Err(e) = background(save).await {
                 let _ = this.update(cx, |s, cx| {
                     s.message = Some(format!("未能保存设置，{e:#}"));
                     cx.notify();
@@ -362,6 +393,14 @@ impl Shell {
     }
 
     fn open(&mut self, session: Session, run: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.add_tab(session, w, cx);
+        self.select(self.tabs.len() - 1, w, cx);
+        if run {
+            tab.update(cx, |tab, cx| tab.load_if_ready(w, cx));
+        }
+    }
+
+    fn add_tab(&mut self, session: Session, w: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
         let tab = cx.new(|cx| Tab::new(session, self.shared.clone(), w, cx));
         cx.subscribe(&tab, |s, _, event, cx| s.start_scroll(event, cx)).detach();
         cx.subscribe_in(&tab, w, |this, tab, event, w, cx| match event {
@@ -443,10 +482,7 @@ impl Shell {
         })
         .detach();
         self.tabs.push(tab.clone());
-        self.select(self.tabs.len() - 1, w, cx);
-        if run {
-            tab.update(cx, |tab, cx| tab.load_if_ready(w, cx));
-        }
+        tab
     }
 
     fn dropped(&mut self, paths: &ExternalPaths, w: &mut Window, cx: &mut Context<Self>) {
@@ -461,16 +497,50 @@ impl Shell {
         for (i, p) in paths.paths().iter().take(2).enumerate() {
             session.paths[i] = p.to_string_lossy().into_owned();
         }
-        // 拖入的网络目录可能要等很久才能确定类型。
+        self.open_external(w, cx, move || {
+            session.mode = bucolic::launcher::auto_mode(&session.paths[0]);
+            Ok(Some(session))
+        });
+    }
+
+    fn open_external(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        detect: impl FnOnce() -> anyhow::Result<Option<Session>> + Send + 'static,
+    ) {
+        let job = Progress::new();
+        let page = self.page;
+        self.opening.push((job.clone(), Instant::now()));
+        watch_progress(job.clone(), cx, |s, current| {
+            s.opening.iter().any(|(job, _)| Arc::ptr_eq(job, current))
+        });
+        cx.notify();
         cx.spawn_in(w, async move |this, cx| {
-            let session = cx
-                .background_spawn(async move {
-                    session.mode = bucolic::launcher::auto_mode(&session.paths[0]);
-                    session
-                })
-                .await;
+            let result = background(detect).await;
             let _ = cx.update(|w, cx| {
-                let _ = this.update(cx, |s, cx| s.open(session, true, w, cx));
+                let _ = this.update(cx, |s, cx| {
+                    let Some(i) = s.opening.iter().position(|(j, _)| Arc::ptr_eq(j, &job)) else { return };
+                    s.opening.remove(i);
+                    match result {
+                        Ok(Some(session)) => {
+                            // 识别期间用户可能已在其他标签工作，后台打开时不抢走焦点。
+                            let tab = s.add_tab(session, w, cx);
+                            if s.active.is_none()
+                                && s.page == page
+                                && s.confirm.is_none()
+                                && s.prefs.remote.is_none()
+                                && s.editing_favorite.is_none()
+                            {
+                                s.select(s.tabs.len() - 1, w, cx);
+                            }
+                            tab.update(cx, |tab, cx| tab.load_if_ready(w, cx));
+                        }
+                        Ok(None) => {}
+                        Err(error) => s.message = Some(format!("无法打开位置，{error:#}")),
+                    }
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -540,6 +610,30 @@ impl Render for Shell {
             .on_drop(cx.listener(Self::dropped));
         if !self.tabs.is_empty() {
             root = root.child(self.tabs_bar(p, cx));
+        }
+        if let Some((_, started)) = self.opening.first() {
+            let note = format!("正在识别文件或文件夹　·　已用 {} 秒", started.elapsed().as_secs());
+            root = root.child(
+                h().px(px(12.))
+                    .gap(px(8.))
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .child(icon("loader-circle", 15., p.accent))
+                    .child(text(note, 13., p.text).flex_1())
+                    .child(
+                        btn(
+                            "stop-opening",
+                            "square",
+                            if self.opening.len() == 1 { "停止" } else { "全部停止" },
+                            Tone::Danger,
+                            p,
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.opening.clear();
+                            cx.notify();
+                        })),
+                    ),
+            );
         }
         if let Some(message) = self.message.clone() {
             root = root.child(

@@ -517,6 +517,7 @@ fn execute(
                 backup,
                 settings.verify || matches!(op.action, Action::Move(_)),
                 settings.resume,
+                false,
                 job,
             )?;
             if matches!(op.action, Action::Move(_)) {
@@ -778,11 +779,14 @@ pub fn save_file(
 ) -> Result<Stamp> {
     let _reservation = Reservation::take([(&file.store, file.key.as_str())])?;
     file.store.checked(&file.key, old)?;
-    if let Some(old) = old {
+    if let Some(old) = old
+        && settings.backup
+    {
+        job.start_bytes(old.size, "正在备份原文件");
         Backup::new(settings.backup)?.preserve(&file.store, &file.key, old, job)?;
     }
     job.check()?;
-    job.start(0, "正在写入文件");
+    job.start_bytes(data.len() as u64, "正在写入文件");
     let stamp = file.put(data, old, job)?;
     file.store.flush();
     Ok(stamp)
@@ -829,7 +833,7 @@ impl Transfer {
         Ok(Self { from, to, source, old })
     }
 
-    fn copy(&self, backup: &Backup, verify: bool, resume: bool, job: &Job) -> Result<Stamp> {
+    fn copy(&self, backup: &Backup, verify: bool, resume: bool, single: bool, job: &Job) -> Result<Stamp> {
         job.check()?;
         ensure!(!self.from.same_as(&self.to), "来源和目标是同一个文件");
         let (source, target) = (&self.from.store, &self.to.store);
@@ -848,20 +852,37 @@ impl Transfer {
             None
         };
         let ready = if let Some(part) = &mut partial {
+            if single {
+                job.start(0, "正在下载文件");
+            }
             Some(part.finish(&self.from, &self.source, job)?)
         } else {
             None
         };
         if let Some(old) = &self.old {
+            if single && backup.folder.is_some() {
+                job.start_bytes(old.size, "正在备份原文件");
+            }
             backup.preserve(target, dst, old, job)?;
         }
         job.check()?;
+        // 批量同步沿用整批文件的进度，单个文件按各阶段的实际工作量显示。
+        if single {
+            if ready.is_some() {
+                job.start(0, "正在写入已下载的文件");
+            } else {
+                job.start_bytes(self.source.size, "正在传输文件");
+            }
+        }
         let data = if let Some(data) = ready { data } else { checked_input(&self.from, &self.source, job)? };
         let stamp = target.write(dst, data, &self.source, self.old.as_ref())?;
         if let Some(part) = partial {
             part.complete();
         }
         if verify {
+            if single {
+                job.start_bytes(self.source.size.saturating_mul(2), "正在核对两侧内容");
+            }
             let (a, b) = rayon::join(|| hash(source, src, job), || hash(target, dst, job));
             ensure!(a? == b?, "写入后的内容核对未通过，源文件已保留");
         }
@@ -869,10 +890,9 @@ impl Transfer {
     }
 
     pub fn run(&self, settings: &Settings, job: &Job) -> Result<Stamp> {
-        job.start(1, "正在传输文件");
+        job.start(0, "正在检查来源和目标");
         let _reservation = Reservation::take([(&self.to.store, self.to.key.as_str())])?;
-        let stamp = self.copy(&Backup::new(settings.backup)?, settings.verify, settings.resume, job)?;
-        job.advance();
+        let stamp = self.copy(&Backup::new(settings.backup)?, settings.verify, settings.resume, true, job)?;
         self.to.store.flush();
         Ok(stamp)
     }

@@ -1,7 +1,7 @@
 //! Windows 便携设备。所有机型使用同一套系统接口，设备对象和文件流留在创建它们的线程。
 mod write;
 use super::{Backend, Listing, Reader, listing_issue};
-use crate::job::{Job, Progress};
+use crate::job::Job;
 use crate::model::{Kind, Stamp, combine, digest, leaf, parent, validate_name};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
@@ -303,7 +303,7 @@ impl Device {
             }
             for child in ids {
                 if let Some(job) = job {
-                    job.check()?;
+                    job.inspect_entry()?;
                 }
                 match self.entry(&child, id) {
                     Ok(Some((name, stamp))) => {
@@ -321,10 +321,6 @@ impl Device {
                     }
                     Ok(None) => {}
                     Err(e) => listing_issue(&mut out, format!("无法读取设备项目 · {e:#}")),
-                }
-                // 选中深层目录时也要先查找上级目录，查询量和最终找到的文件数分开统计。
-                if let Some(job) = job {
-                    job.inspected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -458,17 +454,13 @@ impl Backend for Portable {
         self.writable
     }
 
-    fn list(&self, key: &str) -> Result<Listing> {
-        self.scan_dir(key, &Progress::new())
-    }
-
-    fn scan_dir(&self, key: &str, job: &Job) -> Result<Listing> {
+    fn list(&self, key: &str, job: Option<&Job>) -> Result<Listing> {
         let path = relative(key).to_owned();
-        let job = job.clone();
+        let job = job.cloned();
         self.call(move |device| {
             let id =
-                device.resolve(&path, true, Some(&job))?.context("设备上找不到该目录，请刷新后重新选择")?;
-            device.children(&path, &id, Some(&job))
+                device.resolve(&path, true, job.as_ref())?.context("设备上找不到该目录，请刷新后重新选择")?;
+            device.children(&path, &id, job.as_ref())
         })
     }
 

@@ -2,31 +2,24 @@
 extern crate gpui_kit as gpui;
 mod ui;
 
-use bucolic::{
-    config::Settings,
-    launcher::{Startup, startup},
-};
+use bucolic::{config::Settings, launcher::startup};
 use gpui::{prelude::*, *};
 
 fn main() {
-    let launch = startup(std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect());
-    if matches!(launch, Ok(Startup::Marked)) {
-        return;
-    }
+    let args: Vec<_> = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect();
     let (settings, mut error) = match Settings::load() {
         Ok(cfg) => (cfg, None),
         Err(e) => (Settings::default(), Some(format!("设置未能载入，{e:#}"))),
     };
-    let start = match launch {
-        Ok(Startup::Open(mut s)) => {
-            s.options = settings.default_options.clone();
-            Some(*s)
+    // 右键标记左侧无需窗口。其他位置等窗口打开后再查询，避免启动时等待设备。
+    let start = if args.first().is_some_and(|s| s == "--mark-left") {
+        match startup(args) {
+            Ok(_) => return,
+            Err(e) => error = Some(format!("{e:#}")),
         }
-        Err(e) => {
-            error = Some(format!("{e:#}"));
-            None
-        }
-        _ => None,
+        None
+    } else {
+        (!args.is_empty()).then_some(args)
     };
 
     gpui::application().with_assets(gpui::assets::AllAssets).run(move |cx| {

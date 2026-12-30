@@ -113,7 +113,8 @@ pub(super) struct Preferences {
     draft: Settings,
     backups: Vec<BackupRecord>,
     backup_state: BackupState,
-    pub(super) restoring: Option<bucolic::job::Job>,
+    pub(super) restoring: Option<(Job, Instant)>,
+    clearing: bool,
     page: usize,
 }
 
@@ -128,6 +129,7 @@ impl Preferences {
             backups: vec![],
             backup_state: BackupState::Ready,
             restoring: None,
+            clearing: false,
             page: 0,
         }
     }
@@ -242,14 +244,13 @@ impl Shell {
         let id = form.name.entity_id();
         cx.spawn_in(w, async move |this, cx| {
             let at = Instant::now();
-            let result = cx
-                .background_spawn(async move {
-                    let hub = Hub::new();
-                    hub.connect(&profile, "", &cfg)
-                        .and_then(|s| s.list("", true, &CacheStats::default()))
-                        .map(|v| v.len())
-                })
-                .await;
+            let result = background(move || {
+                let hub = Hub::new();
+                hub.connect(&profile, "", &cfg)
+                    .and_then(|s| s.list("", true, &CacheStats::default()))
+                    .map(|v| v.len())
+            })
+            .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Some(f) = shell.prefs.remote.as_mut().filter(|f| f.name.entity_id() == id) {
                     f.testing = false;
@@ -563,6 +564,35 @@ impl Shell {
 }
 
 impl Shell {
+    fn clear_cache(&mut self, downloads: bool, cx: &mut Context<Self>) {
+        if self.prefs.clearing {
+            return;
+        }
+        self.prefs.clearing = true;
+        self.message = Some("正在清理缓存…".into());
+        let hub = self.shared.hub.clone();
+        cx.spawn(async move |this, cx| {
+            let result = background(move || {
+                hub.clear_cache()?;
+                if downloads {
+                    bucolic::sync::clear_downloads()?;
+                }
+                Ok(())
+            })
+            .await;
+            let _ = this.update(cx, |s, cx| {
+                s.prefs.clearing = false;
+                s.message = Some(match result {
+                    Ok(()) => "已清理缓存".into(),
+                    Err(e) => format!("清理失败，{e:#}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn apply_settings(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let mut cfg = self.shared.config();
         let draft = &self.prefs.draft;
@@ -577,13 +607,14 @@ impl Shell {
         cfg.restore = draft.restore;
         cfg.disk_cache = draft.disk_cache;
         cfg.backup = draft.backup;
-        if !cfg.disk_cache && self.shared.settings.borrow().disk_cache {
-            self.shared.hub.clear_cache()?;
-        }
+        let clear = !cfg.disk_cache && self.shared.settings.borrow().disk_cache;
         cfg.save()?;
         set_theme(&cfg, cx);
         *self.shared.settings.borrow_mut() = cfg;
         self.message = Some("设置已保存".into());
+        if clear {
+            self.clear_cache(false, cx);
+        }
         for t in &self.tabs {
             t.update(cx, |_, cx| cx.notify());
         }
@@ -648,7 +679,7 @@ impl Shell {
                 .child(option("disk","将远端文件列表和同步记录保存在这台电脑上",cfg.disk_cache,|c|c.disk_cache = !c.disk_cache))
                 .child(option("resume","远端大文件下载中断时，暂存已下载部分以便续传",cfg.resume,|c|c.resume = !c.resume))
                 .child(h().gap(px(12.)).child(btn("clear-cache","eraser","清理缓存",Tone::Border,p).on_click(cx.listener(|s,_,_,cx|{
-                    s.message=Some(match s.shared.hub.clear_cache().and_then(|_|bucolic::sync::clear_downloads()){Ok(())=>"已清理缓存".into(),Err(e)=>format!("清理失败，{e:#}")});cx.notify();
+                    s.clear_cache(true,cx);
                 }))).child(text("清除列表、同步记录和未完成的下载，保留原文件和备份。",12.,p.muted))))
             .child(panel(p).child(strong("文件保护",14.,p.text))
                 .child(option("backup","覆盖和删除前，将原文件保存在本机备份中",cfg.backup,|c|c.backup = !c.backup))
@@ -671,24 +702,23 @@ impl Shell {
         self.message = None;
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
-            let (list, failures, first_error) = cx
-                .background_spawn(async move {
-                    let mut failures = 0;
-                    let mut first_error = None;
-                    // 仅处理确认时的列表，之后新生成的备份会保留。
-                    for record in remove {
-                        if let Err(error) = record.remove() {
-                            failures += 1;
-                            first_error.get_or_insert(error);
-                        }
+            let result = background(move || {
+                let mut failures = 0;
+                let mut first_error = None;
+                // 仅处理确认时的列表，之后新生成的备份会保留。
+                for record in remove {
+                    if let Err(error) = record.remove() {
+                        failures += 1;
+                        first_error.get_or_insert(error);
                     }
-                    (Backup::list(), failures, first_error)
-                })
-                .await;
+                }
+                Ok((Backup::list()?, failures, first_error))
+            })
+            .await;
             let _ = this.update(cx, |s, cx| {
                 s.prefs.backup_state = BackupState::Ready;
-                match list {
-                    Ok(list) => {
+                match result {
+                    Ok((list, failures, first_error)) => {
                         s.prefs.backups = list;
                         s.prefs.page = s.prefs.page.min(s.prefs.backups.len().saturating_sub(1) / 50);
                         if let Some(error) = first_error {
@@ -706,6 +736,18 @@ impl Shell {
         .detach();
     }
 
+    fn begin_restore(&mut self, cx: &mut Context<Self>) -> Job {
+        let job = Progress::new();
+        job.start(0, "正在核对并恢复备份");
+        self.prefs.restoring = Some((job.clone(), Instant::now()));
+        watch_progress(job.clone(), cx, |s, task| {
+            s.prefs.restoring.as_ref().is_some_and(|(job, _)| Arc::ptr_eq(job, task))
+        });
+        self.message = None;
+        cx.notify();
+        job
+    }
+
     fn export_group(&mut self, record: &BackupRecord, w: &mut Window, cx: &mut Context<Self>) {
         let items: Vec<_> = self.prefs.backups.iter().filter(|v| record.same_group(v)).cloned().collect();
         let n = items.len();
@@ -718,12 +760,9 @@ impl Shell {
                 if s.prefs.restoring.is_some() || s.prefs.deleting_backups() {
                     return;
                 }
-                let job = Progress::new();
-                s.prefs.restoring = Some(job.clone());
-                s.message = Some(format!("正在核对并恢复 {n} 个文件…"));
-                cx.notify();
+                let job = s.begin_restore(cx);
                 cx.spawn_in(w, async move |this, cx| {
-                    let result = cx.background_spawn(async move { restore_group(&items, &dest, &job) }).await;
+                    let result = background(move || restore_group(&items, &dest, &job)).await;
                     let _ = this.update(cx, |s, cx| {
                         s.prefs.restoring = None;
                         s.message = Some(match result {
@@ -759,18 +798,14 @@ impl Shell {
         if self.prefs.restoring.is_some() || self.prefs.deleting_backups() {
             return;
         }
-        let job = Progress::new();
-        self.prefs.restoring = Some(job.clone());
-        self.message = Some("正在核对并恢复备份…".into());
-        cx.notify();
+        let job = self.begin_restore(cx);
         cx.spawn_in(w, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let file = hub.file(&dest.display().to_string(), &config)?;
-                    let existing = file.stat()?;
-                    restore_file(&record, &file, existing.as_ref(), &job)
-                })
-                .await;
+            let result = background(move || {
+                let file = hub.file(&dest.display().to_string(), &config)?;
+                let existing = file.stat()?;
+                restore_file(&record, &file, existing.as_ref(), &job)
+            })
+            .await;
             let _ = this.update(cx, |s, cx| {
                 s.prefs.restoring = None;
                 s.message = Some(match result {
@@ -822,15 +857,18 @@ impl Shell {
                 13.,
                 p.muted,
             ));
-        if self.prefs.restoring.is_some() {
-            return body.child(btn("cancel-restore", "square", "停止恢复", Tone::Danger, p).on_click(
-                cx.listener(|s, _, _, cx| {
-                    if let Some(job) = &s.prefs.restoring {
-                        job.cancel();
-                    }
-                    cx.notify();
-                }),
-            ));
+        if let Some((job, at)) = &self.prefs.restoring {
+            let detail = format!("{} · 已用 {} 秒", job.description(*at), at.elapsed().as_secs());
+            return body.child(text(detail, 13., p.text)).child(
+                btn("cancel-restore", "square", "停止恢复", Tone::Danger, p).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        if let Some((job, _)) = &s.prefs.restoring {
+                            job.cancel();
+                        }
+                        cx.notify();
+                    },
+                )),
+            );
         }
         if n == 0 {
             body = body.child(empty(

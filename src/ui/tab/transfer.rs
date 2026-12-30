@@ -74,7 +74,8 @@ impl Tab {
         }
         let dest = transfer.to.path();
         let written = Arc::new(transfer.to.clone());
-        self.run(
+        self.run_task(
+            Work::Save,
             "正在传输文件",
             w,
             cx,

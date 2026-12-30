@@ -162,7 +162,7 @@ impl<T: TlsStream> Read for Download<T> {
 }
 
 impl Backend for Ftps {
-    fn list(&self, key: &str) -> Result<Listing> {
+    fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
         self.use_conn(|conn| {
             let arg = (!key.is_empty()).then_some(key);
             let (lines, mlsd) = match conn.mlsd(arg) {
@@ -172,6 +172,9 @@ impl Backend for Ftps {
             };
             let mut entries = Listing::new();
             for line in lines {
+                if let Some(job) = job {
+                    job.inspect_entry()?;
+                }
                 let f =
                     if mlsd {
                         if line.split_whitespace().next().unwrap_or("").split(';').any(|v| {

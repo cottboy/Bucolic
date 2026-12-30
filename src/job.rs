@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use std::{
     io::{self, Read},
     sync::{
@@ -13,6 +13,8 @@ pub struct Progress {
     pub done: AtomicUsize,
     pub total: AtomicUsize,
     pub bytes: AtomicU64,
+    byte_start: AtomicU64,
+    byte_total: AtomicU64,
     pub resumed: AtomicU64,
     pub retries: AtomicUsize,
     pub scanned: AtomicUsize,
@@ -27,15 +29,51 @@ pub struct Progress {
 
 pub type Job = Arc<Progress>;
 
+/// 耗时的文件和设备操作独立运行，只把最终结果交回调用方。
+/// 即使系统调用迟迟不返回，也不占用界面和定时刷新用的线程。
+pub async fn background<T: Send + 'static>(task: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::Builder::new().name("Bucolic 文件任务".into()).stack_size(12 * 1024 * 1024).spawn(
+        move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                .unwrap_or_else(|_| Err(anyhow!("任务意外中断，请检查文件状态")));
+            let _ = tx.try_send(result);
+        },
+    )?;
+    rx.recv().await.unwrap_or_else(|_| Err(anyhow!("文件任务意外停止")))
+}
+
 impl Progress {
     pub fn new() -> Job {
         Arc::new(Self::default())
     }
 
     pub fn start(&self, total: usize, detail: impl Into<String>) {
+        self.byte_total.store(0, Relaxed);
         self.total.store(total, Relaxed);
         self.done.store(0, Relaxed);
         *self.detail.lock().unwrap() = detail.into();
+    }
+
+    /// 只统计当前阶段的数据量，避免把之前备份旧文件的大小算进新文件。
+    pub fn start_bytes(&self, size: u64, detail: &'static str) {
+        self.start(0, detail);
+        self.byte_start.store(self.bytes.load(Relaxed), Relaxed);
+        self.byte_total.store(size, Relaxed);
+    }
+
+    fn byte_progress(&self) -> Option<(u64, u64)> {
+        let total = self.byte_total.load(Relaxed);
+        let n = self.bytes.load(Relaxed).saturating_sub(self.byte_start.load(Relaxed));
+        (total > 0).then_some((n.min(total), total))
+    }
+
+    pub fn fraction(&self) -> Option<f32> {
+        if let Some((n, total)) = self.byte_progress() {
+            return Some(n as f32 / total as f32);
+        }
+        let total = self.total.load(Relaxed);
+        (total > 0).then(|| self.done.load(Relaxed).min(total) as f32 / total as f32)
     }
 
     pub fn pause(&self, pause: bool) {
@@ -66,6 +104,12 @@ impl Progress {
         self.done.fetch_add(1, Relaxed);
     }
 
+    pub(crate) fn inspect_entry(&self) -> Result<()> {
+        self.check()?;
+        self.inspected.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
     pub fn description(&self, started: Instant) -> String {
         if self.cancelled.load(Relaxed) {
             return "正在停止，请等待当前请求结束…".into();
@@ -80,11 +124,15 @@ impl Progress {
         } else {
             self.detail.try_lock().map(|s| s.clone()).unwrap_or_else(|_| "正在处理".into())
         }];
-        if total > 0 {
+        let size = crate::model::format_size;
+        let byte_progress = self.byte_progress();
+        if let Some((done, total)) = byte_progress {
+            parts.push(format!("{} / {}", size(done), size(total)));
+        } else if total > 0 {
             parts.push(format!("{done} / {total}"));
         } else {
-            if inspected > 0 {
-                parts.push(format!("已查询设备上的 {inspected} 项"));
+            if inspected > scanned {
+                parts.push(format!("已检查 {inspected} 项"));
             }
             if scanned > 0 {
                 parts.push(format!("已找到 {scanned} 项"));
@@ -95,12 +143,12 @@ impl Progress {
             parts.push(format!("已续传 {}", crate::model::format_size(resumed)));
         }
         if n > 0 {
-            let size = crate::model::format_size;
-            parts.push(format!(
-                "{} · {}/秒",
-                size(n),
-                size((n as f64 / started.elapsed().as_secs_f64().max(0.1)) as u64)
-            ));
+            let rate = size((n as f64 / started.elapsed().as_secs_f64().max(0.1)) as u64);
+            if byte_progress.is_some() {
+                parts.push(format!("{rate}/秒"));
+            } else {
+                parts.push(format!("{} · {rate}/秒", size(n)));
+            }
         }
         parts.join("    ")
     }

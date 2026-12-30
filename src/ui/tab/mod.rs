@@ -10,7 +10,7 @@ use bucolic::{
     compare::Comparison,
     config::{Options, Session, Settings},
     files::{Data, Loaded, Source, TextPair},
-    job::{Job, Progress},
+    job::{Job, Progress, background},
     merge::{FolderMerge, MergePlan},
     model::{Mode, Side, format_size, leaf},
     storage::Hub,
@@ -89,7 +89,7 @@ enum Dialog {
     FileTools,
     Rename(Side, usize, Field),
     EditData(files::EditData),
-    SaveAs(files::SaveAs),
+    SaveAs(Box<files::SaveAs>),
 }
 
 pub(super) struct Tab {
@@ -337,48 +337,18 @@ impl Tab {
         self.busy = Some(Active { job: job.clone(), started: Instant::now(), work });
         let settings = self.shared.config();
         let hub = self.shared.hub.clone();
-        let tick = job.clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(200)).await;
-                if this
-                    .update(cx, |s, cx| {
-                        if !s.current_job(&tick) {
-                            return false;
-                        }
-                        cx.notify();
-                        true
-                    })
-                    .ok()
-                    != Some(true)
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+        super::watch_progress(job.clone(), cx, Self::current_job);
         cx.spawn_in(w, async move |this, cx| {
             let current = job.clone();
-            let (tx, rx) = async_channel::bounded(1);
-            let spawned = std::thread::Builder::new()
-                .name("Bucolic 工作线程".into())
-                .stack_size(12 * 1024 * 1024)
-                .spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        job.check()?;
-                        let value = task(hub, settings, job.clone())?;
-                        if !matches!(work, Work::Save | Work::Other) {
-                            job.check()?;
-                        }
-                        Ok(value)
-                    }))
-                    .unwrap_or_else(|_| Err(anyhow!("无法处理这个文件，原文件未主动删除")));
-                    let _ = tx.send_blocking(result);
-                });
-            let result = match spawned {
-                Ok(_) => rx.recv().await.unwrap_or_else(|_| Err(anyhow!("工作线程意外停止"))),
-                Err(e) => Err(e.into()),
-            };
+            let result = background(move || {
+                job.check()?;
+                let value = task(hub, settings, job.clone())?;
+                if !matches!(work, Work::Save | Work::Other) {
+                    job.check()?;
+                }
+                Ok(value)
+            })
+            .await;
             let _ = cx.update(move |w, cx| {
                 let _ = this.update(cx, |s, cx| {
                     // 已停止的慢请求可能在下一次打开之后才返回，不能清掉新任务或替换内容。
@@ -828,15 +798,19 @@ impl Tab {
                 return base.child(text("请在系统窗口中选择位置或取消", 12.5, p.text));
             }
             let paused = active.job.paused.load(Relaxed);
-            let done = active.job.done.load(Relaxed);
-            let total = active.job.total.load(Relaxed);
             base.child(icon("loader-circle", 15., p.accent))
                 .child(cut(active.job.description(active.started), 12.5, p.text).flex_1())
                 .child(text(format!("已用 {} 秒", active.started.elapsed().as_secs()), 12., p.muted))
-                .when(total > 0, |b| {
-                    b.child(div().h(px(5.)).w(px(170.)).rounded_full().overflow_hidden().bg(p.line).child(
-                        div().h_full().bg(p.primary).w(relative((done as f32 / total as f32).min(1.))),
-                    ))
+                .when_some(active.job.fraction(), |b, fraction| {
+                    b.child(
+                        div()
+                            .h(px(5.))
+                            .w(px(170.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(p.line)
+                            .child(div().h_full().bg(p.primary).w(relative(fraction))),
+                    )
                 })
                 .child(
                     btn(
@@ -909,10 +883,6 @@ impl Tab {
             return;
         }
         if self.waiting() {
-            if k.key == "escape" && self.busy.as_ref().is_some_and(|a| a.work == Work::Read) {
-                self.stop(cx);
-                cx.stop_propagation();
-            }
             return;
         }
         if self.mode == Mode::Hex && self.file.loaded.is_some() {

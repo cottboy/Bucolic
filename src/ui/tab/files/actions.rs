@@ -1,6 +1,8 @@
 use super::*;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, ensure};
+use bucolic::files::SaveRequest;
+use gpui::component::input::Rope;
 
 impl Tab {
     pub(in crate::ui::tab) fn paste_text(&mut self, side: Side, w: &mut Window, cx: &mut Context<Self>) {
@@ -250,28 +252,11 @@ impl Tab {
         cx.emit(TabEvent::Refresh);
     }
 
-    fn file_bytes(&self, index: usize, cx: &App) -> Result<Vec<u8>> {
+    fn save_request(&self, index: usize, cx: &App) -> Result<SaveRequest<Rope>> {
         let loaded = self.file.loaded.as_ref().context("请先打开文件")?;
-        match &loaded.data {
-            Data::Text(t) => {
-                let doc = &t.docs[if index == 2 { 0 } else { index }];
-                let value = self.file.editor_text(index, cx);
-                if index == 2 {
-                    ensure!(
-                        !value.lines().any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ")),
-                        "合并区仍有未解决的冲突，请先处理标记行"
-                    );
-                }
-                if !self.file.dirty[index] && index < 2 {
-                    return doc.encoded();
-                }
-                doc.codec.encode(&text::normalize_eol(&value, doc.eol))
-            }
-            Data::Hex(h) => Ok(h.bytes[index].as_ref().clone()),
-            Data::Table(t) => t.export(Side::BOTH[index], t.books[index].delimiter),
-            Data::Image(p) => p.png(),
-            _ => bail!("这里可以导出报告"),
-        }
+        let edit =
+            (index == 2 || self.file.dirty[index]).then(|| self.file.editors[index].read(cx).text().clone());
+        loaded.save_request(index, edit)
     }
 
     pub(in crate::ui::tab) fn save_current(&mut self, save_as: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -296,21 +281,9 @@ impl Tab {
         };
         let source = loaded.sources.get(index);
         let original = source.map(Source::path).unwrap_or_default();
-        let converted =
-            source.is_some_and(|s| s.converted || s.file.as_ref().is_some_and(|f| !f.store.writable()));
+        let converted = source.is_some_and(Source::needs_copy);
         let sheet = self.mode == Mode::Table;
         let image = self.mode == Mode::Image;
-        let bytes = if sheet {
-            vec![]
-        } else {
-            match self.file_bytes(index, cx) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.fail(format!("{e:#}"), cx);
-                    return;
-                }
-            }
-        };
         let path = if index == 2 { value(&self.output, cx).trim().to_owned() } else { original.clone() };
         let must_choose = save_as
             || path.is_empty()
@@ -338,95 +311,31 @@ impl Tab {
                 "未命名.txt"
             };
             self.choose_location(Picker::Save, default_name, &path, w, cx, move |s, dest, w, cx| {
-                s.prepare_save(dest, bytes, index, w, cx);
+                s.prepare_save(dest, index, w, cx);
             });
             return;
         }
-        self.prepare_save(path, bytes, index, w, cx);
+        self.prepare_save(path, index, w, cx);
     }
 
-    fn prepare_save(
-        &mut self,
-        path: String,
-        bytes: Vec<u8>,
-        index: usize,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(loaded) = &self.file.loaded else { return };
-        let source = loaded.sources.get(index);
-        let original = source.map(Source::path).unwrap_or_default();
-        let converted =
-            source.is_some_and(|s| s.converted || s.file.as_ref().is_some_and(|f| !f.store.writable()));
-        let sheet = self.mode == Mode::Table;
-        let image = self.mode == Mode::Image;
-        let ext = extension(&path);
-        if image && ext != "png" {
-            self.fail("图片请使用 .png 文件名", cx);
-            return;
-        }
-        let bytes = if let Data::Table(grid) = &loaded.data {
-            let book = &grid.books[index];
-            let result = match ext.as_str() {
-                "xlsx" => book.xlsx(),
-                "csv" | "tsv" if book.sheets.len() > 1 => {
-                    self.fail("这份工作簿有多张表，请另存为 .xlsx 以保留所有表格", cx);
-                    return;
-                }
-                "csv" | "tsv" => {
-                    let delim = if ext == "tsv" {
-                        b'\t'
-                    } else if extension(&original) == "csv" {
-                        book.delimiter
-                    } else {
-                        b','
-                    };
-                    grid.export(Side::BOTH[index], delim)
-                }
-                _ => {
-                    self.fail("表格请另存为 .xlsx、.csv 或 .tsv", cx);
-                    return;
-                }
-            };
-            match result {
-                Ok(v) => v,
-                Err(e) => {
-                    self.fail(format!("无法导出表格，{e:#}"), cx);
-                    return;
-                }
+    fn prepare_save(&mut self, path: String, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let request = match self.save_request(index, cx) {
+            Ok(request) => request,
+            Err(error) => {
+                self.fail(format!("{error:#}"), cx);
+                return;
             }
-        } else {
-            bytes
         };
-        let inputs = loaded.sources.clone();
-        let protected = converted || image || index == 2 || sheet && ext == "xlsx";
-        let original_base = self.loaded.as_ref().map(|v| v.base.clone()).unwrap_or_default();
-        let expected = source.and_then(|s| s.stamp.clone());
+        let base = self.loaded.as_ref().map(|v| v.base.clone()).unwrap_or_default();
         self.run_task(
             Work::Read,
-            "正在检查保存位置",
+            "正在准备保存内容",
             w,
             cx,
-            move |hub, settings, _| {
-                let target = hub.file(&path, &settings)?;
-                let same = index < 2 && inputs[index].file.as_ref().is_some_and(|f| f.same_as(&target));
-                if index == 2 && !original_base.is_empty() {
-                    ensure!(
-                        !hub.file(&original_base, &settings)?.same_as(&target),
-                        "合并结果不能覆盖共同原稿"
-                    );
-                }
-                ensure!(
-                    !(protected && inputs.iter().filter_map(|s| s.file.as_ref()).any(|f| f.same_as(&target))),
-                    "请另选保存位置，避免覆盖原始文件"
-                );
-                let old = if same { expected } else { target.stat()? };
-                ensure!(old.as_ref().is_none_or(|s| s.file()), "不能覆盖目录或链接");
-                Ok(SaveAs { target, old, bytes: Arc::new(bytes), index })
-            },
+            move |hub, settings, job| request.prepare(&hub, &settings, &path, &base, &job),
             |s, data, w, cx| {
                 if data.old.is_some() {
-                    s.show(Dialog::SaveAs(data), cx);
+                    s.show(Dialog::SaveAs(Box::new(data)), cx);
                 } else {
                     s.commit_save(data, w, cx);
                 }
@@ -442,11 +351,8 @@ impl Tab {
             "正在保存文件",
             w,
             cx,
-            move |_, cfg, job| {
-                let bytes = Arc::unwrap_or_clone(data.bytes);
-                bucolic::sync::save_file(&data.target, bytes, data.old.as_ref(), &cfg, &job)
-            },
-            move |s, stamp, w, cx| {
+            move |_, cfg, job| data.commit(&cfg, &job),
+            move |s, (stamp, document), w, cx| {
                 let path = file.path();
                 cx.emit(TabEvent::Written(Arc::new(file.clone())));
                 if index == 2 {
@@ -459,10 +365,10 @@ impl Tab {
                     if let Data::Hex(h) = &mut loaded.data {
                         h.mark_saved(Side::BOTH[index]);
                     }
-                    if let Data::Text(t) = &mut loaded.data {
-                        let old = &t.docs[index];
-                        t.docs[index] = old
-                            .with_text(text::normalize_eol(&s.file.editors[index].read(cx).value(), old.eol));
+                    if let Data::Text(t) = &mut loaded.data
+                        && let Some(doc) = document
+                    {
+                        t.docs[index] = doc;
                     }
                 }
                 s.file.dirty[index] = false;
@@ -491,7 +397,7 @@ impl Tab {
                 format!(
                     "现有文件 {}，保存后 {}",
                     format_size(s.old.as_ref().map_or(0, |v| v.size)),
-                    format_size(s.bytes.len() as u64)
+                    format_size(s.size())
                 ),
                 13.,
                 p.muted,
@@ -514,7 +420,7 @@ impl Tab {
                 btn("overwrite", "save", "确认保存", Tone::Primary, p).on_click(cx.listener(
                     |s, _, w, cx| {
                         if let Some(Dialog::SaveAs(data)) = s.modal.take() {
-                            s.commit_save(data, w, cx);
+                            s.commit_save(*data, w, cx);
                         }
                     },
                 )),
@@ -1008,7 +914,7 @@ impl Tab {
                 !loaded.sources.iter().any(|s| s.converted),
                 "提取或格式化后的文字请单独保存，以免覆盖原格式"
             );
-            let data: Arc<[u8]> = self.file_bytes(2, cx)?.into();
+            let data: Arc<[u8]> = self.save_request(2, cx)?.merge_bytes()?.into();
             let parent = link.owner.upgrade().context("原来的合并窗口已关闭，请单独保存")?;
             parent.update(cx, |s, cx| s.receive_edit(&link, data.clone(), cx))?;
             if let Some(stored) = &mut self.merge_link {

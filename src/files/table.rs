@@ -7,6 +7,7 @@ use calamine::{Reader, open_workbook_auto_from_rs};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::Cursor,
+    sync::Arc,
 };
 
 #[derive(Clone, Default)]
@@ -117,7 +118,7 @@ struct RowChange {
 
 #[derive(Clone)]
 pub struct Grid {
-    pub books: [Book; 2],
+    pub books: [Arc<Book>; 2],
     pub sheets: [usize; 2],
     pub opts: GridOptions,
     pub columns: Vec<[Option<usize>; 2]>,
@@ -154,7 +155,7 @@ fn equal(a: &str, b: &str, opts: &GridOptions) -> bool {
 impl Grid {
     pub fn new(books: [Book; 2]) -> Result<Self> {
         let mut g = Self {
-            books,
+            books: books.map(Arc::new),
             sheets: [0, 0],
             opts: GridOptions::default(),
             columns: vec![],
@@ -303,7 +304,7 @@ impl Grid {
     fn apply(&mut self, change: &RowChange, forward: bool) -> Result<()> {
         let s = change.side.index();
         let apply = |grid: &mut Self, forward: bool| {
-            let rows = &mut grid.books[s].sheets[change.sheet].rows;
+            let rows = &mut Arc::make_mut(&mut grid.books[s]).sheets[change.sheet].rows;
             match (&change.before, forward) {
                 (Some(_), true) => rows[change.at].clone_from(&change.after),
                 (Some(old), false) => rows[change.at].clone_from(old),
@@ -393,18 +394,20 @@ impl Grid {
         }
         self.replace_row(from.other(), row, line)
     }
+}
 
-    pub fn export(&self, side: Side, delimiter: u8) -> Result<Vec<u8>> {
-        let book = &self.books[side.index()];
+impl Book {
+    pub fn export(&self, sheet: usize, delimiter: u8) -> Result<Vec<u8>> {
+        let rows = &self.sheets.get(sheet).context("工作表不存在")?.rows;
         let mut csv = csv::WriterBuilder::new()
             .delimiter(delimiter)
             .flexible(true)
-            .terminator(if book.crlf { csv::Terminator::CRLF } else { csv::Terminator::Any(b'\n') })
+            .terminator(if self.crlf { csv::Terminator::CRLF } else { csv::Terminator::Any(b'\n') })
             .from_writer(vec![]);
-        for row in &self.sheet(side).rows {
+        for row in rows {
             csv.write_record(row)?;
         }
-        book.codec.encode(&String::from_utf8(csv.into_inner()?)?)
+        self.codec.encode(&String::from_utf8(csv.into_inner()?)?)
     }
 }
 

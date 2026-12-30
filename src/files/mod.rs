@@ -1,5 +1,7 @@
 pub mod info;
 pub mod picture;
+mod save;
+pub use save::{SaveAs, SaveRequest};
 pub mod table;
 
 use crate::{
@@ -126,10 +128,16 @@ impl Loaded {
                 "文件超出当前查看器 {} 的限制，可使用文件夹逐字节核对",
                 format_size(limit)
             );
+            if session.single_side().is_some() {
+                job.start_bytes(stamp.size, "正在读取文件");
+            }
             let mut data = Vec::with_capacity(stamp.size as usize);
             Metered::new(file.store.read(&file.key)?, job).take(stamp.size + 1).read_to_end(&mut data)?;
             job.check()?;
             ensure!(data.len() as u64 == stamp.size, "文件长度已变化，请刷新");
+            if session.single_side().is_some() {
+                job.start(0, "正在核对文件信息");
+            }
             file.store.checked(&file.key, Some(&stamp))?;
             Ok((Source { file: Some(file), stamp: Some(stamp), converted: false }, data))
         };

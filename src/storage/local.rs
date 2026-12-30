@@ -70,11 +70,14 @@ impl Local {
 }
 
 impl Backend for Local {
-    fn list(&self, key: &str) -> Result<Listing> {
+    fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
         let path = self.path(key)?;
         ensure!(stamp(fs::symlink_metadata(&path)?).is_dir(), "已跳过目录链接");
         let mut out = Listing::new();
         for (i, item) in fs::read_dir(&path)?.enumerate() {
+            if let Some(job) = job {
+                job.inspect_entry()?;
+            }
             let item = match item {
                 Ok(item) => item,
                 Err(e) => {

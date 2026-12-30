@@ -127,10 +127,13 @@ impl Cloud {
 }
 
 impl Backend for Cloud {
-    fn list(&self, key: &str) -> Result<Listing> {
+    fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
         let prefix = directory(key);
         let mut out = Listing::new();
         for item in self.op.lister(&prefix)? {
+            if let Some(job) = job {
+                job.inspect_entry()?;
+            }
             let entry = item?;
             let full = entry.path().trim_end_matches('/');
             if full == key {
@@ -153,7 +156,7 @@ impl Backend for Cloud {
         let options = opendal::options::ListOptions { recursive: true, ..Default::default() };
         let mut out = Listing::new();
         for item in self.op.lister_options(&prefix, options)? {
-            job.check()?;
+            job.inspect_entry()?;
             let entry = item?;
             let full = entry.path().trim_end_matches('/');
             if full == key {
@@ -220,7 +223,7 @@ impl Backend for Cloud {
     }
     fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
         if old.is_dir() {
-            ensure!(self.list(key)?.is_empty(), "目录中仍有内容，取消删除");
+            ensure!(self.list(key, None)?.is_empty(), "目录中仍有内容，取消删除");
             if !self.virtual_dirs() {
                 self.op.delete(&directory(key))?;
             }

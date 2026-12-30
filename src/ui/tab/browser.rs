@@ -143,7 +143,8 @@ impl Tab {
         let Some(Dialog::Browser(b)) = &self.modal else { return };
         let id = b.address.entity_id();
         let root = b.root.clone();
-        self.run(
+        self.run_task(
+            Work::Read,
             "正在读取远端目录",
             w,
             cx,
@@ -153,7 +154,7 @@ impl Tab {
                 }
                 let store = hub.folder(&root, &cfg)?;
                 let stats = CacheStats::default();
-                let list = match store.list(&dir, refresh, &stats) {
+                let list = match store.list_with_progress(&dir, refresh, &stats, Some(&job)) {
                     Ok(list) => list,
                     Err(error) => return Ok((dir, Err(format!("{error:#}")), 0, false)),
                 };
@@ -452,7 +453,10 @@ impl Tab {
         if self.error {
             body = body.child(text(self.status.clone(), 13., p.red));
         }
-        let note = if self.working() { "正在读取，请稍候" } else { &b.note };
+        let note = self.busy.as_ref().map_or_else(
+            || b.note.clone(),
+            |a| format!("{} · {} 秒", a.job.description(a.started), a.started.elapsed().as_secs()),
+        );
         let action = if b.folder {
             if b.selected.is_some() { "选择此文件夹" } else { "使用当前目录" }
         } else {
@@ -461,9 +465,13 @@ impl Tab {
         let footer = h()
             .w_full()
             .gap(px(9.))
-            .child(text(note.to_string(), 12., p.muted))
-            .child(flex())
-            .child(self.cancel("取消", p, cx))
+            .child(cut(note, 12., p.muted).flex_1())
+            .child(if self.busy.as_ref().is_some_and(|a| a.work == Work::Read) {
+                btn("stop-list", "square", "停止", Tone::Danger, p)
+                    .on_click(cx.listener(|s, _, _, cx| s.stop(cx)))
+            } else {
+                self.cancel("取消", p, cx)
+            })
             .child(
                 btn("browse-choose", "check", action, Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.use_selection(w, cx))),

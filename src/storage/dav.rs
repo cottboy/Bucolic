@@ -171,7 +171,12 @@ impl Dav {
         }
     }
 
-    fn properties(&self, key: &str, children: bool) -> Result<Option<(Option<Stamp>, Listing)>> {
+    fn properties(
+        &self,
+        key: &str,
+        children: bool,
+        job: Option<&crate::job::Job>,
+    ) -> Result<Option<(Option<Stamp>, Listing)>> {
         let mut u = self.url(key, children);
         let send = |url: Url| {
             self.request("PROPFIND", url)
@@ -213,6 +218,9 @@ impl Dav {
         let mut list = Listing::new();
         let mut own = None;
         for item in items.items {
+            if let Some(job) = job {
+                job.inspect_entry()?;
+            }
             let href = u.join(&item.href)?;
             ensure!(
                 href.origin() == u.origin() && href.query().is_none() && href.fragment().is_none(),
@@ -241,14 +249,14 @@ impl Dav {
 }
 
 impl Backend for Dav {
-    fn list(&self, key: &str) -> Result<Listing> {
-        let (own, list) = self.properties(key, true)?.context("远端目录不存在")?;
+    fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
+        let (own, list) = self.properties(key, true, job)?.context("远端目录不存在")?;
         ensure!(own.is_none_or(|s| s.is_dir()), "所选位置不是文件夹");
         Ok(list)
     }
 
     fn stat(&self, key: &str) -> Result<Option<Stamp>> {
-        Ok(self.properties(key, false)?.and_then(|v| v.0))
+        Ok(self.properties(key, false, None)?.and_then(|v| v.0))
     }
 
     fn read(&self, key: &str) -> Result<Reader> {
@@ -326,7 +334,7 @@ impl Backend for Dav {
 
     fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
         if old.is_dir() {
-            ensure!(self.list(key)?.is_empty(), "目录中仍有文件，已跳过删除");
+            ensure!(self.list(key, None)?.is_empty(), "目录中仍有文件，已跳过删除");
         }
         let req = self.request("DELETE", self.url(key, old.is_dir()));
         check(self.conditional(req, Some(old)).send()?)?;
