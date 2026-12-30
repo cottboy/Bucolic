@@ -8,6 +8,8 @@ pub(crate) use guard::Reservation;
 mod local;
 #[cfg(windows)]
 mod portable;
+#[cfg(windows)]
+pub use portable::shell_location;
 
 use crate::{
     config::{Profile, Protocol, Settings},
@@ -28,7 +30,7 @@ use std::{
 
 pub const PHONE_ROOT: &str = "mtp://";
 
-pub fn phone_key(location: &str) -> Result<String> {
+fn phone_key(location: &str) -> Result<String> {
     let raw = location.strip_prefix(PHONE_ROOT).context("手机地址应以 mtp:// 开头")?.trim_end_matches('/');
     if raw.is_empty() {
         return Ok(String::new());
@@ -45,7 +47,7 @@ pub fn phone_key(location: &str) -> Result<String> {
     Ok(path)
 }
 
-pub fn phone_address(path: &str) -> String {
+fn phone_address(path: &str) -> String {
     let escaped = path.replace('%', "%25").replace('#', "%23").replace(' ', "%20").replace('@', "%40");
     format!("{PHONE_ROOT}{escaped}")
 }
@@ -170,6 +172,7 @@ impl Hub {
             #[cfg(windows)]
             {
                 let prefix = phone_key(location)?;
+                ensure!(!prefix.is_empty(), "请在“此电脑”中选择手机里的目录");
                 let id = digest(PHONE_ROOT);
                 return Ok(Store {
                     backend: Arc::new(portable::Portable::new()?),

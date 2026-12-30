@@ -16,8 +16,14 @@ use windows::{
             Com::{StructuredStorage::PropVariantToFileTime, *},
             Variant::PSTF_UTC,
         },
+        UI::Shell::{
+            FOLDERID_ComputerFolder, IShellItem, IShellItem2, KF_FLAG_DEFAULT,
+            PropertiesSystem::PSGetPropertyKeyFromName, SHGetKnownFolderItem, SICHINT_CANONICAL, SIGDN,
+            SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+            SIGDN_PARENTRELATIVEEDITING,
+        },
     },
-    core::{HSTRING, PWSTR, w},
+    core::{HSTRING, Interface, PWSTR, w},
 };
 
 const UNLOCK: &str = "请解锁手机，允许传输文件或照片，并在手机上信任这台电脑";
@@ -35,6 +41,67 @@ fn take_strings(values: &[PWSTR]) -> Result<Vec<String>> {
         }
     }
     strings.into_iter().collect::<std::result::Result<_, _>>().context("设备返回了无法识别的名称")
+}
+
+fn shell_name(item: &IShellItem, kind: SIGDN) -> Result<String> {
+    let raw = unsafe { item.GetDisplayName(kind)? };
+    take_strings(&[raw])?.pop().filter(|name| !name.is_empty()).context("没有找到文件名")
+}
+
+fn object_name(item: &IShellItem, filename: &PROPERTYKEY) -> Result<String> {
+    // 系统可能隐藏扩展名，优先采用设备提供的完整文件名。
+    if let Ok(properties) = item.cast::<IShellItem2>() {
+        for key in [&WPD_OBJECT_ORIGINAL_FILE_NAME, filename, &WPD_OBJECT_NAME] {
+            if let Ok(value) = unsafe { properties.GetString(key) }
+                && let Some(name) = take_strings(&[value])?.pop().filter(|name| !name.is_empty())
+            {
+                return Ok(name);
+            }
+        }
+    }
+    shell_name(item, SIGDN_PARENTRELATIVEEDITING).or_else(|_| shell_name(item, SIGDN_NORMALDISPLAY))
+}
+
+/// 将同一个系统选择框返回的磁盘路径或便携设备项目转换为应用地址。
+pub fn shell_location(mut item: IShellItem) -> Result<String> {
+    if let Ok(path) = shell_name(&item, SIGDN_FILESYSPATH) {
+        ensure!(std::path::Path::new(&path).is_absolute(), "请选择完整的磁盘路径");
+        return Ok(path);
+    }
+
+    // 从所选项目逐层回到“此电脑”，避免依赖不同系统语言下的显示文字。
+    let computer: IShellItem =
+        unsafe { SHGetKnownFolderItem(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None)? };
+    let mut filename = PROPERTYKEY::default();
+    unsafe { PSGetPropertyKeyFromName(w!("System.FileName"), &mut filename)? };
+    let mut parts = Vec::new();
+    let mut length = 0;
+    loop {
+        let parent = unsafe { item.GetParent() }.context("请选择磁盘或已连接设备中的文件或文件夹")?;
+        if unsafe { parent.Compare(&computer, SICHINT_CANONICAL.0 as u32)? } == 0 {
+            break;
+        }
+        let name = object_name(&item, &filename)?;
+        validate_name(&name)?;
+        length += name.len() + 1;
+        ensure!(length <= 32768 && parts.len() < 256, "所选目录层级过多或路径过长");
+        parts.push(name);
+        item = parent;
+    }
+    ensure!(!parts.is_empty(), "请打开设备并选择其中的存储空间、文件夹或文件");
+    let names = devices()?;
+    let parsing = shell_name(&item, SIGDN_DESKTOPABSOLUTEPARSING).unwrap_or_default().to_ascii_lowercase();
+    let label = names
+        .iter()
+        .find(|(_, id)| parsing.ends_with(&id.to_ascii_lowercase()))
+        .map(|(name, _)| name.clone())
+        .or_else(|| shell_name(&item, SIGDN_NORMALDISPLAY).ok().filter(|name| names.contains_key(name)))
+        .with_context(|| format!("无法识别所选设备。{UNLOCK}"))?;
+    parts.push(label);
+    parts.reverse();
+    let key = parts.join("/");
+    crate::model::validate_key(&key)?;
+    Ok(super::phone_address(&key))
 }
 
 fn devices() -> Result<BTreeMap<String, String>> {
@@ -308,9 +375,6 @@ impl Backend for Portable {
     fn list(&self, key: &str) -> Result<Listing> {
         let key = key.to_owned();
         self.call(move |session| {
-            if key.is_empty() {
-                return Ok(devices()?.into_keys().map(|name| (name, Stamp::dir())).collect());
-            }
             let (device, path) = session.device(&key)?;
             let id = device.resolve(path, true)?;
             device.children(path, &id)

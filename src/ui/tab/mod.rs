@@ -1,6 +1,8 @@
 mod browser;
 mod files;
 mod folders;
+#[cfg(windows)]
+mod open;
 mod rules;
 mod transfer;
 use super::{Confirm, Confirmable, Picker, Shared, picker, style::*};
@@ -12,7 +14,7 @@ use bucolic::{
     job::{Job, Progress},
     merge::{FolderMerge, MergePlan},
     model::{Mode, Side, format_size, leaf},
-    storage::{Hub, PHONE_ROOT},
+    storage::Hub,
     sync::{Plan, Review, Strategy},
     text::Document,
 };
@@ -385,17 +387,17 @@ impl Tab {
             return;
         }
         let session = self.session(cx);
-        if cfg!(windows) {
+        #[cfg(windows)]
+        {
+            use bucolic::storage::PHONE_ROOT;
             for side in Side::BOTH {
-                if session.paths[side.index()] == PHONE_ROOT
-                    && !(self.mode == Mode::Transfer && side == Side::Right)
-                {
-                    self.phone(Slot::Path(side), w, cx);
+                if session.paths[side.index()] == PHONE_ROOT && self.source_slot(Slot::Path(side)) {
+                    self.pick(Slot::Path(side), w, cx);
                     return;
                 }
             }
             if self.mode.merge() && session.base == PHONE_ROOT {
-                self.phone(Slot::Base, w, cx);
+                self.pick(Slot::Base, w, cx);
                 return;
             }
         }
@@ -516,6 +518,11 @@ impl Tab {
         self.load_if_ready(w, cx);
     }
 
+    #[cfg(windows)]
+    fn source_slot(&self, slot: Slot) -> bool {
+        slot != Slot::Output && !(self.mode == Mode::Transfer && slot == Slot::Path(Side::Right))
+    }
+
     fn pick(&mut self, slot: Slot, w: &mut Window, cx: &mut Context<Self>) {
         if self.working() {
             return;
@@ -528,17 +535,31 @@ impl Tab {
         } else {
             ("选择文件", Picker::File)
         };
+        #[cfg(windows)]
+        if self.source_slot(slot) {
+            let current = match slot {
+                Slot::Path(side) => &self.paths[side.index()],
+                Slot::Base => &self.base,
+                Slot::Output => unreachable!(),
+            };
+            let computer = value(current, cx).trim().starts_with(bucolic::storage::PHONE_ROOT);
+            self.open_source(slot, computer, w, cx);
+            return;
+        }
         picker(rfd::AsyncFileDialog::new().set_title(title), kind, w, cx, move |s, path, w, cx| {
-            let name = path.display().to_string();
-            match slot {
-                Slot::Path(side) => s.set_path(side, &name, w, cx),
-                Slot::Base => set_input(&s.base, name, w, cx),
-                Slot::Output => set_input(&s.output, name, w, cx),
-            }
-            if slot != Slot::Output {
-                s.load_if_ready(w, cx);
-            }
+            s.picked(slot, path.display().to_string(), w, cx);
         });
+    }
+
+    fn picked(&mut self, slot: Slot, name: String, w: &mut Window, cx: &mut Context<Self>) {
+        match slot {
+            Slot::Path(side) => self.set_path(side, &name, w, cx),
+            Slot::Base => set_input(&self.base, name, w, cx),
+            Slot::Output => set_input(&self.output, name, w, cx),
+        }
+        if slot != Slot::Output {
+            self.load_if_ready(w, cx);
+        }
     }
 
     fn swap(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -577,12 +598,6 @@ impl Tab {
                 btn(("browse", index), "folder-open", "", Tone::Ghost, p)
                     .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
             )
-            .when(cfg!(windows) && !(self.mode == Mode::Transfer && side == Side::Right), |row| {
-                row.child(
-                    btn(("phone", index), "smartphone", "", Tone::Ghost, p)
-                        .on_click(cx.listener(move |s, _, w, cx| s.phone(Slot::Path(side), w, cx))),
-                )
-            })
             .child(
                 btn(("remote", index), "cloud", "", Tone::Ghost, p)
                     .on_click(cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx))),
@@ -711,12 +726,6 @@ impl Tab {
                         btn("base", "folder-open", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.pick(Slot::Base, w, cx))),
                     )
-                    .when(cfg!(windows), |row| {
-                        row.child(
-                            btn("base-phone", "smartphone", "", Tone::Ghost, p)
-                                .on_click(cx.listener(|s, _, w, cx| s.phone(Slot::Base, w, cx))),
-                        )
-                    })
                     .child(
                         btn("base-cloud", "cloud", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.remote(Slot::Base, w, cx))),

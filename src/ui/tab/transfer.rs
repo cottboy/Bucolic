@@ -143,13 +143,12 @@ impl Tab {
                                 btn(
                                     ("pick-fast", side.index()),
                                     "folder-open",
-                                    if left { "本地文件" } else { "本地文件夹" },
+                                    if left { "选择文件" } else { "选择文件夹" },
                                     Tone::Border,
                                     p,
                                 )
                                 .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
                             )
-                            .when(cfg!(windows) && left, |row| row.child(Self::phone_button(side, p, cx)))
                             .child(
                                 btn(("fast-remote", side.index()), "cloud", "远端连接", Tone::Border, p)
                                     .on_click(

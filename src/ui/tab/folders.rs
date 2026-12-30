@@ -1449,7 +1449,7 @@ impl Tab {
                                     btn(
                                         ("pick-folder", side.index()),
                                         "folder-open",
-                                        if shown { "更换文件夹" } else { "本地文件夹" },
+                                        if shown { "更换文件夹" } else { "选择文件夹" },
                                         Tone::Border,
                                         p,
                                     )
@@ -1457,7 +1457,6 @@ impl Tab {
                                         cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx)),
                                     ),
                                 )
-                                .when(cfg!(windows), |row| row.child(Self::phone_button(side, p, cx)))
                                 .child(
                                     btn(("pick-cloud", side.index()), "cloud", "远端连接", Tone::Border, p)
                                         .on_click(

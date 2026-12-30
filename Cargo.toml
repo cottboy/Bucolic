@@ -60,7 +60,7 @@ zip = { version = "9", default-features = false, features = ["deflate", "bzip2",
 [target.'cfg(windows)'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 raw-window-handle = "0.6"
-windows = { version = "0.62", features = ["Win32_Devices_PortableDevices", "Win32_Graphics_Dwm", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_System_Memory", "Win32_System_Registry", "Win32_Globalization"] }
+windows = { version = "0.62", features = ["Win32_Devices_PortableDevices", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Dwm", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_System_Memory", "Win32_System_Registry", "Win32_Globalization"] }
 winreg = "0.56"
 
 [target.'cfg(not(windows))'.dependencies]

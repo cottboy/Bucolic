@@ -1,7 +1,7 @@
 use super::*;
 use bucolic::{
     model::{Kind, Stamp, combine, format_time, parent, validate_key, validate_name},
-    storage::{CacheStats, PHONE_ROOT, Store, phone_address, phone_key},
+    storage::CacheStats,
 };
 
 impl std::fmt::Display for Slot {
@@ -27,8 +27,7 @@ pub(super) struct Browser {
     selected: Option<usize>,
     note: String,
     new_dir: bool,
-    can_create: bool,
-    phone: Option<Store>,
+    virtual_dirs: bool,
 }
 
 impl Browser {
@@ -43,27 +42,12 @@ impl Browser {
             .map(|(i, _)| i)
             .collect();
     }
-    fn location(&self, name: &str) -> String {
-        let path = combine(&self.dir, name);
-        if self.root == PHONE_ROOT { phone_address(&path) } else { combine(&self.root, &path) }
+    fn current(&self) -> String {
+        combine(&self.root, &self.dir)
     }
 }
 
 impl Tab {
-    pub(super) fn phone(&mut self, slot: Slot, w: &mut Window, cx: &mut Context<Self>) {
-        let path = match slot {
-            Slot::Path(side) => value(&self.paths[side.index()], cx),
-            Slot::Base => value(&self.base, cx),
-            Slot::Output => return,
-        };
-        self.browse(slot, if path.starts_with(PHONE_ROOT) { &path } else { PHONE_ROOT }, w, cx);
-    }
-
-    pub(super) fn phone_button(side: Side, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        btn(("pick-phone", side.index()), "smartphone", "手机", Tone::Border, p)
-            .on_click(cx.listener(move |s, _, w, cx| s.phone(Slot::Path(side), w, cx)))
-    }
-
     pub(super) fn remote(&mut self, slot: Slot, w: &mut Window, cx: &mut Context<Self>) {
         if self.working() {
             return;
@@ -91,13 +75,7 @@ impl Tab {
         if self.working() {
             return;
         }
-        let decoded;
-        let (root, path) = if location.starts_with(PHONE_ROOT) {
-            decoded = phone_key(location).unwrap_or_default();
-            (PHONE_ROOT, decoded.as_str())
-        } else {
-            location.split_once('/').unwrap_or((location, ""))
-        };
+        let (root, path) = location.split_once('/').unwrap_or((location, ""));
         let path = path.trim_matches('/');
         let folder = self.wants_folder(slot);
         let (dir, name) = if folder || path.is_empty() { (path, "") } else { (parent(path), leaf(path)) };
@@ -145,8 +123,7 @@ impl Tab {
                 selected: None,
                 note: String::new(),
                 new_dir: false,
-                can_create: false,
-                phone: None,
+                virtual_dirs: false,
             })),
             cx,
         );
@@ -166,32 +143,27 @@ impl Tab {
         let Some(Dialog::Browser(b)) = &self.modal else { return };
         let id = b.address.entity_id();
         let root = b.root.clone();
-        let phone = root == PHONE_ROOT;
-        let opened = if refresh { None } else { b.phone.clone() };
         self.run(
-            if phone { "正在读取手机目录" } else { "正在读取远端目录" },
+            "正在读取远端目录",
             w,
             cx,
             move |hub, cfg, job| {
                 if !dir.is_empty() {
                     validate_key(&dir)?;
                 }
-                let store = match opened {
-                    Some(store) => store,
-                    None => hub.folder(&root, &cfg)?,
-                };
+                let store = hub.folder(&root, &cfg)?;
                 let stats = CacheStats::default();
                 let list = match store.list(&dir, refresh, &stats) {
                     Ok(list) => list,
-                    Err(error) => return Ok((dir, Err(format!("{error:#}")), 0, None)),
+                    Err(error) => return Ok((dir, Err(format!("{error:#}")), 0, false)),
                 };
                 let mut entries = list.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
                 entries.sort_by_cached_key(|(k, v)| (!v.is_dir(), k.to_lowercase()));
                 job.check()?;
                 store.flush();
-                Ok((dir, Ok(entries), stats.counts().0, Some(store)))
+                Ok((dir, Ok(entries), stats.counts().0, store.virtual_dirs()))
             },
-            move |s, (dir, entries, hits, store), w, cx| {
+            move |s, (dir, entries, hits, virtual_dirs), w, cx| {
                 if let Some(Dialog::Browser(b)) = &mut s.modal
                     && b.address.entity_id() == id
                 {
@@ -212,21 +184,12 @@ impl Tab {
                     b.note = format!(
                         "{} 项    ·    {}",
                         entries.len(),
-                        if phone {
-                            "手机只读，可复制到电脑"
-                        } else if hits > 0 {
-                            "使用已读取的列表"
-                        } else {
-                            "已从远端读取"
-                        }
+                        if hits > 0 { "使用已读取的列表" } else { "已从远端读取" }
                     );
                     b.dir = dir;
                     b.entries = entries;
                     b.new_dir = false;
-                    b.can_create = store.as_ref().is_some_and(|s| s.writable() && !s.virtual_dirs());
-                    if phone {
-                        b.phone = store;
-                    }
+                    b.virtual_dirs = virtual_dirs;
                     set_input(&b.address, &b.dir, w, cx);
                     set_input(&b.filter, "", w, cx);
                     b.rebuild(cx);
@@ -262,7 +225,7 @@ impl Tab {
         if stamp.is_dir() && open {
             let key = combine(&b.dir, name);
             self.fetch_dir(key, false, w, cx);
-        } else if stamp.file() && (!b.folder || b.root == PHONE_ROOT) {
+        } else if stamp.file() && !b.folder {
             if b.slot == Slot::Output {
                 set_input(&b.name, name, w, cx);
             }
@@ -280,42 +243,15 @@ impl Tab {
         let Some(Dialog::Browser(b)) = &self.modal else { return };
         let slot = b.slot;
         let picked = b.selected.and_then(|i| b.entries.get(i));
-        if b.root == PHONE_ROOT && b.dir.is_empty() {
-            if let Some((name, _)) = picked {
-                self.fetch_dir(name.clone(), false, w, cx);
-            } else {
-                self.fail("请先选择手机，再打开手机里的存储空间", cx);
-            }
-            return;
-        }
-        // 手机浏览器允许直接打开单个文件，切回原标签后还能继续浏览。
-        if b.folder
-            && b.root == PHONE_ROOT
-            && let Some((name, stamp)) = picked
-            && stamp.file()
-        {
-            let mode = Mode::for_path(name);
-            if mode.folder() {
-                self.fail("请先把压缩包或快照复制到电脑，再查看其中的文件", cx);
-                return;
-            }
-            cx.emit(TabEvent::Open(Session {
-                mode,
-                paths: [b.location(name), String::new()],
-                options: self.options.clone(),
-                ..Default::default()
-            }));
-            return;
-        }
         let path = if b.folder {
             if let Some((name, stamp)) = picked {
                 if !stamp.is_dir() {
                     self.fail("请选择一个文件夹，或双击文件夹进入", cx);
                     return;
                 }
-                b.location(name)
+                combine(&b.current(), name)
             } else {
-                b.location("")
+                b.current()
             }
         } else if slot == Slot::Output {
             let name = value(&b.name, cx);
@@ -323,7 +259,7 @@ impl Tab {
                 self.fail(format!("请填写文件名，{e}"), cx);
                 return;
             }
-            b.location(&name)
+            combine(&b.current(), &name)
         } else {
             let Some((name, stamp)) = picked else {
                 self.fail("请先在列表里选择文件", cx);
@@ -334,7 +270,7 @@ impl Tab {
                 self.fetch_dir(dir, false, w, cx);
                 return;
             }
-            b.location(name)
+            combine(&b.current(), name)
         };
         self.dismiss(w, cx);
         match slot {
@@ -383,29 +319,20 @@ impl Tab {
     }
 
     pub(super) fn browser_dialog(&self, b: &Browser, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let phone = b.root == PHONE_ROOT;
         let bar = h()
             .gap(px(7.))
-            .when(phone, |row| {
-                row.child(
-                    btn("devices", "smartphone", "所有设备", Tone::Border, p)
-                        .on_click(cx.listener(|s, _, w, cx| s.fetch_dir(String::new(), true, w, cx))),
-                )
-            })
-            .when(!phone, |row| {
-                row.child(btn("switch-remote", "cloud-cog", "更换连接", Tone::Border, p).on_click(
-                    cx.listener(|s, _, w, cx| {
-                        if s.working() {
-                            return;
-                        }
-                        if let Some(Dialog::Browser(b)) = &s.modal {
-                            let slot = b.slot;
-                            s.dismiss(w, cx);
-                            cx.emit(TabEvent::Connect(slot));
-                        }
-                    }),
-                ))
-            })
+            .child(btn("switch-remote", "cloud-cog", "更换连接", Tone::Border, p).on_click(cx.listener(
+                |s, _, w, cx| {
+                    if s.working() {
+                        return;
+                    }
+                    if let Some(Dialog::Browser(b)) = &s.modal {
+                        let slot = b.slot;
+                        s.dismiss(w, cx);
+                        cx.emit(TabEvent::Connect(slot));
+                    }
+                },
+            )))
             .child(btn("browse-up", "arrow-up", "上一级", Tone::Ghost, p).on_click(cx.listener(
                 |s, _, w, cx| {
                     if let Some(Dialog::Browser(b)) = &s.modal {
@@ -414,7 +341,7 @@ impl Tab {
                 },
             )))
             .child(flex().child(compact_input(&b.address, p).prefix(text(
-                if phone { PHONE_ROOT.to_owned() } else { format!("{}/", b.root) },
+                format!("{}/", b.root),
                 12.,
                 p.accent,
             ))))
@@ -445,16 +372,8 @@ impl Tab {
                                 .hover(move |s| s.bg(if selected { p.active } else { p.subtle }))
                                 .child(file_icon(stamp.kind, name, size, p))
                                 .child(
-                                    cut(
-                                        name.clone(),
-                                        size,
-                                        if dir || !b.folder || b.root == PHONE_ROOT {
-                                            p.text
-                                        } else {
-                                            p.faint
-                                        },
-                                    )
-                                    .flex_1(),
+                                    cut(name.clone(), size, if dir || !b.folder { p.text } else { p.faint })
+                                        .flex_1(),
                                 )
                                 .child(
                                     text(
@@ -492,7 +411,7 @@ impl Tab {
                         compact_input(&b.filter, p).prefix(icon("search", 15., p.faint)).cleanable(true),
                     ))
                     .child(flex())
-                    .when(b.can_create && !(b.slot == Slot::Output && !b.folder), |row| {
+                    .when(!b.virtual_dirs && !(b.slot == Slot::Output && !b.folder), |row| {
                         row.child(
                             btn(
                                 "new-remote-dir",
@@ -516,18 +435,8 @@ impl Tab {
                     .when(b.visible.is_empty(), |s| {
                         s.child(empty(
                             "folder-open",
-                            if self.working() {
-                                "正在读取…"
-                            } else if phone && b.entries.is_empty() && b.dir.is_empty() {
-                                "没有找到手机"
-                            } else {
-                                "没有匹配的项目"
-                            },
-                            if phone && !self.working() && b.entries.is_empty() && b.dir.is_empty() {
-                                "请连接数据线，解锁手机并允许传输文件或照片，再点强制刷新。"
-                            } else {
-                                ""
-                            },
+                            if self.working() { "正在读取…" } else { "没有匹配的项目" },
+                            "",
                             p,
                         ))
                     })
@@ -541,17 +450,10 @@ impl Tab {
             body = body.child(input(if b.new_dir { "文件夹名称" } else { "输出文件名" }, &b.name, p));
         }
         if self.error {
-            body = body.child(div().w_full().text_size(px(13.)).text_color(p.red).child(self.status.clone()));
+            body = body.child(text(self.status.clone(), 13., p.red));
         }
         let note = if self.working() { "正在读取，请稍候" } else { &b.note };
-        let action = if phone && b.dir.is_empty() {
-            "打开设备"
-        } else if phone
-            && b.folder
-            && b.selected.and_then(|i| b.entries.get(i)).is_some_and(|(_, item)| item.file())
-        {
-            "打开文件"
-        } else if b.folder {
+        let action = if b.folder {
             if b.selected.is_some() { "选择此文件夹" } else { "使用当前目录" }
         } else {
             "选择文件"
@@ -566,7 +468,6 @@ impl Tab {
                 btn("browse-choose", "check", action, Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.use_selection(w, cx))),
             );
-        let title = if phone { "浏览手机".to_owned() } else { format!("选择{}位置", b.slot) };
-        modal(795., &format!("{title}    ·    {}", b.location("")), p, body, footer)
+        modal(795., &format!("选择{}位置    ·    {}", b.slot, b.current()), p, body, footer)
     }
 }
