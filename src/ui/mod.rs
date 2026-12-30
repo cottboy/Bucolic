@@ -159,6 +159,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(windows)]
+        {
+            set_titlebar(window, config.dark);
+            // 系统外观变化会重设标题栏，仍以软件内的选择为准。
+            cx.observe_window_appearance(window, |s, w, _| {
+                let settings = s.shared.settings.clone();
+                w.on_next_frame(move |w, _| set_titlebar(w, settings.borrow().dark));
+            })
+            .detach();
+        }
         let restore = if start.is_none() && config.restore { config.workspace.clone() } else { vec![] };
         let focus = cx.focus_handle();
         focus.focus(window, cx);

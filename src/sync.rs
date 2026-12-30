@@ -614,7 +614,7 @@ impl Outcome {
                 cmp.history.remember(row);
             }
         }
-        // S3 和 Azure 的上级目录由文件路径推导，写入首个文件后立即在另一侧显示。
+        // S3 的上级目录由文件路径推导，写入首个文件后立即在另一侧显示。
         for side in Side::BOTH {
             if !cmp.stores[side.index()].virtual_dirs() {
                 continue;

@@ -78,6 +78,25 @@ impl Shell {
         main = main.child(
             h().gap(px(9.))
                 .child(title)
+                .when(cfg!(windows), |row| {
+                    row.child(
+                        btn("browse-phone", "smartphone", "浏览手机", Tone::Border, p).h(px(28.)).on_click(
+                            cx.listener(|s, _, w, cx| {
+                                s.open_mode(Mode::Folders, w, cx);
+                                if let Some(tab) = s.tabs.last() {
+                                    tab.update(cx, |tab, cx| {
+                                        tab.browse(
+                                            Slot::Path(Side::Left),
+                                            bucolic::storage::PHONE_ROOT,
+                                            w,
+                                            cx,
+                                        )
+                                    });
+                                }
+                            }),
+                        ),
+                    )
+                })
                 .child(
                     btn("transfer-one", "send", "快速传文件", Tone::Primary, p)
                         .h(px(28.))
@@ -86,7 +105,7 @@ impl Shell {
                 .child(
                     btn("theme", if p.dark { "sun" } else { "moon" }, "", Tone::Border, p)
                         .size(px(28.))
-                        .on_click(cx.listener(|s, _, _, cx| s.toggle_theme(cx))),
+                        .on_click(cx.listener(|s, _, w, cx| s.toggle_theme(w, cx))),
                 ),
         );
         for (group, indices) in [("文件夹", 0..3), ("文本", 3..6), ("专用比较", 6..12)] {

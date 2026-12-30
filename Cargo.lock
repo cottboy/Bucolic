@@ -638,9 +638,6 @@ name = "asyncband"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f8bb6c71aaeab1228c642815ce997b9a9a6ae8fe37f774afcf22361acbd349e"
-dependencies = [
- "hashbrown 0.17.2",
-]
 
 [[package]]
 name = "atoi_simd"
@@ -1041,6 +1038,7 @@ dependencies = [
  "pelite",
  "percent-encoding",
  "quick-xml 0.39.4",
+ "raw-window-handle",
  "rayon",
  "regex",
  "reqwest 0.12.28",
@@ -6065,10 +6063,6 @@ dependencies = [
  "opendal-layer-logging",
  "opendal-layer-retry",
  "opendal-layer-timeout",
- "opendal-service-azblob",
- "opendal-service-dropbox",
- "opendal-service-gdrive",
- "opendal-service-onedrive",
  "opendal-service-s3",
  "opendal-service-sftp",
 ]
@@ -6166,95 +6160,6 @@ checksum = "2c847e40c317e00552f25ed7e517d6e0fa31b7c53a102227b451614633105067"
 dependencies = [
  "futures",
  "opendal-core",
- "tokio",
-]
-
-[[package]]
-name = "opendal-service-azblob"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50fd15099ca41a64aec9e147292b9c1ebc558c1fcd42fb93ebe2df88957a3976"
-dependencies = [
- "base64 0.23.1",
- "bytes",
- "crc-fast",
- "http",
- "log",
- "opendal-core",
- "opendal-service-azure-common",
- "quick-xml 0.42.0",
- "reqsign-azure-storage",
- "reqsign-command-execute-tokio",
- "reqsign-core",
- "reqsign-file-read-tokio",
- "serde",
- "sha2 0.11.3",
- "uuid",
-]
-
-[[package]]
-name = "opendal-service-azure-common"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b11d51b7cf63d3f905023f46abd5fb9188b08f95de5615d4b24ee1f6403b6f"
-dependencies = [
- "http",
- "opendal-core",
-]
-
-[[package]]
-name = "opendal-service-dropbox"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f05bac070d69e667176f30581939bd23864f2afcc0aeedb5b253be06a41285cc"
-dependencies = [
- "asyncband",
- "bytes",
- "http",
- "opendal-core",
- "reqsign-core",
- "reqsign-dropbox",
- "reqsign-oauth2",
- "serde",
- "serde_json",
- "url",
-]
-
-[[package]]
-name = "opendal-service-gdrive"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7ca8064fa6061a69a009fb86e3077b453c365aa77fc896a4a3e7c7dc5233af"
-dependencies = [
- "asyncband",
- "bytes",
- "http",
- "log",
- "opendal-core",
- "reqsign-command-execute-tokio",
- "reqsign-core",
- "reqsign-file-read-tokio",
- "reqsign-google",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "opendal-service-onedrive"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6479974212f7a06c76b64af88ee71c7398f82fcb90ad8a300809d7fd22919f8a"
-dependencies = [
- "asyncband",
- "bytes",
- "http",
- "log",
- "opendal-core",
- "reqsign-core",
- "reqsign-oauth2",
- "reqsign-onedrive",
- "serde",
- "serde_json",
  "tokio",
 ]
 
@@ -6557,16 +6462,6 @@ name = "pelite-macros"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a7cf3f8ecebb0f4895f4892a8be0a0dc81b498f9d56735cb769dc31bf00815b"
-
-[[package]]
-name = "pem"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
-dependencies = [
- "base64 0.23.1",
- "serde_core",
-]
 
 [[package]]
 name = "pem-rfc7468"
@@ -7462,10 +7357,8 @@ version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "973cb8c06065ae231a314dc288cc0db85eed2bc7ae65b51c85b7548a709a279e"
 dependencies = [
- "reqsign-azure-storage",
  "reqsign-core",
  "reqsign-crypto-rustcrypto",
- "reqsign-google",
 ]
 
 [[package]]
@@ -7506,26 +7399,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "reqsign-azure-storage"
-version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "517ebd7e7b1b2ecaa7fc082e8c6154aa61baafd1b1648964011a3c2557c7aa1a"
-dependencies = [
- "anyhow",
- "asyncband",
- "base64 0.23.1",
- "bytes",
- "form_urlencoded",
- "http",
- "log",
- "pem",
- "percent-encoding",
- "reqsign-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "reqsign-command-execute-tokio"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7562,21 +7435,8 @@ dependencies = [
  "hmac",
  "md-5 0.11.0",
  "reqsign-core",
- "rsa",
  "sha1",
  "sha2 0.11.3",
-]
-
-[[package]]
-name = "reqsign-dropbox"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06546e657ece280412a2ef28e0ba9407aebf0e34d048e44cc232f4e422c31b8b"
-dependencies = [
- "http",
- "jiff 1.1.1",
- "reqsign-core",
- "reqsign-oauth2",
 ]
 
 [[package]]
@@ -7588,54 +7448,6 @@ dependencies = [
  "anyhow",
  "reqsign-core",
  "tokio",
-]
-
-[[package]]
-name = "reqsign-google"
-version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "770d3f8627dfb8a5dc4f46711d48c3fb73fe099e0f48e8652cf450af0e7bf4e0"
-dependencies = [
- "asyncband",
- "base64 0.23.1",
- "bytes",
- "form_urlencoded",
- "hex",
- "http",
- "log",
- "percent-encoding",
- "reqsign-aws-v4",
- "reqsign-core",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "reqsign-oauth2"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "427d46a092190fdad55876b44f06402e264855c000ae162b50aeda5f49e39d27"
-dependencies = [
- "asyncband",
- "form_urlencoded",
- "http",
- "jiff 1.1.1",
- "reqsign-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "reqsign-onedrive"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "476ceee7a17178ea44e58b504652565f74ce6af4b2d6b37d428bae53d9ef8cc5"
-dependencies = [
- "http",
- "jiff 1.1.1",
- "reqsign-core",
- "reqsign-oauth2",
 ]
 
 [[package]]

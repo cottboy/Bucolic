@@ -675,6 +675,7 @@ fn scan_tree(
     stats: &CacheStats,
     job: &Job,
 ) -> Result<BTreeMap<String, Item>> {
+    ensure!(store.location != crate::storage::PHONE_ROOT, "请先选择一部手机和要比较的目录");
     let mut tree = BTreeMap::new();
     if filters.opts.recursive && store.virtual_dirs() {
         let objects = store.list_tree(refresh, stats, job)?;

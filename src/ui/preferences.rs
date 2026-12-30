@@ -60,14 +60,12 @@ impl RemoteForm {
     fn profile(&self, settings: &Settings, cx: &App) -> Result<Profile> {
         let get = |f: &Field| value(f, cx).trim().to_owned();
         let p = self.protocol;
-        let drive = p.drive();
-        let bucket = matches!(p, Protocol::S3 | Protocol::Azure);
         let mut profile = Profile {
             name: get(&self.name),
             protocol: p,
             address: get(&self.address),
-            user: if drive { String::new() } else { get(&self.user) },
-            bucket: if bucket { get(&self.bucket) } else { String::new() },
+            user: get(&self.user),
+            bucket: if p == Protocol::S3 { get(&self.bucket) } else { String::new() },
             region: if p == Protocol::S3 { get(&self.region) } else { String::new() },
             private_key: if p == Protocol::Sftp { get(&self.key) } else { String::new() },
             password: value(&self.password, cx),
@@ -159,9 +157,11 @@ fn page(id: &'static str) -> Stateful<Div> {
 }
 
 impl Shell {
-    pub(super) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_theme(&mut self, _window: &Window, cx: &mut Context<Self>) {
         let mut cfg = self.shared.settings.borrow_mut();
         cfg.dark = !cfg.dark;
+        #[cfg(windows)]
+        set_titlebar(_window, cfg.dark);
         set_theme(&cfg, cx);
         drop(cfg);
         self.save(cx);
@@ -351,34 +351,23 @@ impl Shell {
                             .child(h().size(px(25.)).justify_center().child(icon(
                                 match protocol {
                                     Protocol::Smb => "network",
-                                    Protocol::Sftp | Protocol::Ftp | Protocol::Ftps => "server",
-                                    Protocol::S3 | Protocol::Azure => "database",
+                                    Protocol::Sftp | Protocol::Ftps => "server",
+                                    Protocol::S3 => "database",
                                     _ => "cloud",
                                 },
                                 20.,
                                 p.accent,
                             )))
                             .child(
-                                v().flex_1().gap(px(3.)).child(strong(protocol.name(), 14., p.text)).child(
-                                    cut(
-                                        if protocol.drive() {
-                                            "使用访问令牌连接网盘"
-                                        } else {
-                                            protocol.example()
-                                        },
-                                        12.,
-                                        p.muted,
-                                    ),
-                                ),
+                                v().flex_1()
+                                    .gap(px(3.))
+                                    .child(strong(protocol.name(), 14., p.text))
+                                    .child(cut(protocol.example(), 12., p.muted)),
                             )
                             .child(icon("plus", 16., p.faint))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.edit_profile(None, w, cx);
-                                let f = s.prefs.remote.as_mut().unwrap();
-                                f.protocol = protocol;
-                                if protocol.drive() {
-                                    set_input(&f.address, "/", w, cx);
-                                }
+                                s.prefs.remote.as_mut().unwrap().protocol = protocol;
                             })),
                     );
                 }
@@ -447,69 +436,47 @@ impl Shell {
 
     pub(super) fn remote_editor(&self, f: &RemoteForm, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut form = v().gap(px(13.)).flex_shrink_0();
-        for (i, group) in Protocol::ALL.chunks(5).enumerate() {
-            let mut row = h().gap(px(4.));
-            for (j, &proto) in group.iter().enumerate() {
-                row = row.child(chip(("proto", 5 * i + j), proto.name(), proto == f.protocol, p).on_click(
-                    cx.listener(move |s, _, w, cx| {
-                        let f = s.prefs.remote.as_mut().unwrap();
-                        if f.protocol != proto {
-                            f.protocol = proto;
-                            set_input(&f.address, if proto.drive() { "/" } else { "" }, w, cx);
-                            set_input(&f.password, "", w, cx);
-                            f.message.clear();
-                            cx.notify();
-                        }
-                    }),
-                ));
-            }
-            form = form.child(row);
-        }
-        let bucket = matches!(f.protocol, Protocol::S3 | Protocol::Azure);
-        form = form.child(input("连接名称", &f.name, p)).child(
-            v().gap(px(4.))
-                .child(input(if f.protocol.drive() { "网盘内的起始目录" } else { "地址" }, &f.address, p))
-                .child(text(format!("示例    {}", f.protocol.example()), 12., p.muted)),
-        );
-        if bucket {
-            let mut row = h().items_start().gap(px(13.)).child(input(
-                if f.protocol == Protocol::S3 { "存储桶" } else { "容器" },
-                &f.bucket,
-                p,
-            ));
-            if f.protocol == Protocol::S3 {
-                row = row.child(input("区域", &f.region, p));
-            }
-            form = form.child(row);
-        }
-        let mut auth = h().items_start().gap(px(13.));
-        if !f.protocol.drive() {
-            auth = auth.child(input(
-                if f.protocol == Protocol::S3 {
-                    "访问密钥 ID"
-                } else if f.protocol == Protocol::Smb {
-                    "账号（可用当前登录账号）"
-                } else {
-                    "账号"
+        let mut row = h().gap(px(4.));
+        for (i, proto) in Protocol::ALL.into_iter().enumerate() {
+            row = row.child(chip(("proto", i), proto.name(), proto == f.protocol, p).on_click(cx.listener(
+                move |s, _, w, cx| {
+                    let f = s.prefs.remote.as_mut().unwrap();
+                    if f.protocol != proto {
+                        f.protocol = proto;
+                        set_input(&f.address, "", w, cx);
+                        set_input(&f.password, "", w, cx);
+                        f.message.clear();
+                        cx.notify();
+                    }
                 },
-                &f.user,
-                p,
-            ));
+            )));
         }
+        form = form.child(row);
+        form = form.child(input("连接名称", &f.name, p)).child(
+            v().gap(px(4.)).child(input("地址", &f.address, p)).child(text(
+                format!("示例    {}", f.protocol.example()),
+                12.,
+                p.muted,
+            )),
+        );
+        if f.protocol == Protocol::S3 {
+            form = form.child(
+                h().items_start()
+                    .gap(px(13.))
+                    .child(input("存储桶", &f.bucket, p))
+                    .child(input("区域", &f.region, p)),
+            );
+        }
+        let user_label = match f.protocol {
+            Protocol::S3 => "访问密钥 ID",
+            Protocol::Smb => "账号（可用当前登录账号）",
+            _ => "账号",
+        };
+        let mut auth = h().items_start().gap(px(13.)).child(input(user_label, &f.user, p));
         auth = auth.child(
             v().gap(px(6.))
                 .flex_1()
-                .child(strong(
-                    if f.protocol.drive() {
-                        "访问令牌"
-                    } else if bucket {
-                        "密钥密码"
-                    } else {
-                        "密码"
-                    },
-                    13.,
-                    p.muted,
-                ))
+                .child(strong(if f.protocol == Protocol::S3 { "密钥密码" } else { "密码" }, 13., p.muted))
                 .child(compact_input(&f.password, p).mask_toggle()),
         );
         form = form.child(auth);
@@ -542,7 +509,7 @@ impl Shell {
                 );
         }
         form = form.child(
-            check("remember", "记住密码或访问令牌（明文保存在本机设置文件中）", f.remember, p).on_click(
+            check("remember", "记住密码或密钥密码（明文保存在本机设置文件中）", f.remember, p).on_click(
                 cx.listener(|s, _, _, cx| {
                     let f = s.prefs.remote.as_mut().unwrap();
                     f.remember = !f.remember;
@@ -550,7 +517,9 @@ impl Shell {
                 }),
             ),
         );
-        if f.protocol == Protocol::Ftp || value(&f.address, cx).starts_with("http://") {
+        if f.protocol == Protocol::Smb {
+            form = form.child(text("版本和加密由 Windows 与共享设备协商，连接可能未加密。", 12., p.amber));
+        } else if value(&f.address, cx).to_ascii_lowercase().starts_with("http://") {
             form = form.child(text("当前方式可能明文传输账号和文件，建议使用受保护的连接。", 12., p.amber));
         }
         if !f.message.is_empty() {

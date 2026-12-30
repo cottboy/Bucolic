@@ -2,10 +2,12 @@ mod archive;
 mod cache;
 mod cloud;
 mod dav;
-mod ftp;
+mod ftps;
 mod guard;
 pub(crate) use guard::Reservation;
 mod local;
+#[cfg(windows)]
+mod portable;
 
 use crate::{
     config::{Profile, Protocol, Settings},
@@ -23,6 +25,41 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+pub const PHONE_ROOT: &str = "mtp://";
+
+pub fn phone_key(location: &str) -> Result<String> {
+    let raw = location.strip_prefix(PHONE_ROOT).context("手机地址应以 mtp:// 开头")?.trim_end_matches('/');
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    ensure!(raw.len() <= 3 * 32768 && !raw.contains(['?', '#']), "手机地址不正确，请从手机列表选择");
+    let mut parts = Vec::new();
+    for segment in raw.split('/') {
+        let name = percent_encoding::percent_decode_str(segment).decode_utf8()?;
+        validate_name(&name)?;
+        parts.push(name);
+    }
+    let path = parts.join("/");
+    validate_key(&path)?;
+    Ok(path)
+}
+
+pub fn phone_address(path: &str) -> String {
+    let escaped = path.replace('%', "%25").replace('#', "%23").replace(' ', "%20").replace('@', "%40");
+    format!("{PHONE_ROOT}{escaped}")
+}
+
+pub(crate) fn file_url(input: &str) -> Result<PathBuf> {
+    let url = url::Url::parse(input)?;
+    ensure!(
+        url.scheme() == "file" && url.query().is_none() && url.fragment().is_none(),
+        "文件地址不正确，请从磁盘重新选择"
+    );
+    let path = url.to_file_path().map_err(|_| anyhow::anyhow!("无法识别磁盘地址"))?;
+    ensure!(path.is_absolute(), "请选择完整的磁盘路径");
+    Ok(path)
+}
 
 pub type Reader = Box<dyn Read + Send>;
 pub type Listing = BTreeMap<String, Stamp>;
@@ -123,6 +160,31 @@ impl Hub {
     pub fn folder(&self, location: &str, settings: &Settings) -> Result<Store> {
         let location = location.trim().trim_matches('"');
         ensure!(!location.is_empty(), "请先选择文件夹");
+        if location.starts_with("file://") {
+            let path = file_url(location)?;
+            return self.folder(path.to_str().context("磁盘路径无法识别")?, settings);
+        }
+        if location.starts_with(PHONE_ROOT) {
+            #[cfg(not(windows))]
+            bail!("请先在系统中打开手机，再选择已挂载的目录");
+            #[cfg(windows)]
+            {
+                let prefix = phone_key(location)?;
+                let id = digest(PHONE_ROOT);
+                return Ok(Store {
+                    backend: Arc::new(portable::Portable::new()?),
+                    location: phone_address(&prefix),
+                    identity: PathBuf::from(&id).join(&prefix),
+                    id,
+                    prefix,
+                    local_root: None,
+                    remote: true,
+                    cache: self.cache.clone(),
+                    ttl: Duration::ZERO,
+                    disk: false,
+                });
+            }
+        }
         if let Some(raw) = location.strip_prefix('@') {
             let (name, prefix) = raw.split_once('/').unwrap_or((raw, ""));
             let profile = settings
@@ -136,10 +198,9 @@ impl Hub {
             let u = url::Url::parse(location).context("请检查远端地址")?;
             let protocol = match u.scheme() {
                 "http" | "https" => Protocol::WebDav,
-                "ftp" => Protocol::Ftp,
                 "ftps" => Protocol::Ftps,
                 "smb" => Protocol::Smb,
-                _ => bail!("请在“远端连接”中填写服务器和账号，再使用 @连接名/目录"),
+                _ => bail!("不支持直接打开这种地址，请选择可用的远端连接，使用 @连接名/目录"),
             };
             let profile = Profile {
                 name: "直接连接".into(),
@@ -153,7 +214,7 @@ impl Hub {
         }
         let (root, inner) = location.split_once("!/").unwrap_or((location, ""));
         let path = fs::canonicalize(root).with_context(|| format!("无法打开 {root}"))?;
-        let remote = location.starts_with(r"\\") || local::is_network(&path);
+        let remote = local::is_network(&path);
         let (backend, local_root): (Arc<dyn Backend>, _) = if path.is_dir() {
             ensure!(inner.is_empty(), "普通文件夹不需要使用 !/ 分隔");
             (Arc::new(local::Local::new(&path)?), Some(path.clone()))
@@ -197,11 +258,7 @@ impl Hub {
         if !prefix.is_empty() {
             validate_key(prefix)?;
         }
-        let id = if profile.protocol.drive() {
-            digest(format!("{}\0{}", profile.id(), profile.password()))
-        } else {
-            profile.id()
-        };
+        let id = profile.id();
         let key = digest(format!("{id}\0{}\0{}", profile.trust_first, profile.password()));
         let smb = if profile.protocol == Protocol::Smb {
             Some(fs::canonicalize(local::smb_root(profile)?)?)
@@ -209,11 +266,7 @@ impl Hub {
             None
         };
         let local_root = smb.as_ref().map(|root| root.join(prefix));
-        let identity = if profile.protocol.drive() {
-            PathBuf::from(digest(format!("{}:{}", profile.protocol.name(), profile.password())))
-                .join(profile.address.trim_matches('/'))
-                .join(prefix)
-        } else if smb.is_some() {
+        let identity = if smb.is_some() {
             PathBuf::from(&id).join(prefix)
         } else {
             let url = url::Url::parse(&profile.address)?;
@@ -237,9 +290,9 @@ impl Hub {
         } else {
             let created: Arc<dyn Backend> = match profile.protocol {
                 Protocol::WebDav => Arc::new(dav::Dav::new(profile)?),
-                Protocol::Ftp | Protocol::Ftps => Arc::new(ftp::Ftp::new(profile)?),
+                Protocol::Ftps => Arc::new(ftps::Ftps::new(profile)?),
                 Protocol::Smb => Arc::new(local::Local::new(smb.as_ref().context("共享目录为空")?)?),
-                _ => Arc::new(cloud::Cloud::new(profile)?),
+                Protocol::S3 | Protocol::Sftp => Arc::new(cloud::Cloud::new(profile)?),
             };
             self.connections.lock().unwrap().entry(key).or_insert(created).clone()
         };
@@ -260,6 +313,16 @@ impl Hub {
     pub fn file(&self, input: &str, settings: &Settings) -> Result<FileRef> {
         let input = input.trim().trim_matches('"');
         ensure!(!input.is_empty(), "请先选择文件");
+        if input.starts_with("file://") {
+            let path = file_url(input)?;
+            return self.file(path.to_str().context("磁盘路径无法识别")?, settings);
+        }
+        if input.starts_with(PHONE_ROOT) {
+            let path = phone_key(input)?;
+            ensure!(path.contains('/') && !input.ends_with('/'), "请在手机中选择文件");
+            let store = self.folder(&phone_address(parent(&path)), settings)?;
+            return Ok(FileRef { store, key: leaf(&path).to_owned() });
+        }
         let (dir, name) = if input.starts_with('@') || input.contains("://") || input.contains("!/") {
             let (dir, name) =
                 input.rsplit_once('/').context("请在连接名后填写文件名，例如 @网盘/文件.txt")?;
@@ -332,7 +395,9 @@ impl Store {
     }
 
     pub fn path(&self, key: &str) -> String {
-        if self.location.contains("://")
+        if self.location.starts_with(PHONE_ROOT) {
+            phone_address(&combine(&self.prefix, key))
+        } else if self.location.contains("://")
             && let Ok(mut url) = url::Url::parse(&self.location)
         {
             if !key.is_empty()

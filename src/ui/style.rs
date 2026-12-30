@@ -78,6 +78,34 @@ impl Palette {
     }
 }
 
+#[cfg(windows)]
+pub fn set_titlebar(window: &Window, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{Foundation::HWND, Graphics::Dwm::*};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    let hwnd = HWND(handle.hwnd.get() as _);
+    let p = Palette::new(dark);
+    // Windows 使用低位在前的红、绿、蓝三个字节，标题栏按钮由系统按明暗模式绘制。
+    let color = |c: Hsla| u32::from(c.to_rgb()).swap_bytes() & 0x00ff_ffff;
+    for (attr, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)),
+        (DWMWA_CAPTION_COLOR, color(p.side)),
+        (DWMWA_TEXT_COLOR, color(p.text)),
+    ] {
+        // 窗口句柄和属性值在调用期间均有效，系统不支持的外观选项不影响主窗口。
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                std::ptr::from_ref(&value).cast(),
+                size_of_val(&value) as u32,
+            );
+        }
+    }
+}
+
 pub fn set_theme(settings: &Settings, cx: &mut App) {
     let p = Palette::new(settings.dark);
     Theme::change(if p.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);

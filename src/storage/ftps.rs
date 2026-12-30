@@ -1,6 +1,6 @@
 use super::{Backend, Listing, Reader, check_expected};
 use crate::{
-    config::{Profile, Protocol},
+    config::Profile,
     model::{Kind, Stamp, combine, millis, parent, validate_key},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -18,7 +18,7 @@ use suppaftp::{
 
 type Pool = Arc<Mutex<Vec<(Instant, NativeTlsFtpStream)>>>;
 
-pub struct Ftp {
+pub struct Ftps {
     profile: Profile,
     host: String,
     port: u16,
@@ -45,10 +45,10 @@ fn missing(e: &FtpError) -> bool {
     matches!(e, FtpError::UnexpectedResponse(r) if r.status == Status::FileUnavailable)
 }
 
-impl Ftp {
+impl Ftps {
     pub fn new(profile: &Profile) -> Result<Self> {
         let u = url::Url::parse(&profile.address)?;
-        let host = u.host_str().context("FTP 主机名为空")?.to_owned();
+        let host = u.host_str().context("FTPS 主机名为空")?.to_owned();
         let root = percent_encoding::percent_decode_str(u.path()).decode_utf8()?.trim_matches('/').to_owned();
         if !root.is_empty() {
             validate_key(&root)?;
@@ -80,15 +80,13 @@ impl Ftp {
                 break;
             }
         }
-        let socket = socket.context("无法连接 FTP 服务器，请检查主机和端口")?;
+        let socket = socket.context("无法连接 FTPS 服务器，请检查主机和端口")?;
         socket.set_read_timeout(Some(Duration::from_secs(60)))?;
         socket.set_write_timeout(Some(Duration::from_secs(60)))?;
         socket.set_nodelay(true)?;
-        let mut conn = NativeTlsFtpStream::connect_with_stream(socket)?;
-        if self.profile.protocol == Protocol::Ftps {
-            conn =
-                conn.into_secure(NativeTlsConnector::from(native_tls::TlsConnector::new()?), &self.host)?;
-        }
+        // 必须先完成加密并验证服务器证书，之后才允许发送账号和密码。
+        let mut conn = NativeTlsFtpStream::connect_with_stream(socket)?
+            .into_secure(NativeTlsConnector::from(native_tls::TlsConnector::new()?), &self.host)?;
         conn.set_passive_nat_workaround(true);
         conn = conn.passive_stream_builder(|addr| {
             let s = TcpStream::connect_timeout(&addr, Duration::from_secs(12))
@@ -98,7 +96,7 @@ impl Ftp {
             Ok(s)
         });
         let user = if self.profile.user.is_empty() { "anonymous" } else { self.profile.user.as_str() };
-        conn.login(user, self.profile.password()).context("FTP 登录失败")?;
+        conn.login(user, self.profile.password()).context("FTPS 登录失败")?;
         conn.transfer_type(FileType::Binary)?;
         if !self.root.is_empty() {
             conn.cwd(format!("/{}", self.root))?;
@@ -163,7 +161,7 @@ impl<T: TlsStream> Read for Download<T> {
     }
 }
 
-impl Backend for Ftp {
+impl Backend for Ftps {
     fn list(&self, key: &str) -> Result<Listing> {
         self.use_conn(|conn| {
             let arg = (!key.is_empty()).then_some(key);
@@ -189,14 +187,14 @@ impl Backend for Ftp {
                         ListParser::parse_posix(&line).or_else(|_| ListParser::parse_dos(&line))
                     };
                 let Ok(f) = f else {
-                    super::listing_issue(&mut entries, format!("无法识别 FTP 文件信息 · {line:?}"));
+                    super::listing_issue(&mut entries, format!("无法识别 FTPS 文件信息 · {line:?}"));
                     continue;
                 };
                 if matches!(f.name(), "." | "..") {
                     continue;
                 }
                 if entries.insert(f.name().to_owned(), stamp(&f)).is_some() {
-                    entries.insert(f.name().to_owned(), Stamp::unavailable(false, "FTP 目录中有重名项"));
+                    entries.insert(f.name().to_owned(), Stamp::unavailable(false, "FTPS 目录中有重名项"));
                 }
             }
             Ok(entries)
@@ -233,7 +231,7 @@ impl Backend for Ftp {
                     if expected.is_none() || !missing(&error) {
                         return Err(error.into());
                     }
-                    // 部分 FTP 服务器禁止直接替换。先保留旧文件，新文件就位后再清理。
+                    // 部分 FTPS 服务器禁止直接替换。先保留旧文件，新文件就位后再清理。
                     check_expected(expected, Self::info(conn, key)?.as_ref())?;
                     let previous = combine(parent(key), &format!(".bucolic-{}.old", uuid::Uuid::new_v4()));
                     conn.rename(key, previous.as_str()).context("无法暂存旧文件")?;
@@ -257,7 +255,7 @@ impl Backend for Ftp {
             if let Err(e) = conn.mkdir(key)
                 && !Self::info(conn, key)?.is_some_and(|s| s.is_dir())
             {
-                bail!("创建 FTP 目录失败，{e}");
+                bail!("创建 FTPS 目录失败，{e}");
             }
             Ok(())
         })

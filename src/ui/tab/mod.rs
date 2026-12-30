@@ -12,7 +12,7 @@ use bucolic::{
     job::{Job, Progress},
     merge::{FolderMerge, MergePlan},
     model::{Mode, Side, format_size, leaf},
-    storage::Hub,
+    storage::{Hub, PHONE_ROOT},
     sync::{Plan, Review, Strategy},
     text::Document,
 };
@@ -385,6 +385,20 @@ impl Tab {
             return;
         }
         let session = self.session(cx);
+        if cfg!(windows) {
+            for side in Side::BOTH {
+                if session.paths[side.index()] == PHONE_ROOT
+                    && !(self.mode == Mode::Transfer && side == Side::Right)
+                {
+                    self.phone(Slot::Path(side), w, cx);
+                    return;
+                }
+            }
+            if self.mode.merge() && session.base == PHONE_ROOT {
+                self.phone(Slot::Base, w, cx);
+                return;
+            }
+        }
         if !self.ready(&session) {
             if self.mode == Mode::Text && self.file.loaded.is_some() {
                 self.recompare_text(w, cx);
@@ -563,6 +577,12 @@ impl Tab {
                 btn(("browse", index), "folder-open", "", Tone::Ghost, p)
                     .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
             )
+            .when(cfg!(windows) && !(self.mode == Mode::Transfer && side == Side::Right), |row| {
+                row.child(
+                    btn(("phone", index), "smartphone", "", Tone::Ghost, p)
+                        .on_click(cx.listener(move |s, _, w, cx| s.phone(Slot::Path(side), w, cx))),
+                )
+            })
             .child(
                 btn(("remote", index), "cloud", "", Tone::Ghost, p)
                     .on_click(cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx))),
@@ -691,6 +711,12 @@ impl Tab {
                         btn("base", "folder-open", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.pick(Slot::Base, w, cx))),
                     )
+                    .when(cfg!(windows), |row| {
+                        row.child(
+                            btn("base-phone", "smartphone", "", Tone::Ghost, p)
+                                .on_click(cx.listener(|s, _, w, cx| s.phone(Slot::Base, w, cx))),
+                        )
+                    })
                     .child(
                         btn("base-cloud", "cloud", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.remote(Slot::Base, w, cx))),

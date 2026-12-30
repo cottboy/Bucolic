@@ -12,58 +12,31 @@ use std::{
 pub enum Protocol {
     #[default]
     WebDav,
-    Ftp,
     Ftps,
     Sftp,
     S3,
     Smb,
-    Azure,
-    Dropbox,
-    OneDrive,
-    GoogleDrive,
 }
 
 impl Protocol {
-    pub const ALL: [Self; 10] = [
-        Self::WebDav,
-        Self::Ftp,
-        Self::Ftps,
-        Self::Sftp,
-        Self::S3,
-        Self::Smb,
-        Self::Azure,
-        Self::Dropbox,
-        Self::OneDrive,
-        Self::GoogleDrive,
-    ];
+    pub const ALL: [Self; 5] = [Self::WebDav, Self::Ftps, Self::Sftp, Self::S3, Self::Smb];
     pub fn name(self) -> &'static str {
         match self {
             Self::WebDav => "WebDAV",
-            Self::Ftp => "FTP",
             Self::Ftps => "FTPS",
             Self::Sftp => "SFTP",
             Self::S3 => "S3",
             Self::Smb => "SMB",
-            Self::Azure => "Azure Blob",
-            Self::Dropbox => "Dropbox",
-            Self::OneDrive => "OneDrive",
-            Self::GoogleDrive => "Google Drive",
         }
     }
     pub fn example(self) -> &'static str {
         match self {
             Self::WebDav => "https://cloud.example.com/dav/",
-            Self::Ftp => "ftp://files.example.com:21/目录",
             Self::Ftps => "ftps://files.example.com:21/目录",
             Self::Sftp => "sftp://files.example.com:22/目录",
             Self::S3 => "https://s3.us-east-1.amazonaws.com",
             Self::Smb => r"\\服务器\共享名\目录",
-            Self::Azure => "https://账户名.blob.core.windows.net",
-            _ => "/",
         }
-    }
-    pub fn drive(self) -> bool {
-        matches!(self, Self::Dropbox | Self::OneDrive | Self::GoogleDrive)
     }
 }
 
@@ -95,12 +68,7 @@ impl Profile {
         {
             ensure!(!field.chars().any(char::is_control), "连接信息中不能含有换行或控制字符");
         }
-        if self.protocol.drive() {
-            ensure!(self.address.starts_with('/'), "请填写网盘内的目录，例如 /照片");
-            if self.address != "/" {
-                validate_key(self.address.trim_matches('/'))?;
-            }
-        } else if self.protocol == Protocol::Smb {
+        if self.protocol == Protocol::Smb {
             if self.address.starts_with("smb://") {
                 let u = url::Url::parse(&self.address)?;
                 ensure!(
@@ -134,14 +102,13 @@ impl Profile {
             );
             let valid = match self.protocol {
                 Protocol::Sftp => url.scheme() == "sftp",
-                Protocol::Ftp => url.scheme() == "ftp",
                 Protocol::Ftps => url.scheme() == "ftps",
                 _ => matches!(url.scheme(), "https" | "http"),
             };
             ensure!(valid, "请按示例填写地址，例如 {}", self.protocol.example());
         }
-        if matches!(self.protocol, Protocol::S3 | Protocol::Azure) {
-            ensure!(!self.bucket.is_empty() && !self.bucket.contains(['/', '\\']), "请填写存储桶或容器名");
+        if self.protocol == Protocol::S3 {
+            ensure!(!self.bucket.is_empty() && !self.bucket.contains(['/', '\\']), "请填写存储桶名");
         }
         if self.protocol == Protocol::Sftp {
             ensure!(!self.user.is_empty(), "请填写 SFTP 用户名");

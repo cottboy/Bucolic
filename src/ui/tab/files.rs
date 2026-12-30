@@ -587,6 +587,9 @@ impl Tab {
                     btn(("choose-file", side.index()), "folder-open", "打开文件", Tone::Border, p)
                         .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
                 );
+                if cfg!(windows) {
+                    actions = actions.child(Self::phone_button(side, p, cx));
+                }
                 if matches!(self.mode, Mode::Text | Mode::Merge) {
                     actions = actions.child(
                         btn(("paste", side.index()), "clipboard-paste", "粘贴文本", Tone::Border, p)

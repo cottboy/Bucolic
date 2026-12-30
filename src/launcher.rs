@@ -1,6 +1,7 @@
 use crate::{
     config::{Session, app_dir, atomic_file},
     model::Mode,
+    storage::{Hub, PHONE_ROOT, file_url},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::Path, time::Duration};
@@ -20,6 +21,29 @@ fn checked_location(path: &str) -> Result<bool> {
     let meta = fs::symlink_metadata(location).context("文件已不存在，或没有读取权限")?;
     ensure!(meta.is_file() || meta.is_dir(), "不能使用链接或设备路径");
     Ok(meta.is_dir())
+}
+
+/// 从命令行打开时，手机和磁盘地址既可能指向目录，也可能指向单个文件。
+pub fn auto_mode(location: &str) -> Mode {
+    if location.starts_with(PHONE_ROOT) {
+        if let Ok(file) = Hub::default().file(location, &Default::default())
+            && let Ok(Some(stamp)) = file.stat()
+            && stamp.file()
+        {
+            return Mode::for_path(&file.key);
+        }
+        return Mode::Folders;
+    }
+    if location.starts_with("file://")
+        && let Ok(path) = file_url(location)
+    {
+        return if path.is_dir() { Mode::Folders } else { Mode::for_path(&path.to_string_lossy()) };
+    }
+    if location.starts_with('@') || location.contains("://") || Path::new(location).is_dir() {
+        Mode::Folders
+    } else {
+        Mode::for_path(location)
+    }
 }
 
 pub fn startup(args: Vec<String>) -> Result<Startup> {
@@ -82,18 +106,15 @@ pub fn startup(args: Vec<String>) -> Result<Startup> {
         session.paths[i] = v;
     }
     session.mode = mode.unwrap_or_else(|| {
-        let first = &session.paths[0];
-        let folders = Path::new(first).is_dir() || first.starts_with('@') || first.contains("://");
-        if folders && !session.output.is_empty() {
-            Mode::FolderMerge
-        } else if folders {
-            Mode::Folders
+        let detected = auto_mode(&session.paths[0]);
+        if detected.folder() {
+            if session.output.is_empty() { Mode::Folders } else { Mode::FolderMerge }
         } else if !session.base.is_empty() || !session.output.is_empty() {
             Mode::Merge
-        } else if session.paths[1].is_empty() && Mode::for_path(first) == Mode::Text {
+        } else if session.paths[1].is_empty() && detected == Mode::Text {
             Mode::Edit
         } else {
-            Mode::for_path(first)
+            detected
         }
     });
     Ok(Startup::Open(Box::new(session)))

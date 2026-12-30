@@ -87,22 +87,6 @@ impl Cloud {
                     .secret_access_key(p.password());
                 Operator::new(s)?
             }
-            Protocol::Azure => Operator::new(
-                services::Azblob::default()
-                    .container(&p.bucket)
-                    .endpoint(&p.address)
-                    .account_name(&p.user)
-                    .account_key(p.password()),
-            )?,
-            Protocol::Dropbox => {
-                Operator::new(services::Dropbox::default().root(&p.address).access_token(p.password()))?
-            }
-            Protocol::GoogleDrive => {
-                Operator::new(services::Gdrive::default().root(&p.address).access_token(p.password()))?
-            }
-            Protocol::OneDrive => {
-                Operator::new(services::Onedrive::default().root(&p.address).access_token(p.password()))?
-            }
             _ => bail!("不支持的远端连接"),
         };
         let op = op.layer(
@@ -216,14 +200,12 @@ impl Backend for Cloud {
             }
             return run;
         }
-        if self.protocol == Protocol::S3 {
-            if let Some(t) = expected {
-                if !t.tag.is_empty() {
-                    opts.if_match = Some(t.tag.clone());
-                }
-            } else {
-                opts.if_not_exists = true;
+        if let Some(t) = expected {
+            if !t.tag.is_empty() {
+                opts.if_match = Some(t.tag.clone());
             }
+        } else {
+            opts.if_not_exists = true;
         }
         self.upload(key, data, source.size, opts)
     }
@@ -234,7 +216,7 @@ impl Backend for Cloud {
         Ok(())
     }
     fn virtual_dirs(&self) -> bool {
-        matches!(self.protocol, Protocol::S3 | Protocol::Azure)
+        self.protocol == Protocol::S3
     }
     fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
         if old.is_dir() {

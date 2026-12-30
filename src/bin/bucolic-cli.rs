@@ -244,10 +244,7 @@ impl Pair {
         let mut session = Session { paths: [self.left, self.right], ..Default::default() };
         let left = &session.paths[0];
         session.mode = match view {
-            View::Auto if Path::new(left).is_dir() || left.starts_with('@') || left.contains("://") => {
-                Mode::Folders
-            }
-            View::Auto => Mode::for_path(left),
+            View::Auto => bucolic::launcher::auto_mode(left),
             View::Folders => Mode::Folders,
             View::Text => Mode::Text,
             View::Hex => Mode::Hex,
