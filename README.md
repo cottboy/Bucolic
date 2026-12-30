@@ -6,7 +6,7 @@
 
 **左右并排比较文件、合并修改、同步本地与远端目录**
 
-Windows · macOS · Linux · 中文桌面应用 · Rust + GPUI · GNU GPL 第 3 版
+中文桌面应用 · Rust + GPUI · GNU GPL 第 3 版
 
 [快速上手](#快速上手) · [远端连接](#远端连接) · [命令行](docs/命令行.md) · [从源码构建](#从源码构建) · [许可证](LICENSE)
 
@@ -14,16 +14,18 @@ Windows · macOS · Linux · 中文桌面应用 · Rust + GPUI · GNU GPL 第 3 
 
 Bucolic 是独立实现的免费开源文件比较工具。你可以拿电脑里的工作目录和网盘备份进行比较，只传改过的一份文件，也可以合并两个人分别修改的版本。复制、移动和删除前都能查看操作清单。
 
+项目面向 Windows、macOS 和 Linux 开发，目前仅提供 **Windows x64** 免安装版和安装版。
+
 ## 快速上手
 
-1. Windows 解压 ZIP 并打开 `Bucolic.exe`，也可以使用中文 MSI 安装包。macOS 打开 DMG，把 `Bucolic.app` 拖进“应用程序”。Linux 解压 `.tar.xz` 后运行 `./Bucolic`。
+1. 解压 `Bucolic-Windows-x64.zip`，双击 `Bucolic.exe`。如果希望安装到电脑上，可直接运行 `Bucolic-Windows-x64.msi`。
 2. 从任意一侧打开文件或文件夹，立即进入单栏查看。也可以把一份或两份内容拖到首页。选好两侧后自动比较。
 3. 左侧是来源时点**向右复制**，反过来点**向左复制**。确认预览里的方向、覆盖和删除项，再执行。
 4. 只传一个小文件时，直接用首页的**快速传文件**。左边选文件，右边选目标文件夹。已知地址时直接输入即可，省去逐层浏览。
 
-安装版和免安装版使用同一份个人设置。完整的[中文使用说明](docs/使用说明.html)可以在本机离线打开。安装包和应用没有商业数字签名，macOS 版未公证。Windows 单文件版额外使用 UPX 压缩，可能引起杀毒软件误报，遇到这种情况可用 MSI 安装版。
+安装版和免安装版使用同一份个人设置。完整的[中文使用说明](docs/使用说明.html)可以在本机离线打开。安装包和应用没有商业数字签名。单文件版额外使用 UPX 压缩，可能引起杀毒软件误报，遇到这种情况可用 MSI 安装版。
 
-Windows 安装时可选文件管理器右键菜单。macOS 可双击磁盘映像中的两个快速操作添加到访达。Linux 可在解压目录执行 `sh 安装到当前用户.sh --menus`，添加应用程序菜单及 Nautilus、Nemo 和 Dolphin 的右键操作，省略 `--menus` 可只安装应用。先选作左侧，再与另一份比较。
+安装时可选装文件管理器右键菜单。右键点击第一份文件或文件夹，选择“Bucolic 选作左侧”，再右键点击另一份，选择“Bucolic 与左侧比较”。
 
 新打开的目录默认全部折叠。双击文件夹或按左、右方向键收起、展开，也可点击“全部展开”。无法访问的项目会在原位置标红，点击可查看原因。普通同步跳过出错的项目和无法确认的子项。为避免误删，清单不完整时不能执行镜像。
 
@@ -113,21 +115,7 @@ Bucolic 实现了常用的比较、合并和同步流程，尚未达到与 Beyon
 
 ## 从源码构建
 
-各平台均需 Rustup。`rust-toolchain.toml` 指定了 Rust 工具链，`Cargo.lock` 固定依赖。发行构建统一优先缩小程序体积，启用完整链接时优化并移除调试符号，保留后台任务的异常隔离。
-
-### macOS 和 Linux
-
-在目标系统安装 Python 3.11 以上。macOS 需要 Xcode 命令行工具、CMake 和 Pillow。Linux 需要 C/C++ 编译器、CMake、pkg-config，以及 OpenSSL、Fontconfig、FreeType、XCB、xkbcommon、xkbcommon-x11 和 Wayland 开发包。推荐安装 Noto 中文字体。文件选择框需要可用的桌面门户服务。
-
-```sh
-python3 packaging/build.py
-```
-
-脚本根据当前电脑生成 x64 或 arm64 的程序和命令行工具。macOS 将应用打入 LZMA 压缩的 DMG，Linux 使用 XZ 最高压缩等级。产物和校验文件位于 `dist`。仓库中的“生成桌面发行包”工作流可手动在两种系统上分别打包，不会自动发布。
-
-### Windows
-
-Windows x64 需要 Visual Studio Build Tools 的 C++ 桌面开发组件、Windows SDK、CMake 和 Ninja。
+在 Windows x64 上安装 Rustup、Visual Studio Build Tools 的 C++ 桌面开发组件、Windows SDK、CMake 和 Ninja。`rust-toolchain.toml` 指定了 Rust 工具链，`Cargo.lock` 固定依赖。发行构建优先缩小程序体积，启用完整链接时优化并移除调试符号，保留后台任务的异常隔离。
 
 在开发者 PowerShell 中运行
 

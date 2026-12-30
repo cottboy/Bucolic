@@ -1,4 +1,4 @@
-"""为当前发行平台生成第三方许可清单和安装资源。"""
+"""生成本地安装包资源和 Windows 版本的第三方许可清单。"""
 from __future__ import annotations
 
 import json
@@ -11,10 +11,10 @@ ROOT = Path(__file__).resolve().parent.parent
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)([._-].*)?$", re.I)
 
 
-def metadata(target: str) -> list[dict]:
+def metadata() -> list[dict]:
     raw = subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--locked",
-         "--filter-platform", target],
+         "--filter-platform", "x86_64-pc-windows-msvc"],
         cwd=ROOT,
     )
     meta = json.loads(raw)
@@ -45,13 +45,13 @@ def licenses(package: dict) -> list[Path]:
     return sorted(files)
 
 
-def notices(path: Path, target: str) -> None:
-    packages = metadata(target)
+def notices(path: Path) -> None:
+    packages = metadata()
     blocks: dict[str, int] = {}
     lines = [
-        f"Bucolic · {target} · 第三方软件和素材许可",
+        "Bucolic Windows 版 · 第三方软件和素材许可",
         "Bucolic 自有源代码采用 GNU GPL 第 3 版。随附的软件和图标各自保留其原有许可。",
-        "此清单按当前平台构建所用的 Cargo 依赖关系生成，可能包含可选组件。",
+        "此清单按 Windows 构建所用的 Cargo 依赖关系生成，可能包含可选组件。",
         "每项标明名称、版本、许可和来源。相同的许可原文合并列在文末。",
         "完整依赖版本和校验值见随附源码包中的 Cargo.lock。",
         "图标包含 Lucide 和部分源自 Feather 的图标，详见 gpui-kit-assets 的 LICENSE-LUCIDE。",
@@ -130,6 +130,6 @@ def installer_assets(folder: Path) -> None:
 if __name__ == "__main__":
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    notices(out / "第三方许可.txt", "x86_64-pc-windows-msvc")
+    notices(out / "第三方许可.txt")
     if len(sys.argv) > 2:
         installer_assets(Path(sys.argv[2]))

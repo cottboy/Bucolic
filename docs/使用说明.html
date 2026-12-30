@@ -37,7 +37,7 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 <article>
 <header id="first"><small>BUCOLIC · 使用说明</small>
 <h1>先看差异，再决定怎么改</h1>
-<p>Windows 解压后双击 <code>Bucolic.exe</code>，也可用 MSI 安装。macOS 把 <code>Bucolic.app</code> 拖到“应用程序”。Linux 解压后运行 <code>./Bucolic</code>。从首页选择比较方式，或把文件、文件夹拖进窗口。</p>
+<p>目前仅提供 Windows x64 版。解压 ZIP 后双击 <code>Bucolic.exe</code>，也可以用 MSI 安装。打开后从首页选择比较方式，或把文件、文件夹拖进窗口。</p>
 <div class="diagram"><div>左侧<span>例如电脑里的工作文件</span></div><b>⇄</b><div>右侧<span>例如网盘里的备份</span></div></div>
 <p>拖入一个文件或文件夹即可单独打开。也可以先选左侧或右侧，文本直接可编辑，图片会铺满可用区域。要比较时再补选另一侧。</p>
 <p>按住标签标题左右拖动，松开后调整顺序。点击右上角<strong>新建</strong>返回新建会话页，原来打开的标签会保留。</p>
@@ -157,7 +157,7 @@ table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}td,th{p
 <p>强制刷新保留同步记录，用于判断两侧是否都改过。它仍按你设定的比较规则工作。如需逐字节确认内容，请选择<strong>核对所选</strong>。设置中的<strong>清理缓存</strong>会清除所有目录列表、同步记录和未完成的下载，保留原文件、备份和最近打开的记录。</p>
 <h3>小文件仍然很慢</h3><p>单个文件优先用快速传文件。批量操作默认同时处理 8 份，服务商限制连接数时可以降到 4 或 2。开启写后核对会重新读取内容。服务器的限速和网络延迟也会影响速度。</p>
 <h3>提示文件发生变化</h3><p>程序会停下有冲突的操作。按 F5 重新比较，确认哪一份是你想保留的版本，再预览或合并。不要反复强制覆盖。</p>
-<h3>在文件管理器里使用</h3><p>Windows 安装时可以选装右键菜单。macOS 可双击磁盘映像里的两个快速操作进行安装。Linux 在解压目录运行 <code>sh 安装到当前用户.sh --menus</code> 可为 Nautilus、Nemo 和 Dolphin 添加菜单。先右键一个项目，选择“Bucolic 选作左侧”，再右键另一份选择“Bucolic 与左侧比较”。Windows 11 可在“显示更多选项”里找。选择记录在 24 小时后失效。</p>
+<h3>在文件管理器里使用</h3><p>Windows 安装时可以选装右键菜单。先右键一个项目，选择“Bucolic 选作左侧”，再右键另一份选择“Bucolic 与左侧比较”。Windows 11 可在“显示更多选项”里找。选择记录在 24 小时后失效。</p>
 </section>
 <section id="privacy"><h2>数据和许可</h2>
 <p>设置、会话、远端清单、未完成的下载和备份保存在当前用户的应用数据目录。Windows 默认在 <code>%LOCALAPPDATA%\Bucolic\data</code>，macOS 在 <code>~/Library/Application Support/Bucolic</code>，Linux 默认在 <code>~/.local/share/bucolic</code>。清理缓存不会删除本地备份。备份和暂存下载含实际文件内容，请注意这台电脑的访问权限。</p>
