@@ -1,4 +1,5 @@
-//! Windows 便携设备。仅申请读取权限，设备对象和文件流始终留在创建它们的线程。
+//! Windows 便携设备。所有机型使用同一套系统接口，设备对象和文件流留在创建它们的线程。
+mod write;
 use super::{Backend, Listing, Reader, listing_issue};
 use crate::model::{Kind, Stamp, combine, digest, leaf, parent, validate_name};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -11,13 +12,13 @@ use std::{
 use windows::{
     Win32::{
         Devices::PortableDevices::*,
-        Foundation::{GENERIC_READ, PROPERTYKEY},
+        Foundation::{GENERIC_READ, GENERIC_WRITE, PROPERTYKEY},
         System::{
             Com::{StructuredStorage::PropVariantToFileTime, *},
             Variant::PSTF_UTC,
         },
         UI::Shell::{
-            FOLDERID_ComputerFolder, IShellItem, IShellItem2, KF_FLAG_DEFAULT,
+            FOLDERID_ComputerFolder, IFileDialog, IShellItem, IShellItem2, KF_FLAG_DEFAULT,
             PropertiesSystem::PSGetPropertyKeyFromName, SHGetKnownFolderItem, SICHINT_CANONICAL, SIGDN,
             SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
             SIGDN_PARENTRELATIVEEDITING,
@@ -26,7 +27,7 @@ use windows::{
     core::{HSTRING, Interface, PWSTR, w},
 };
 
-const UNLOCK: &str = "请解锁手机，允许传输文件或照片，并在手机上信任这台电脑";
+const UNLOCK: &str = "请解锁设备并允许这台电脑访问文件";
 const DISCONNECTED: &str = "设备连接已断开，请重新连接后刷新";
 
 // 设备管理器、目录枚举和属性读取返回的字符串均由调用方释放，出错时也要释放整批。
@@ -101,7 +102,22 @@ pub fn shell_location(mut item: IShellItem) -> Result<String> {
     parts.reverse();
     let key = parts.join("/");
     crate::model::validate_key(&key)?;
-    Ok(super::phone_address(&key))
+    Ok(super::device_address(&key))
+}
+
+/// 尚未创建的设备文件可能没有自己的系统项目，使用父目录和用户选定的文件名。
+pub fn save_location(dialog: &IFileDialog) -> Result<String> {
+    if let Ok(item) = unsafe { dialog.GetResult() }
+        && let Ok(path) = shell_name(&item, SIGDN_FILESYSPATH)
+    {
+        ensure!(std::path::Path::new(&path).is_absolute(), "请选择完整的磁盘路径");
+        return Ok(path);
+    }
+    let folder = shell_location(unsafe { dialog.GetFolder()? })?;
+    let name = take_strings(&[unsafe { dialog.GetFileName()? }])?.pop().context("请填写文件名")?;
+    validate_name(&name)?;
+    let key = super::device_key(&folder)?;
+    Ok(super::device_address(&combine(&key, &name)))
 }
 
 fn devices() -> Result<BTreeMap<String, String>> {
@@ -136,7 +152,7 @@ fn devices() -> Result<BTreeMap<String, String>> {
         }
         result.entry(label).or_insert_with(Vec::new).push(id);
     }
-    // 同名设备都加上固定后缀，避免接入顺序改变后选错手机。
+    // 同名设备都加上固定后缀，避免接入顺序改变后选错设备。
     let mut named = BTreeMap::new();
     for (label, ids) in result {
         let duplicate = ids.len() > 1;
@@ -164,20 +180,43 @@ struct Device {
     content: IPortableDeviceContent,
     properties: IPortableDeviceProperties,
     keys: IPortableDeviceKeyCollection,
-    // 对象编号仅在当前连接内复用。扫描子目录时不用反复从手机根目录开始查找。
+    // 对象编号仅在当前连接内复用。扫描子目录时不用反复从设备根目录开始查找。
     ids: HashMap<String, (String, Kind)>,
+    streams: HashMap<u64, IStream>,
+    next: u64,
     _device: IPortableDevice,
 }
 
 impl Device {
-    fn open(id: &str) -> Result<Self> {
+    fn connect(prefix: &str) -> Result<(Self, String, bool)> {
+        let (label, path) = prefix.split_once('/').unwrap_or((prefix, ""));
+        let id = devices()?.remove(label).with_context(|| format!("找不到设备「{label}」。{UNLOCK}"))?;
+        let (mut device, mut writable) = Self::open(&id)?;
+        if writable && !path.is_empty() {
+            let volume = path.split('/').next().unwrap();
+            let object = device.resolve(volume, true)?.context("设备中的存储空间已不可用，请重新选择")?;
+            let values = unsafe { device.properties.GetValues(&HSTRING::from(object), &device.keys)? };
+            if let Ok(access) = unsafe { values.GetUnsignedIntegerValue(&WPD_STORAGE_ACCESS_CAPABILITY) } {
+                writable = access == WPD_STORAGE_ACCESS_CAPABILITY_READWRITE.0 as u32;
+            }
+        }
+        Ok((device, digest(format!("{}{}", super::DEVICE_ROOT, id)), writable))
+    }
+
+    fn open(id: &str) -> Result<(Self, bool)> {
         unsafe {
             let device: IPortableDevice = CoCreateInstance(&PortableDeviceFTM, None, CLSCTX_INPROC_SERVER)?;
             let client: IPortableDeviceValues =
                 CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)?;
             client.SetStringValue(&WPD_CLIENT_NAME, w!("Bucolic"))?;
-            client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ.0)?;
-            device.Open(&HSTRING::from(id), &client).context(UNLOCK)?;
+            let id = HSTRING::from(id);
+            client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ.0 | GENERIC_WRITE.0)?;
+            let writable = device.Open(&id, &client).is_ok();
+            if !writable {
+                // 部分设备只允许导出文件，不能因写入权限不足而失去读取能力。
+                client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ.0)?;
+                device.Open(&id, &client).context(UNLOCK)?;
+            }
             let content = device.Content()?;
             let properties = content.Properties()?;
             let keys: IPortableDeviceKeyCollection =
@@ -190,10 +229,23 @@ impl Device {
                 WPD_OBJECT_DATE_MODIFIED,
                 WPD_FUNCTIONAL_OBJECT_CATEGORY,
                 WPD_OBJECT_PARENT_ID,
+                WPD_STORAGE_ACCESS_CAPABILITY,
+                WPD_OBJECT_PERSISTENT_UNIQUE_ID,
             ] {
                 keys.Add(&key)?;
             }
-            Ok(Self { content, properties, keys, ids: HashMap::new(), _device: device })
+            Ok((
+                Self {
+                    content,
+                    properties,
+                    keys,
+                    ids: HashMap::new(),
+                    streams: HashMap::new(),
+                    next: 0,
+                    _device: device,
+                },
+                writable,
+            ))
         }
     }
 
@@ -217,9 +269,13 @@ impl Device {
         let stamp = if functional || kind == WPD_CONTENT_TYPE_FOLDER {
             Stamp::dir()
         } else if let Ok(size) = unsafe { values.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE) } {
-            Stamp::new(Kind::File, size, modified(&values).unwrap_or_default())
+            let mut stamp = Stamp::new(Kind::File, size, modified(&values).unwrap_or_default());
+            if let Some(identity) = string(&values, &WPD_OBJECT_PERSISTENT_UNIQUE_ID) {
+                stamp.tag = digest(format!("{identity}\0{}", stamp.modified));
+            }
+            stamp
         } else {
-            Stamp::unavailable(false, "设备未提供文件大小，请检查手机授权")
+            Stamp::unavailable(false, "设备未提供文件大小，请检查设备授权")
         };
         Ok(Some((name, stamp)))
     }
@@ -233,7 +289,7 @@ impl Device {
             let status = unsafe { objects.Next(&mut batch, &mut count) };
             let ids = take_strings(&batch)?;
             status.ok().context(DISCONNECTED)?;
-            ensure!(ids.len() == count as usize, "手机返回的目录不完整，请重新连接");
+            ensure!(ids.len() == count as usize, "设备返回的目录不完整，请重新连接");
             if count == 0 {
                 break;
             }
@@ -253,7 +309,7 @@ impl Device {
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => listing_issue(&mut out, format!("无法读取手机项目 · {e:#}")),
+                    Err(e) => listing_issue(&mut out, format!("无法读取设备项目 · {e:#}")),
                 }
             }
         }
@@ -261,14 +317,20 @@ impl Device {
         Ok(out)
     }
 
-    fn resolve(&mut self, path: &str, directory: bool) -> Result<String> {
+    fn resolve(&mut self, path: &str, directory: bool) -> Result<Option<String>> {
         let mut id = "DEVICE".to_owned();
         let mut dir = String::new();
         for name in path.split('/').filter(|s| !s.is_empty()) {
             let key = combine(&dir, name);
             if !self.ids.contains_key(&key) {
                 let list = self.children(&dir, &id)?;
-                let item = list.get(name).with_context(|| format!("设备中找不到「{name}」，请重新选择"))?;
+                let Some(item) = list.get(name) else {
+                    ensure!(
+                        list.values().all(|v| v.issue.is_none()),
+                        "未能完整读取目录，无法确认文件是否存在"
+                    );
+                    return Ok(None);
+                };
                 if let Some(issue) = &item.issue {
                     anyhow::bail!("{issue}");
                 }
@@ -280,20 +342,30 @@ impl Device {
             id = child.clone();
             dir = key;
         }
-        Ok(id)
+        Ok(Some(id))
     }
 
-    fn stat(&mut self, path: &str) -> Result<(String, Stamp)> {
-        let id = self.resolve(path, false)?;
-        let parent_id = self.resolve(parent(path), true)?;
+    fn directory(&mut self, path: &str) -> Result<String> {
+        self.resolve(path, true)?.context("设备上找不到该目录，请刷新后重新选择")
+    }
+
+    fn stat(&mut self, path: &str) -> Result<Option<(String, Stamp)>> {
+        let Some(id) = self.resolve(path, false)? else { return Ok(None) };
+        let parent_id = self.directory(parent(path))?;
         let (name, stamp) = self.entry(&id, &parent_id)?.context("设备项目不可用")?;
-        ensure!(name == leaf(path), "手机上的文件已改名，请刷新");
-        Ok((id, stamp))
+        ensure!(name == leaf(path), "设备上的文件已改名，请刷新");
+        Ok(Some((id, stamp)))
+    }
+
+    fn keep_stream(&mut self, stream: IStream) -> u64 {
+        self.next += 1;
+        self.streams.insert(self.next, stream);
+        self.next
     }
 
     fn stream(&mut self, path: &str) -> Result<IStream> {
-        let (id, stamp) = self.stat(path)?;
-        ensure!(stamp.file(), "请选择可读取的手机文件");
+        let (id, stamp) = self.stat(path)?.context("设备上的文件不存在")?;
+        ensure!(stamp.file(), "请选择可读取的设备文件");
         let mut stream = None;
         let mut size = 0;
         unsafe {
@@ -302,115 +374,129 @@ impl Device {
                 .GetStream(&HSTRING::from(id), &WPD_RESOURCE_DEFAULT, STGM_READ.0, &mut size, &mut stream)
                 .context(UNLOCK)?;
         }
-        stream.context("手机未提供文件内容")
+        stream.context("设备未提供文件内容")
     }
 }
 
-#[derive(Default)]
-struct Session {
-    opened: HashMap<String, Device>,
-    streams: HashMap<u64, IStream>,
-    next: u64,
-}
-
-impl Session {
-    fn device<'a>(&mut self, key: &'a str) -> Result<(&mut Device, &'a str)> {
-        let (name, path) = key.split_once('/').unwrap_or((key, ""));
-        let device = match self.opened.entry(name.to_owned()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let id =
-                    devices()?.remove(name).with_context(|| format!("找不到设备「{name}」。{UNLOCK}"))?;
-                entry.insert(Device::open(&id)?)
-            }
-        };
-        Ok((device, path))
-    }
-}
-
-type Request = Box<dyn FnOnce(&mut Session) + Send>;
+type Request = Box<dyn FnOnce(&mut Device) + Send>;
 
 #[derive(Clone)]
-pub(super) struct Portable(mpsc::Sender<Request>);
+pub(super) struct Portable {
+    queue: mpsc::Sender<Request>,
+    writable: bool,
+}
+
+fn relative(key: &str) -> &str {
+    key.split_once('/').map_or("", |(_, path)| path)
+}
 
 impl Portable {
-    pub fn new() -> Result<Self> {
-        let (tx, rx) = mpsc::channel::<Request>();
+    pub fn new(prefix: &str) -> Result<(Self, String)> {
+        let (queue, rx) = mpsc::channel::<Request>();
         let (ready, init) = mpsc::channel();
+        let prefix = prefix.to_owned();
         thread::Builder::new().name("Bucolic 便携设备".into()).spawn(move || {
-            let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let _ = ready.send(status.ok());
-            if status.is_ok() {
-                let mut session = Session::default();
-                for request in rx {
-                    request(&mut session);
-                }
-                drop(session);
-                unsafe { CoUninitialize() };
+            if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() } {
+                let _ = ready.send(Err(e.into()));
+                return;
             }
+            match Device::connect(&prefix) {
+                Ok((mut device, id, writable)) => {
+                    let _ = ready.send(Ok((id, writable)));
+                    for request in rx {
+                        request(&mut device);
+                    }
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                }
+            }
+            unsafe { CoUninitialize() };
         })?;
-        init.recv()??;
-        Ok(Self(tx))
+        let (id, writable) = init.recv()??;
+        Ok((Self { queue, writable }, id))
     }
 
     fn call<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut Session) -> Result<T> + Send + 'static,
+        f: impl FnOnce(&mut Device) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (tx, rx) = mpsc::channel();
-        self.0
-            .send(Box::new(move |session| {
-                let _ = tx.send(f(session));
+        self.queue
+            .send(Box::new(move |device| {
+                let _ = tx.send(f(device));
             }))
             .map_err(|_| anyhow!(DISCONNECTED))?;
         rx.recv().context(DISCONNECTED)?
+    }
+
+    fn target(&self, key: &str) -> Result<String> {
+        ensure!(self.writable, "设备只允许读取，请检查设备授权或选择其他位置");
+        let path = relative(key);
+        ensure!(path.contains('/'), "只能修改存储空间内的文件或文件夹");
+        Ok(path.to_owned())
     }
 }
 
 impl Backend for Portable {
     fn writable(&self) -> bool {
-        false
+        self.writable
     }
 
     fn list(&self, key: &str) -> Result<Listing> {
-        let key = key.to_owned();
-        self.call(move |session| {
-            let (device, path) = session.device(&key)?;
-            let id = device.resolve(path, true)?;
-            device.children(path, &id)
+        let path = relative(key).to_owned();
+        self.call(move |device| {
+            let id = device.directory(&path)?;
+            device.children(&path, &id)
         })
     }
 
     fn stat(&self, key: &str) -> Result<Option<Stamp>> {
-        let key = key.to_owned();
-        self.call(move |session| {
-            let (device, path) = session.device(&key)?;
-            if path.is_empty() {
-                return Ok(Some(Stamp::dir()));
-            }
-            Ok(Some(device.stat(path)?.1))
-        })
+        let path = relative(key).to_owned();
+        if path.is_empty() {
+            return Ok(Some(Stamp::dir()));
+        }
+        self.call(move |device| Ok(device.stat(&path)?.map(|(_, stamp)| stamp)))
     }
 
     fn read(&self, key: &str) -> Result<Reader> {
-        let key = key.to_owned();
-        let id = self.call(move |session| {
-            let (device, path) = session.device(&key)?;
-            let stream = device.stream(path)?;
-            session.next += 1;
-            session.streams.insert(session.next, stream);
-            Ok(session.next)
+        let path = relative(key).to_owned();
+        let id = self.call(move |device| {
+            let stream = device.stream(&path)?;
+            Ok(device.keep_stream(stream))
         })?;
-        Ok(Box::new(io::BufReader::with_capacity(128 * 1024, MobileFile { connection: self.clone(), id })))
+        Ok(Box::new(io::BufReader::with_capacity(128 * 1024, DeviceStream { connection: self.clone(), id })))
+    }
+
+    fn write(&self, key: &str, data: Reader, source: &Stamp, expected: Option<&Stamp>) -> Result<()> {
+        self.upload(self.target(key)?, data, source.size, expected.cloned())
+    }
+
+    fn mkdir(&self, key: &str) -> Result<()> {
+        let path = self.target(key)?;
+        self.call(move |device| device.mkdir(&path))
+    }
+
+    fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
+        let path = self.target(key)?;
+        let old = old.clone();
+        self.call(move |device| device.delete(&path, &old))
+    }
+
+    fn rename(&self, key: &str, dest: &str, old: &Stamp) -> Result<()> {
+        let path = self.target(key)?;
+        let dest = self.target(dest)?;
+        let old = old.clone();
+        self.call(move |device| device.rename(&path, &dest, &old).map(|_| ()))
     }
 }
 
-struct MobileFile {
+struct DeviceStream {
     connection: Portable,
     id: u64,
 }
 
-impl Read for MobileFile {
+impl Read for DeviceStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let id = self.id;
         let length = buf.len().min(256 * 1024);
@@ -429,7 +515,7 @@ impl Read for MobileFile {
                         .ok()
                         .context(DISCONNECTED)?;
                 }
-                ensure!(read as usize <= length, "手机返回的文件长度异常");
+                ensure!(read as usize <= length, "设备返回的文件长度异常");
                 data.truncate(read as usize);
                 Ok(data)
             })
@@ -439,10 +525,10 @@ impl Read for MobileFile {
     }
 }
 
-impl Drop for MobileFile {
+impl Drop for DeviceStream {
     fn drop(&mut self) {
         let id = self.id;
-        let _ = self.connection.0.send(Box::new(move |session| {
+        let _ = self.connection.queue.send(Box::new(move |session| {
             session.streams.remove(&id);
         }));
     }

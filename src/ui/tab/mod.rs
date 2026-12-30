@@ -1,7 +1,6 @@
 mod browser;
 mod files;
 mod folders;
-#[cfg(windows)]
 mod open;
 mod rules;
 mod transfer;
@@ -389,15 +388,19 @@ impl Tab {
         let session = self.session(cx);
         #[cfg(windows)]
         {
-            use bucolic::storage::PHONE_ROOT;
+            use bucolic::storage::DEVICE_ROOT;
             for side in Side::BOTH {
-                if session.paths[side.index()] == PHONE_ROOT && self.source_slot(Slot::Path(side)) {
+                if session.paths[side.index()] == DEVICE_ROOT {
                     self.pick(Slot::Path(side), w, cx);
                     return;
                 }
             }
-            if self.mode.merge() && session.base == PHONE_ROOT {
+            if self.mode.merge() && session.base == DEVICE_ROOT {
                 self.pick(Slot::Base, w, cx);
+                return;
+            }
+            if self.mode.merge() && session.output == DEVICE_ROOT {
+                self.pick(Slot::Output, w, cx);
                 return;
             }
         }
@@ -518,36 +521,24 @@ impl Tab {
         self.load_if_ready(w, cx);
     }
 
-    #[cfg(windows)]
-    fn source_slot(&self, slot: Slot) -> bool {
-        slot != Slot::Output && !(self.mode == Mode::Transfer && slot == Slot::Path(Side::Right))
-    }
-
     fn pick(&mut self, slot: Slot, w: &mut Window, cx: &mut Context<Self>) {
         if self.working() {
             return;
         }
-        let folder = self.wants_folder(slot);
-        let (title, kind) = if folder {
-            ("选择文件夹", Picker::Folder)
-        } else if slot == Slot::Output {
-            ("选择合并输出文件", Picker::Save)
-        } else {
-            ("选择文件", Picker::File)
+        let current = match slot {
+            Slot::Path(side) => &self.paths[side.index()],
+            Slot::Base => &self.base,
+            Slot::Output => &self.output,
         };
-        #[cfg(windows)]
-        if self.source_slot(slot) {
-            let current = match slot {
-                Slot::Path(side) => &self.paths[side.index()],
-                Slot::Base => &self.base,
-                Slot::Output => unreachable!(),
-            };
-            let computer = value(current, cx).trim().starts_with(bucolic::storage::PHONE_ROOT);
-            self.open_source(slot, computer, w, cx);
-            return;
-        }
-        picker(rfd::AsyncFileDialog::new().set_title(title), kind, w, cx, move |s, path, w, cx| {
-            s.picked(slot, path.display().to_string(), w, cx);
+        let kind = if self.wants_folder(slot) {
+            Picker::Folder
+        } else if slot == Slot::Output {
+            Picker::Save
+        } else {
+            Picker::File
+        };
+        self.choose_location(kind, "", &value(current, cx), w, cx, move |s, name, w, cx| {
+            s.picked(slot, name, w, cx);
         });
     }
 

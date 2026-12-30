@@ -9,7 +9,7 @@ mod local;
 #[cfg(windows)]
 mod portable;
 #[cfg(windows)]
-pub use portable::shell_location;
+pub use portable::{save_location, shell_location};
 
 use crate::{
     config::{Profile, Protocol, Settings},
@@ -28,14 +28,14 @@ use std::{
     time::Duration,
 };
 
-pub const PHONE_ROOT: &str = "mtp://";
+pub const DEVICE_ROOT: &str = "mtp://";
 
-fn phone_key(location: &str) -> Result<String> {
-    let raw = location.strip_prefix(PHONE_ROOT).context("手机地址应以 mtp:// 开头")?.trim_end_matches('/');
+fn device_key(location: &str) -> Result<String> {
+    let raw = location.strip_prefix(DEVICE_ROOT).context("设备地址应以 mtp:// 开头")?.trim_end_matches('/');
     if raw.is_empty() {
         return Ok(String::new());
     }
-    ensure!(raw.len() <= 3 * 32768 && !raw.contains(['?', '#']), "手机地址不正确，请从手机列表选择");
+    ensure!(raw.len() <= 3 * 32768 && !raw.contains(['?', '#']), "设备地址不正确，请从系统窗口选择");
     let mut parts = Vec::new();
     for segment in raw.split('/') {
         let name = percent_encoding::percent_decode_str(segment).decode_utf8()?;
@@ -47,9 +47,9 @@ fn phone_key(location: &str) -> Result<String> {
     Ok(path)
 }
 
-fn phone_address(path: &str) -> String {
+fn device_address(path: &str) -> String {
     let escaped = path.replace('%', "%25").replace('#', "%23").replace(' ', "%20").replace('@', "%40");
-    format!("{PHONE_ROOT}{escaped}")
+    format!("{DEVICE_ROOT}{escaped}")
 }
 
 pub(crate) fn file_url(input: &str) -> Result<PathBuf> {
@@ -166,17 +166,17 @@ impl Hub {
             let path = file_url(location)?;
             return self.folder(path.to_str().context("磁盘路径无法识别")?, settings);
         }
-        if location.starts_with(PHONE_ROOT) {
+        if location.starts_with(DEVICE_ROOT) {
             #[cfg(not(windows))]
-            bail!("请先在系统中打开手机，再选择已挂载的目录");
+            bail!("请先在系统中打开设备，再选择已挂载的目录");
             #[cfg(windows)]
             {
-                let prefix = phone_key(location)?;
-                ensure!(!prefix.is_empty(), "请在“此电脑”中选择手机里的目录");
-                let id = digest(PHONE_ROOT);
+                let prefix = device_key(location)?;
+                ensure!(!prefix.is_empty(), "请在“此电脑”中选择设备里的目录");
+                let (backend, id) = portable::Portable::new(&prefix)?;
                 return Ok(Store {
-                    backend: Arc::new(portable::Portable::new()?),
-                    location: phone_address(&prefix),
+                    backend: Arc::new(backend),
+                    location: device_address(&prefix),
                     identity: PathBuf::from(&id).join(&prefix),
                     id,
                     prefix,
@@ -320,10 +320,10 @@ impl Hub {
             let path = file_url(input)?;
             return self.file(path.to_str().context("磁盘路径无法识别")?, settings);
         }
-        if input.starts_with(PHONE_ROOT) {
-            let path = phone_key(input)?;
-            ensure!(path.contains('/') && !input.ends_with('/'), "请在手机中选择文件");
-            let store = self.folder(&phone_address(parent(&path)), settings)?;
+        if input.starts_with(DEVICE_ROOT) {
+            let path = device_key(input)?;
+            ensure!(path.contains('/') && !input.ends_with('/'), "请在设备中选择文件");
+            let store = self.folder(&device_address(parent(&path)), settings)?;
             return Ok(FileRef { store, key: leaf(&path).to_owned() });
         }
         let (dir, name) = if input.starts_with('@') || input.contains("://") || input.contains("!/") {
@@ -398,8 +398,8 @@ impl Store {
     }
 
     pub fn path(&self, key: &str) -> String {
-        if self.location.starts_with(PHONE_ROOT) {
-            phone_address(&combine(&self.prefix, key))
+        if self.location.starts_with(DEVICE_ROOT) {
+            device_address(&combine(&self.prefix, key))
         } else if self.location.contains("://")
             && let Ok(mut url) = url::Url::parse(&self.location)
         {

@@ -1,7 +1,7 @@
 use crate::{
     config::{Session, app_dir, atomic_file},
     model::Mode,
-    storage::{Hub, PHONE_ROOT, file_url},
+    storage::{DEVICE_ROOT, Hub, file_url},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::Path, time::Duration};
@@ -23,9 +23,9 @@ fn checked_location(path: &str) -> Result<bool> {
     Ok(meta.is_dir())
 }
 
-/// 从命令行打开时，手机和磁盘地址既可能指向目录，也可能指向单个文件。
+/// 从命令行打开时，设备和磁盘地址既可能指向目录，也可能指向单个文件。
 pub fn auto_mode(location: &str) -> Mode {
-    if location.starts_with(PHONE_ROOT) {
+    if location.starts_with(DEVICE_ROOT) {
         if let Ok(file) = Hub::default().file(location, &Default::default())
             && let Ok(Some(stamp)) = file.stat()
             && stamp.file()

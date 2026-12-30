@@ -671,16 +671,10 @@ impl Tab {
             return;
         }
         if value(&self.output, cx).is_empty() {
-            picker(
-                rfd::AsyncFileDialog::new().set_title("选择合并输出目录"),
-                Picker::Folder,
-                w,
-                cx,
-                |s, path, w, cx| {
-                    set_input(&s.output, path.display().to_string(), w, cx);
-                    s.merge_propose(w, cx);
-                },
-            );
+            self.choose_location(Picker::Folder, "", "", w, cx, |s, path, w, cx| {
+                set_input(&s.output, path, w, cx);
+                s.merge_propose(w, cx);
+            });
             return;
         }
         let path = value(&self.output, cx);

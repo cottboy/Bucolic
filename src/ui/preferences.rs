@@ -517,9 +517,9 @@ impl Shell {
                 }),
             ),
         );
-        if f.protocol == Protocol::Smb {
-            form = form.child(text("版本和加密由 Windows 与共享设备协商，连接可能未加密。", 12., p.amber));
-        } else if value(&f.address, cx).to_ascii_lowercase().starts_with("http://") {
+        if matches!(f.protocol, Protocol::WebDav | Protocol::S3)
+            && value(&f.address, cx).to_ascii_lowercase().starts_with("http://")
+        {
             form = form.child(text("当前方式可能明文传输账号和文件，建议使用受保护的连接。", 12., p.amber));
         }
         if !f.message.is_empty() {

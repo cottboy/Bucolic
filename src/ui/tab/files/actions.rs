@@ -337,15 +337,9 @@ impl Tab {
             } else {
                 "未命名.txt"
             };
-            picker(
-                rfd::AsyncFileDialog::new().set_title("另存为").set_file_name(default_name),
-                Picker::Save,
-                w,
-                cx,
-                move |s, dest, w, cx| {
-                    s.prepare_save(dest.display().to_string(), bytes, index, w, cx);
-                },
-            );
+            self.choose_location(Picker::Save, default_name, &path, w, cx, move |s, dest, w, cx| {
+                s.prepare_save(dest, bytes, index, w, cx);
+            });
             return;
         }
         self.prepare_save(path, bytes, index, w, cx);
