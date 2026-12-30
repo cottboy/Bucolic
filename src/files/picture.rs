@@ -29,10 +29,12 @@ pub enum Transform {
 pub struct Pictures {
     pub single: Option<Side>,
     pub images: [Arc<RgbaImage>; 2],
+    // 缓存差异图或叠加图。划分预览直接取两张原图。
     pub result: Arc<RgbaImage>,
     pub changed: u64,
     pub tolerance: u8,
     pub alpha: u8,
+    pub split: f32,
     pub mode: View,
 }
 
@@ -62,6 +64,7 @@ impl Pictures {
             changed: 0,
             tolerance: 0,
             alpha: 50,
+            split: 0.5,
             mode: View::Pair,
         }
     }
@@ -79,6 +82,7 @@ impl Pictures {
             changed: 0,
             tolerance: 0,
             alpha: 50,
+            split: 0.5,
             mode: View::Pair,
         };
         p.process()?;
@@ -134,7 +138,6 @@ impl Pictures {
                             v[i] = ((l[i] as u16 * (100 - alpha) + r[i] as u16 * alpha) / 100) as u8;
                         }
                     }
-                    View::Wipe => v.copy_from_slice(if x * 100 < w * alpha as u32 { &l.0 } else { &r.0 }),
                     _ if changed => v.copy_from_slice(&[248, 90u8.saturating_sub(diff / 4), 104, 255]),
                     _ => {
                         let gray = ((l[0] as u16 * 3 + l[1] as u16 * 6 + l[2] as u16) / 10) as u8;
@@ -161,9 +164,29 @@ impl Pictures {
             self.tolerance
         )
     }
+    // 仅在导出时拼接原图。尺寸不同的部分保留透明，分界线和手柄不写入图片。
+    fn wipe_image(&self) -> RgbaImage {
+        let (width, height) = self.result.dimensions();
+        let x = (self.split.clamp(0., 1.) * width as f32).round() as u32;
+        let mut combined = RgbaImage::new(width, height);
+        for (src, start, end) in [(&self.images[0], 0, x), (&self.images[1], x, width)] {
+            let end = end.min(src.width());
+            if start >= end {
+                continue;
+            }
+            let range = start as usize * 4..end as usize * 4;
+            let rows = src.chunks_exact(src.width() as usize * 4);
+            for (from, to) in rows.zip(combined.chunks_exact_mut(width as usize * 4)) {
+                to[range.clone()].copy_from_slice(&from[range.clone()]);
+            }
+        }
+        combined
+    }
     pub fn png(&self) -> Result<Vec<u8>> {
         let mut dest = Cursor::new(vec![]);
-        self.result.write_to(&mut dest, image::ImageFormat::Png)?;
+        let wipe = (self.mode == View::Wipe).then(|| self.wipe_image());
+        let image = wipe.as_ref().unwrap_or(&self.result);
+        image.write_to(&mut dest, image::ImageFormat::Png)?;
         Ok(dest.into_inner())
     }
 }

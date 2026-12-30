@@ -665,6 +665,30 @@ impl Tab {
 }
 
 impl Tab {
+    pub(super) fn switch_picture_view(&mut self, view: View, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_start(cx) {
+            return;
+        }
+        let Some(Loaded { data: Data::Image(pic), .. }) = &mut self.file.loaded else { return };
+        if pic.mode == view {
+            return;
+        }
+        // 只有进入或离开叠加模式时，才需要在差异图和叠加图之间重新计算。
+        if pic.mode != View::Blend && view != View::Blend {
+            pic.mode = view;
+            cx.notify();
+            return;
+        }
+        self.picture_change(
+            move |pic| {
+                pic.mode = view;
+                pic.process()
+            },
+            w,
+            cx,
+        );
+    }
+
     pub(super) fn picture_change(
         &mut self,
         transform: impl FnOnce(&mut Pictures) -> Result<()> + Send + 'static,
@@ -682,10 +706,12 @@ impl Tab {
                 let images = FileUi::picture_data(&pic);
                 Ok((pic, images))
             },
-            |s, (pic, images), _, cx| {
+            |s, (mut pic, images), _, cx| {
                 s.file.pictures = images;
-                if let Some(l) = &mut s.file.loaded {
-                    l.data = Data::Image(pic);
+                if let Some(Loaded { data: Data::Image(current), .. }) = &mut s.file.loaded {
+                    // 保留旋转、翻转等操作期间新拖动的分界位置。
+                    pic.split = current.split;
+                    *current = pic;
                 }
                 s.info(s.file.summary(), cx);
             },

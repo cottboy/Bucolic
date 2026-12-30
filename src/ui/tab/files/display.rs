@@ -526,28 +526,20 @@ impl Tab {
             .into_iter()
             .enumerate()
             {
-                bar = bar.child(chip(("pic-view", i), title, view == pic.mode, p).on_click(cx.listener(
-                    move |s, _, w, cx| {
-                        s.picture_change(
-                            move |pic| {
-                                pic.mode = view;
-                                pic.process()
-                            },
-                            w,
-                            cx,
-                        )
-                    },
-                )));
+                bar = bar.child(
+                    chip(("pic-view", i), title, view == pic.mode, p)
+                        .on_click(cx.listener(move |s, _, w, cx| s.switch_picture_view(view, w, cx))),
+                );
             }
-            let alpha = matches!(pic.mode, View::Blend | View::Wipe);
+            let mode = pic.mode;
             bar = bar.child(sep(p));
             for (i, sign) in [-1, 1].into_iter().enumerate() {
                 if i == 1 {
                     bar = bar.child(text(
-                        if alpha {
-                            format!("比例 {}%", pic.alpha)
-                        } else {
-                            format!("容差 {}", pic.tolerance)
+                        match mode {
+                            View::Wipe => format!("比例 {:.0}%", pic.split * 100.),
+                            View::Blend => format!("比例 {}%", pic.alpha),
+                            _ => format!("容差 {}", pic.tolerance),
                         },
                         13.,
                         p.muted,
@@ -557,9 +549,13 @@ impl Tab {
                     btn(("tolerance", i), if sign < 0 { "minus" } else { "plus" }, "", Tone::Border, p)
                         .h(px(27.))
                         .on_click(cx.listener(move |s, _, w, cx| {
+                            if mode == View::Wipe {
+                                s.set_split(|split| split + sign as f32 * 0.1, cx);
+                                return;
+                            }
                             s.picture_change(
                                 move |pic| {
-                                    if alpha {
+                                    if mode == View::Blend {
                                         pic.alpha = (pic.alpha as i32 + sign * 10).clamp(0, 100) as u8;
                                     } else {
                                         pic.tolerance = (pic.tolerance as i32 + sign * 5).clamp(0, 255) as u8;
