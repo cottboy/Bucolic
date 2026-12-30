@@ -11,10 +11,10 @@ pub(in crate::ui::tab) struct FindForm {
 
 impl Tab {
     pub(in crate::ui::tab) fn find_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        self.dismiss(w, cx);
+        if !self.can_start(cx) {
             return;
         }
-        self.dismiss(w, cx);
         if self.stale(cx) || self.folders.cmp.is_none() {
             self.fail("请先比较两个文件夹", cx);
             return;
@@ -55,7 +55,8 @@ impl Tab {
             return;
         }
         self.dismiss(w, cx);
-        self.run(
+        self.run_task(
+            Work::Read,
             "正在查找文件内容",
             w,
             cx,
@@ -288,6 +289,9 @@ impl Tab {
     }
 
     pub(super) fn show_moved(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start(cx) {
+            return;
+        }
         let Some(cmp) = &self.folders.cmp else {
             return;
         };

@@ -152,6 +152,7 @@ impl Tab {
     }
 
     fn hex_changed(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.keep_edit(cx);
         let f = &mut self.file;
         f.dirty[0] = f.hex().dirty(Side::Left);
         f.dirty[1] = f.hex().dirty(Side::Right);
@@ -169,9 +170,6 @@ impl Tab {
     }
 
     pub(super) fn hex_history(&mut self, redo: bool, cx: &mut Context<Self>) {
-        if self.working() {
-            return;
-        }
         if !redo && self.file.binary.cursor.high.take().is_some() {
             self.info("已取消未输完的字节", cx);
             return;
@@ -187,7 +185,7 @@ impl Tab {
     }
 
     pub(super) fn hex_copy_side(&mut self, from: Side, cx: &mut Context<Self>) {
-        if self.working() || self.single.is_some() {
+        if self.single.is_some() {
             return;
         }
         let dest = from.other();
@@ -244,10 +242,7 @@ impl Tab {
     }
 
     fn hex_editable(&self) -> bool {
-        !self.working()
-            && self.confirm.is_none()
-            && self.modal.is_none()
-            && matches!(self.file.data(), Some(Data::Hex(_)))
+        self.confirm.is_none() && self.modal.is_none() && matches!(self.file.data(), Some(Data::Hex(_)))
     }
 
     fn hex_input(&mut self, text: &str, cx: &mut Context<Self>) -> Result<()> {
@@ -270,6 +265,7 @@ impl Tab {
             if let Some(high) = self.file.binary.cursor.high.take() {
                 self.hex_write(&[(high << 4) | digit], false, cx)
             } else {
+                self.keep_edit(cx);
                 self.file.binary.cursor.high = Some(digit);
                 self.info("再输入一位完成这个字节，Esc 取消", cx);
                 Ok(())

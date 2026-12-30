@@ -138,6 +138,7 @@ impl FolderUi {
             reverse: self.reverse,
             collapsed: self.collapsed.clone(),
             before_search: self.before_search.clone(),
+            ignored: self.ignored.clone(),
             query: self.query.clone(),
             ..Default::default()
         }
@@ -153,19 +154,24 @@ impl FolderUi {
             .collect();
     }
 
+    fn same_roots(&self, cmp: &Comparison) -> bool {
+        self.cmp.as_ref().is_some_and(|old| {
+            old.stores.iter().zip(&cmp.stores).all(|(a, b)| a.location == b.location)
+                && old.options.match_case == cmp.options.match_case
+                && old.options.recursive == cmp.options.recursive
+        })
+    }
+
     pub fn set(&mut self, cmp: Comparison, merge: Option<FolderMerge>, query: &str) {
         // 同一组位置刷新时保留手动展开的目录。首次打开或更换位置时从顶层开始。
-        let reset = self.cmp.as_ref().is_none_or(|old| {
-            old.stores.iter().zip(&cmp.stores).any(|(a, b)| a.location != b.location)
-                || old.options.match_case != cmp.options.match_case
-                || old.options.recursive != cmp.options.recursive
-        });
+        let reset = !self.same_roots(&cmp);
         self.cmp = Some(Arc::new(cmp));
         if reset {
             self.filter = Filter::All;
             self.sort = Sort::Tree;
             self.reverse = false;
             self.before_search = None;
+            self.ignored.clear();
             self.collapse_all();
         }
         self.merge = merge;
@@ -384,16 +390,72 @@ impl FolderUi {
 }
 
 impl Tab {
-    pub(super) fn install_folders(&mut self, folders: FolderUi, cx: &mut Context<Self>) {
+    pub(super) fn install_folders(
+        &mut self,
+        mut folders: FolderUi,
+        work: Work,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        complete: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let old = &self.folders;
+        let same = folders.cmp.as_ref().is_some_and(|cmp| old.same_roots(cmp));
+        let query = if same { old.query.clone() } else { value(&self.search, cx).trim().to_lowercase() };
+        // 读写期间仍能筛选、排序和展开目录。只重新整理已有数据，不再访问设备。
+        if folders.query != query
+            || same
+                && (folders.filter != old.filter
+                    || folders.sort != old.sort
+                    || folders.reverse != old.reverse
+                    || folders.collapsed != old.collapsed
+                    || folders.before_search != old.before_search
+                    || folders.ignored != old.ignored)
+        {
+            if same {
+                folders = FolderUi { cmp: folders.cmp, merge: folders.merge, ..old.for_reload() };
+            }
+            self.run_task(
+                work,
+                "正在应用最新筛选和排序",
+                w,
+                cx,
+                move |_, _, _| {
+                    folders.rebuild(&query);
+                    Ok(folders)
+                },
+                move |s, folders, w, cx| s.install_folders(folders, work, w, cx, complete),
+            );
+            return;
+        }
+        if same {
+            folders.changed_in_tabs = std::mem::take(&mut self.folders.changed_in_tabs);
+            if let (Some(before), Some(after)) = (&self.folders.cmp, &folders.cmp)
+                && !self.folders.selected.is_empty()
+            {
+                // 删除或新增会改变行号，只按仍然可见的路径恢复选中项。
+                let selected: HashSet<_> =
+                    self.folders.selected.iter().map(|&i| &before.rows[i].path).collect();
+                for (pos, &i) in folders.visible.iter().enumerate() {
+                    if selected.contains(&after.rows[i].path) {
+                        folders.selected.insert(i);
+                        folders.cursor = Some(pos);
+                    }
+                }
+                folders.anchor = folders.cursor;
+            }
+        } else {
+            self.scroll = UniformListScrollHandle::new();
+        }
         let old = std::mem::replace(&mut self.folders, folders);
         // 释放旧的大目录也要逐个回收文件名，不能挤占界面刷新时间。
         if old.cmp.is_some() {
             cx.background_spawn(async move { drop(old) }).detach();
         }
+        complete(self, cx);
     }
 
     fn verify_selected(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        if !self.can_start(cx) {
             return;
         }
         if self.stale(cx) {
@@ -458,10 +520,10 @@ impl Tab {
     }
 
     fn propose(&mut self, strategy: Strategy, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        self.dismiss(w, cx);
+        if !self.can_start(cx) {
             return;
         }
-        self.dismiss(w, cx);
         if self.single.is_some() || self.issues.iter().any(Option::is_some) {
             self.fail("同步前请先打开两侧的文件夹", cx);
             return;
@@ -518,7 +580,6 @@ impl Tab {
         };
         let Some(cmp) = self.folders.cmp.clone() else { return };
         let mut folders = self.folders.for_reload();
-        folders.ignored = self.folders.ignored.clone();
         let query = value(&self.search, cx);
         self.run_task(
             Work::Save,
@@ -552,17 +613,19 @@ impl Tab {
                 folders.rebuild(&query);
                 Ok((folders, Receipt { summary, lines, retry }, failed))
             },
-            |s, (mut folders, receipt, failed), _, cx| {
-                folders.changed_in_tabs = std::mem::take(&mut s.folders.changed_in_tabs);
-                s.install_folders(folders, cx);
-                let receipt = Arc::new(receipt);
-                s.folders.receipt = Some(receipt.clone());
-                if failed {
-                    s.fail(receipt.summary.clone(), cx);
-                    s.show(Dialog::Receipt(receipt), cx);
-                } else {
-                    s.info(receipt.summary.clone(), cx);
-                }
+            |s, (folders, receipt, failed), w, cx| {
+                s.install_folders(folders, Work::Save, w, cx, move |s, cx| {
+                    let receipt = Arc::new(receipt);
+                    s.folders.receipt = Some(receipt.clone());
+                    if failed {
+                        s.fail(receipt.summary.clone(), cx);
+                        if s.modal.is_none() {
+                            s.show(Dialog::Receipt(receipt), cx);
+                        }
+                    } else {
+                        s.info(receipt.summary.clone(), cx);
+                    }
+                });
             },
         );
     }
@@ -644,7 +707,7 @@ impl Tab {
     }
 
     fn choose_merge(&mut self, choice: Decision, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        if !self.can_start(cx) {
             return;
         }
         let selected = self.folders.selected_items(true);
@@ -683,7 +746,7 @@ impl Tab {
     }
 
     fn merge_propose(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        if !self.can_start(cx) {
             return;
         }
         if self.stale(cx) {
@@ -867,9 +930,6 @@ impl Tab {
     }
 
     pub(super) fn folder_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
-            return;
-        }
         let f = &mut self.folders;
         let n = f.visible.len();
         if n == 0 {
@@ -1790,6 +1850,9 @@ impl Tab {
 
     fn export(&mut self, kind: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(w, cx);
+        if !self.can_start(cx) {
+            return;
+        }
         let Some(cmp) = self.folders.cmp.clone() else { return };
         let side = self.side;
         let (label, name, ext) = match kind {
@@ -1826,7 +1889,8 @@ impl Tab {
     fn find_duplicates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(cmp) = self.folders.cmp.clone() else { return };
         self.dismiss(w, cx);
-        self.run(
+        self.run_task(
+            Work::Read,
             "正在查找重复文件",
             w,
             cx,
@@ -1851,11 +1915,14 @@ impl Tab {
     }
 
     fn rename_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(w, cx);
+        if !self.can_start(cx) {
+            return;
+        }
         if self.mode == Mode::FolderMerge {
             self.fail("合并时保留两份原稿，请在文件夹比较里改名", cx);
             return;
         }
-        self.dismiss(w, cx);
         if self.folders.selected.len() != 1 {
             self.fail("请只选择一个项目", cx);
             return;

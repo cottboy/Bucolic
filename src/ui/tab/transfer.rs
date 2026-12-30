@@ -5,6 +5,9 @@ impl Tab {
     // 整份复制始终使用原文件，图片、表格和提取的文字都不经过编辑器重新编码。
     pub(super) fn preview_file_copy(&mut self, side: Side, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(w, cx);
+        if !self.can_start(cx) {
+            return;
+        }
         if self.dirty(cx) {
             self.fail("有未保存的修改，请先保存再复制整份文件", cx);
             return;
@@ -40,7 +43,7 @@ impl Tab {
 
     pub(super) fn prepare_transfer(&mut self, session: Session, w: &mut Window, cx: &mut Context<Self>) {
         self.run_task(
-            Work::Read,
+            Work::Load,
             "只检查来源和目标文件",
             w,
             cx,
@@ -177,7 +180,7 @@ impl Tab {
                     p.muted,
                 )))
                 .child(text("目标文件名", 13., p.muted))
-                .child(div().w(px(235.)).child(compact_input(&self.output, p).cleanable(true)))
+                .child(div().w(px(235.)).child(self.location_input(&self.output, p)))
                 .child(
                     btn("check-transfer", "send", "传输预览", Tone::Primary, p)
                         .on_click(cx.listener(|s, _, w, cx| s.load(false, w, cx))),

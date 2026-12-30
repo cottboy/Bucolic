@@ -56,13 +56,17 @@ impl Form {
 
 impl Tab {
     pub(super) fn edit_rules(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
-            return;
-        }
         let f = Form::new(self.options.clone(), w, cx);
         self.show(Dialog::Rules(Box::new(f)), cx);
     }
     fn save_rules(&mut self, default: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.location_locked() {
+            if let Some(Dialog::Rules(f)) = &mut self.modal {
+                f.warning = "请等当前任务完成后再应用规则".into();
+                cx.notify();
+            }
+            return;
+        }
         let Some(Dialog::Rules(f)) = &mut self.modal else { return };
         let opts = match f.finish(cx) {
             Ok(o) => o,
@@ -82,9 +86,14 @@ impl Tab {
             }
         }
         let pretty_changed = self.options.text.pretty != opts.text.pretty;
+        let opening = self.busy.as_ref().is_some_and(|active| active.work == Work::Load);
+        self.discard_read(cx);
         self.options = opts;
         self.dismiss(w, cx);
-        if self.mode.folder() || pretty_changed && self.session(cx).paths.iter().all(|v| !v.is_empty()) {
+        if opening
+            || self.mode.folder()
+            || pretty_changed && self.session(cx).paths.iter().all(|v| !v.is_empty())
+        {
             self.load_if_ready(w, cx);
         } else if self.file.loaded.is_some() {
             self.recompare_text(w, cx);

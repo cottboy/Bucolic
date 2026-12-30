@@ -6,6 +6,10 @@ use gpui::component::input::Rope;
 
 impl Tab {
     pub(in crate::ui::tab) fn paste_text(&mut self, side: Side, w: &mut Window, cx: &mut Context<Self>) {
+        self.keep_edit(cx);
+        if !self.can_start(cx) {
+            return;
+        }
         let Some(content) = cx.read_from_clipboard().and_then(|v| v.text()) else {
             self.fail("剪贴板中没有文字", cx);
             return;
@@ -39,7 +43,7 @@ impl Tab {
         }
         self.side = side;
         self.file.set_editor(side.index(), content, w, cx);
-        self.file.dirty[side.index()] = true;
+        self.mark_modified(side.index(), cx);
         self.recompare_text(w, cx);
     }
 
@@ -70,6 +74,7 @@ impl Tab {
             Some(Data::Table(t)) => {
                 let col = self.file.col;
                 let f = field(t.cell(side, idx, col).unwrap_or(""), "输入单元格内容", w, cx);
+                self.keep_edit(cx);
                 f.update(cx, |f, cx| f.focus(w, cx));
                 self.show(Dialog::EditData(EditData::Cell(side, idx, col, f)), cx);
             }
@@ -97,6 +102,7 @@ impl Tab {
     }
 
     pub(super) fn merge_choice(&mut self, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
+        self.keep_edit(cx);
         let current = self.file.editor_text(2, cx);
         let hunk = self.file.hunk();
         if self.file.pair().is_some_and(|t| t.base.is_some()) {
@@ -104,7 +110,7 @@ impl Tab {
                 Ok(next) => {
                     self.file.conflicts = next.lines().filter(|s| s.starts_with("<<<<<<< ")).count();
                     self.file.editors[2].update(cx, |e, cx| e.replace_all(next, w, cx));
-                    self.file.dirty[2] = true;
+                    self.mark_modified(2, cx);
                     self.info(format!("还剩 {} 处冲突", self.file.conflicts), cx);
                 }
                 Err(e) => self.fail(e.to_string(), cx),
@@ -134,7 +140,7 @@ impl Tab {
         let pair = self.file.pair().unwrap();
         let merged = pair.diff.combine(&pair.docs, &self.file.choices);
         self.file.editors[2].update(cx, |e, cx| e.replace_all(merged, w, cx));
-        self.file.dirty[2] = true;
+        self.mark_modified(2, cx);
         self.info(format!("已更新第 {} 处差异的合并结果", i + 1), cx);
     }
 
@@ -159,6 +165,10 @@ impl Tab {
             return;
         };
         let dest = from.other();
+        self.keep_edit(cx);
+        if !self.file.editing && self.file.pair().is_some() && !self.can_start(cx) {
+            return;
+        }
         let Some(loaded) = &mut self.file.loaded else { return };
         match &mut loaded.data {
             Data::Text(t) => {
@@ -170,7 +180,7 @@ impl Tab {
                     Ok(doc) => {
                         self.file.editors[dest.index()]
                             .update(cx, |e, cx| e.replace_all(doc.text.to_string(), w, cx));
-                        self.file.dirty[dest.index()] = true;
+                        self.mark_modified(dest.index(), cx);
                         self.side = dest;
                         if !self.file.editing {
                             self.recompare_text(w, cx);
@@ -188,7 +198,7 @@ impl Tab {
             }
             _ => return,
         }
-        self.file.dirty[dest.index()] = true;
+        self.mark_modified(dest.index(), cx);
         self.side = dest;
         self.file.reset_rows();
         self.file.cursor = Some(i);
@@ -211,7 +221,7 @@ impl Tab {
         match result {
             Ok(side) => {
                 self.side = side;
-                self.file.dirty[side.index()] = true;
+                self.mark_modified(side.index(), cx);
                 let previous = self.file.cursor;
                 self.file.reset_rows();
                 self.file.cursor = previous.filter(|row| self.file.rows.binary_search(row).is_ok());
@@ -242,7 +252,7 @@ impl Tab {
             self.fail(e.to_string(), cx);
             return;
         }
-        self.file.dirty[from.other().index()] = true;
+        self.mark_modified(from.other().index(), cx);
         self.side = from.other();
         self.file.reset_rows();
         if self.file.rows.binary_search(&row).is_ok() {
@@ -260,7 +270,7 @@ impl Tab {
     }
 
     pub(in crate::ui::tab) fn save_current(&mut self, save_as: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        if !self.can_start(cx) {
             return;
         }
         let Some(loaded) = &self.file.loaded else { return };
@@ -327,23 +337,24 @@ impl Tab {
             }
         };
         let base = self.loaded.as_ref().map(|v| v.base.clone()).unwrap_or_default();
+        let revision = self.file.revision(index);
         self.run_task(
-            Work::Read,
+            Work::Prepare,
             "正在准备保存内容",
             w,
             cx,
             move |hub, settings, job| request.prepare(&hub, &settings, &path, &base, &job),
-            |s, data, w, cx| {
+            move |s, data, w, cx| {
                 if data.old.is_some() {
-                    s.show(Dialog::SaveAs(Box::new(data)), cx);
+                    s.show(Dialog::SaveAs(Box::new(data), revision), cx);
                 } else {
-                    s.commit_save(data, w, cx);
+                    s.commit_save(data, revision, w, cx);
                 }
             },
         );
     }
 
-    fn commit_save(&mut self, data: SaveAs, w: &mut Window, cx: &mut Context<Self>) {
+    fn commit_save(&mut self, data: SaveAs, revision: u64, w: &mut Window, cx: &mut Context<Self>) {
         let index = data.index;
         let file = data.target.clone();
         self.run_task(
@@ -354,25 +365,36 @@ impl Tab {
             move |_, cfg, job| data.commit(&cfg, &job),
             move |s, (stamp, document), w, cx| {
                 let path = file.path();
+                // 保存的是按下保存时的内容。等待期间的新修改仍然属于下一次保存。
+                let changed = s.file.revision(index) != revision;
                 cx.emit(TabEvent::Written(Arc::new(file.clone())));
                 if index == 2 {
                     set_input(&s.output, &path, w, cx);
+                    if let Some(session) = &mut s.loaded {
+                        session.output.clone_from(&path);
+                    }
                 } else if s.mode != Mode::Image
                     && let Some(loaded) = &mut s.file.loaded
                 {
                     loaded.sources[index] = Source { file: Some(file), stamp: Some(stamp), converted: false };
                     set_input(&s.paths[index], &path, w, cx);
-                    if let Data::Hex(h) = &mut loaded.data {
-                        h.mark_saved(Side::BOTH[index]);
+                    if let Some(session) = &mut s.loaded {
+                        session.paths[index].clone_from(&path);
                     }
-                    if let Data::Text(t) = &mut loaded.data
+                    if let Data::Hex(h) = &mut loaded.data {
+                        h.mark_saved(Side::BOTH[index], revision);
+                    }
+                    if !changed
+                        && let Data::Text(t) = &mut loaded.data
                         && let Some(doc) = document
                     {
                         t.docs[index] = doc;
                     }
                 }
-                s.file.dirty[index] = false;
-                let notice = if s.mode == Mode::Table && extension(&path) == "xlsx" {
+                s.file.dirty[index] = changed;
+                let notice = if changed {
+                    "已保存上次内容，后续修改尚未保存"
+                } else if s.mode == Mode::Table && extension(&path) == "xlsx" {
                     "已保存所有工作表的文本数据，不含原格式和公式"
                 } else {
                     "已保存"
@@ -386,6 +408,7 @@ impl Tab {
     pub(in crate::ui::tab) fn save_dialog(
         &self,
         s: &SaveAs,
+        revision: u64,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -393,6 +416,9 @@ impl Tab {
         let body = v()
             .gap(px(11.))
             .child(text(s.target.path(), 14., p.text))
+            .when(self.file.revision(s.index) != revision, |b| {
+                b.child(text("本次只保存点击保存时的内容，之后的修改需要再保存一次。", 13., p.amber))
+            })
             .child(text(
                 format!(
                     "现有文件 {}，保存后 {}",
@@ -419,8 +445,8 @@ impl Tab {
             h().gap(px(9.)).child(self.cancel("取消", p, cx)).child(
                 btn("overwrite", "save", "确认保存", Tone::Primary, p).on_click(cx.listener(
                     |s, _, w, cx| {
-                        if let Some(Dialog::SaveAs(data)) = s.modal.take() {
-                            s.commit_save(*data, w, cx);
+                        if let Some(Dialog::SaveAs(data, revision)) = s.modal.take() {
+                            s.commit_save(*data, revision, w, cx);
                         }
                     },
                 )),
@@ -430,6 +456,9 @@ impl Tab {
 
     pub(super) fn export_report(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(w, cx);
+        if !self.can_start(cx) {
+            return;
+        }
         if self.file.live.pending {
             self.info("请稍候，正在核对刚刚的修改", cx);
             return;
@@ -459,6 +488,13 @@ impl Tab {
     }
 
     pub(in crate::ui::tab) fn prepare_replace(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.file.pair().is_none() {
+            return;
+        }
+        self.keep_edit(cx);
+        if self.mode == Mode::Text && !self.file.editing && !self.can_start(cx) {
+            return;
+        }
         let finder = field(&value(&self.search, cx), "查找内容", w, cx);
         let replacement = field("", "替换为", w, cx);
         finder.update(cx, |f, cx| f.focus(w, cx));
@@ -466,6 +502,7 @@ impl Tab {
     }
 
     pub(super) fn table_options(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.keep_edit(cx);
         let Some(Data::Table(t)) = self.file.data() else { return };
         let opts = t.opts;
         let key =
@@ -518,7 +555,7 @@ impl Tab {
                 self.dismiss(w, cx);
                 if n > 0 {
                     self.file.editors[index].update(cx, |e, cx| e.replace_all(new, w, cx));
-                    self.file.dirty[index] = true;
+                    self.mark_modified(index, cx);
                     if self.mode == Mode::Text && !self.file.editing {
                         self.recompare_text(w, cx);
                     }
@@ -529,7 +566,7 @@ impl Tab {
             _ => return Ok(()),
         }
         if let Some(side) = modified {
-            self.file.dirty[side.index()] = true;
+            self.mark_modified(side.index(), cx);
             cx.emit(TabEvent::Refresh);
         }
         self.file.reset_rows();
@@ -671,6 +708,9 @@ impl Tab {
 
     fn export_patch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(w, cx);
+        if !self.can_start(cx) {
+            return;
+        }
         let Some(pair) = self.file.pair() else { return };
         let a = pair.docs[0].text.clone();
         let b = pair.docs[1].text.clone();
@@ -785,7 +825,7 @@ impl Tab {
                 let idx = if self.mode == Mode::Edit { 0 } else { self.side.index() };
                 if let Some(Loaded { data: Data::Text(t), .. }) = &mut self.file.loaded {
                     t.docs[idx].codec = Codec::default();
-                    self.file.dirty[idx] = true;
+                    self.mark_modified(idx, cx);
                     self.info("已选择 UTF-8，保存时生效", cx);
                 }
             }
@@ -793,7 +833,7 @@ impl Tab {
                 if let Some(Loaded { data: Data::Text(t), .. }) = &mut self.file.loaded {
                     let idx = self.side.index();
                     t.docs[idx].eol = if t.docs[idx].eol == "\n" { "\r\n" } else { "\n" };
-                    self.file.dirty[idx] = true;
+                    self.mark_modified(idx, cx);
                     self.info("已切换换行格式，保存时生效", cx);
                 }
             }

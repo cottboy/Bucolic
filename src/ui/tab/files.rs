@@ -62,6 +62,7 @@ pub(super) struct FileUi {
     binary: binary::BinaryUi,
     editors: [Entity<EditorState>; 3],
     dirty: [bool; 3],
+    revisions: [u64; 3],
     pub(super) editing: bool,
     pub(super) live: live::Live,
     only_diff: bool,
@@ -87,7 +88,7 @@ impl FileUi {
                 cx.new(|cx| EditorState::new(w, cx).line_number(true).soft_wrap(false).searchable(true));
             cx.subscribe_in(&editor, w, move |s, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
-                    s.file.dirty[i] = true;
+                    s.mark_modified(i, cx);
                     s.live_changed(i, cx);
                     cx.emit(TabEvent::Refresh);
                     cx.notify();
@@ -120,6 +121,7 @@ impl FileUi {
             live: live::Live::new(),
             editors,
             dirty: [false; 3],
+            revisions: [0; 3],
             editing: false,
             only_diff: false,
             rows: vec![],
@@ -138,6 +140,12 @@ impl FileUi {
     }
     pub fn dirty(&self, _: &App) -> bool {
         self.dirty.iter().any(|v| *v) || self.binary.cursor.pending()
+    }
+    fn revision(&self, index: usize) -> u64 {
+        match self.data() {
+            Some(Data::Hex(h)) => h.revision(Side::BOTH[index]),
+            _ => self.revisions[index],
+        }
     }
     fn data(&self) -> Option<&Data> {
         self.loaded.as_ref().map(|l| &l.data)
@@ -246,6 +254,12 @@ impl FileUi {
 }
 
 impl Tab {
+    fn mark_modified(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.keep_edit(cx);
+        self.file.revisions[index] += 1;
+        self.file.dirty[index] = true;
+    }
+
     pub(super) fn install(&mut self, loaded: Loaded, w: &mut Window, cx: &mut Context<Self>) {
         self.install_prepared(Prepared::new(loaded, self.single.is_none(), None), w, cx);
     }
@@ -348,6 +362,9 @@ impl Tab {
     }
 
     pub(super) fn recompare_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_start(cx) {
+            return;
+        }
         let Some(pair) = self.file.pair() else {
             return;
         };
@@ -362,7 +379,8 @@ impl Tab {
         let base = pair.base.clone();
         let rules = self.options.text.clone();
         self.file.live.invalidate();
-        self.run(
+        self.run_task(
+            Work::Compare,
             "正在重新比较",
             w,
             cx,
@@ -654,7 +672,11 @@ impl Tab {
                             Editor::new(&self.file.editors[side.index()])
                                 .h(relative(1.))
                                 .bordered(false)
-                                .readonly(self.working() || self.modal.is_some() || self.confirm.is_some()),
+                                .readonly(
+                                    self.modal.is_some()
+                                        || self.confirm.is_some()
+                                        || self.busy.as_ref().is_some_and(|a| a.work == Work::Compare),
+                                ),
                         ),
                 );
             }

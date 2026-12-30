@@ -50,7 +50,7 @@ impl Browser {
 
 impl Tab {
     pub(super) fn remote(&mut self, slot: Slot, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        if !self.change_location(cx) {
             return;
         }
         let address = match slot {
@@ -73,7 +73,7 @@ impl Tab {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.working() {
+        if !self.change_location(cx) {
             return;
         }
         let decoded;
@@ -114,11 +114,15 @@ impl Tab {
         })
         .detach();
         cx.subscribe_in(&address, w, |s, _, ev: &InputEvent, w, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. })
-                && let Some(Dialog::Browser(b)) = &s.modal
-            {
-                let dir = value(&b.address, cx).trim().replace('\\', "/");
-                s.fetch_dir(dir.trim_matches('/').to_string(), false, w, cx);
+            if let Some(Dialog::Browser(b)) = &s.modal {
+                match ev {
+                    InputEvent::Change => s.discard_read(cx),
+                    InputEvent::PressEnter { .. } => {
+                        let dir = value(&b.address, cx).trim().replace('\\', "/");
+                        s.fetch_dir(dir.trim_matches('/').to_string(), false, w, cx);
+                    }
+                    _ => {}
+                }
             }
         })
         .detach();
@@ -150,11 +154,15 @@ impl Tab {
     }
 
     fn fetch_dir(&mut self, dir: String, refresh: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        if !self.change_location(cx) {
             return;
         }
-        let Some(Dialog::Browser(b)) = &self.modal else { return };
+        let Some(Dialog::Browser(b)) = &mut self.modal else { return };
         let id = b.address.entity_id();
+        if dir != b.dir && !value(&b.filter, cx).is_empty() {
+            set_input(&b.filter, "", w, cx);
+            b.rebuild(cx);
+        }
         let root = b.root.clone();
         self.run_task(
             Work::Read,
@@ -214,7 +222,6 @@ impl Tab {
                     b.new_dir = false;
                     b.virtual_dirs = virtual_dirs;
                     set_input(&b.address, &b.dir, w, cx);
-                    set_input(&b.filter, "", w, cx);
                     b.rebuild(cx);
                     s.preview_motion.stop();
                     s.preview_scroll = UniformListScrollHandle::new();
@@ -227,7 +234,7 @@ impl Tab {
     }
 
     fn browse_click(&mut self, i: usize, open: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        if !self.change_location(cx) {
             return;
         }
         let Some(Dialog::Browser(b)) = &mut self.modal else { return };
@@ -260,7 +267,7 @@ impl Tab {
     }
 
     fn use_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.working() {
+        if !self.change_location(cx) {
             return;
         }
         let Some(Dialog::Browser(b)) = &self.modal else { return };
@@ -354,7 +361,7 @@ impl Tab {
             .gap(px(7.))
             .child(btn("switch-remote", "cloud-cog", "更换连接", Tone::Border, p).on_click(cx.listener(
                 |s, _, w, cx| {
-                    if s.working() {
+                    if !s.change_location(cx) {
                         return;
                     }
                     if let Some(Dialog::Browser(b)) = &s.modal {
@@ -496,12 +503,13 @@ impl Tab {
             .w_full()
             .gap(px(9.))
             .child(cut(note, 12., p.muted).flex_1())
-            .child(if self.busy.as_ref().is_some_and(|a| a.work == Work::Read) {
-                btn("stop-list", "square", "停止", Tone::Danger, p)
-                    .on_click(cx.listener(|s, _, _, cx| s.stop(cx)))
-            } else {
-                self.cancel("取消", p, cx)
+            .when(self.busy.as_ref().is_some_and(|a| a.work == Work::Read), |b| {
+                b.child(
+                    btn("stop-list", "square", "停止", Tone::Danger, p)
+                        .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
+                )
             })
+            .child(self.cancel("取消", p, cx))
             .child(
                 btn("browse-choose", "check", action, Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.use_selection(w, cx))),

@@ -62,8 +62,11 @@ impl HexPair {
     pub fn dirty(&self, side: Side) -> bool {
         self.revisions[side.index()] != self.saved[side.index()]
     }
-    pub fn mark_saved(&mut self, side: Side) {
-        self.saved[side.index()] = self.revisions[side.index()];
+    pub fn revision(&self, side: Side) -> u64 {
+        self.revisions[side.index()]
+    }
+    pub fn mark_saved(&mut self, side: Side, revision: u64) {
+        self.saved[side.index()] = revision;
     }
 
     // 等长覆盖只需核对受影响的行，插入和删除则从变化处向后检查。

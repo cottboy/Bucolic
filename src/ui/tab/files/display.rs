@@ -464,6 +464,7 @@ impl Tab {
             bar.child(flex()).child(btn("reset-output", "rotate-ccw", "重置结果", Tone::Ghost, p).on_click(
                 cx.listener(|s, _, w, cx| {
                     if let Some(original) = s.file.original_merge.clone() {
+                        s.keep_edit(cx);
                         s.confirm(
                             "重置合并结果",
                             "将还原最初的合并结果，当前修改会丢失。确认继续吗？",
@@ -474,7 +475,7 @@ impl Tab {
                                 s.file.conflicts =
                                     original.lines().filter(|l| l.starts_with("<<<<<<< ")).count();
                                 s.file.set_editor(2, original, w, cx);
-                                s.file.dirty[2] = true;
+                                s.mark_modified(2, cx);
                                 s.file.choices.fill(Choice::Left);
                                 cx.notify();
                                 cx.emit(TabEvent::Refresh);
@@ -500,7 +501,7 @@ impl Tab {
                     Editor::new(&self.file.editors[2])
                         .h(relative(1.))
                         .bordered(false)
-                        .readonly(self.working() || self.modal.is_some() || self.confirm.is_some()),
+                        .readonly(self.modal.is_some() || self.confirm.is_some()),
                 ),
             )
     }
