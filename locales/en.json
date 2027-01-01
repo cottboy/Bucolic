@@ -736,7 +736,7 @@
     "autoscroll": "Auto-scroll with the middle button",
     "autoscroll_body": "Click the middle mouse button in a list or in the text. A dot marks the start point and an arrow follows the mouse. The farther you move up or down, the faster it scrolls; a double arrow appears at high speed. Move back to the dot's height to pause. Click again or press Esc to exit.",
     "colors": "File name colors",
-    "colors_body": "Purple means the item exists on one side only, gray means it is the same by the current rules, and orange means it differs. Red means a conflict or a read failure. The middle column states the result.",
+    "colors_body": "Purple means the item exists on one side only, gray means it is the same by the current rules, yellow means it differs, and red means a conflict or a read failure. The result is shown by the colors of the names and icons on both sides; there is no separate middle column. For a file that differs, the modified time on the newer side is also yellow. For folders, look at the icon: its colors show which kinds of differences are inside, and the name keeps its normal color when there is more than one kind. An item that could not be read shows the reason in red on the failing side. To see the exact status, select the items and click \"Details of selected\" under \"More\". A middle column appears only when merging, and it states the merge method for each item.",
     "copy_other_side": "Copy to the other side",
     "copy_other_side_body": "In the folder list, right-click an item and choose \"Copy to left\" or \"Copy to right\". When comparing two files, click \"…\" in the toolbar to copy the whole file. Check the source and target before confirming an overwrite.",
     "filter_find": "Filter and find",
