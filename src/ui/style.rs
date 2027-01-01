@@ -7,7 +7,7 @@ use gpui::{
     prelude::*,
     *,
 };
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -297,6 +297,77 @@ pub fn chip(
     p: Palette,
 ) -> Stateful<Div> {
     btn(id, "", label, if enabled { Tone::On } else { Tone::Ghost }, p).h(px(24.)).px(px(7.))
+}
+
+/// 展开的下拉列表在窗口里的位置，用来判断鼠标是不是点在列表里面。
+pub type MenuBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// 下拉框。收起时只显示当前选中的那一项，展开后把选项浮在正下方，盖住下面的内容。
+/// outside 记下列表的位置，调用方据此判断“点到了外面”。
+pub fn dropdown(
+    id: impl Into<ElementId>,
+    current: impl Into<SharedString>,
+    open: bool,
+    width: f32,
+    p: Palette,
+    outside: MenuBounds,
+    items: Vec<Stateful<Div>>,
+) -> Stateful<Div> {
+    v().id(id)
+        .w(px(width))
+        .child(
+            h().h(px(26.))
+                .px(px(8.))
+                .gap(px(6.))
+                .flex_shrink_0()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if open { p.accent } else { p.line })
+                .bg(p.panel)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .child(cut(current, 13., p.text).flex_1())
+                .child(icon("chevron-down", 14., p.muted)),
+        )
+        .when(open, |d| {
+            d.child(deferred(
+                anchored().snap_to_window_with_margin(px(8.)).offset(point(px(0.), px(30.))).child(
+                    v().w(px(width))
+                        .py(px(4.))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .rounded(px(6.))
+                        .shadow_md()
+                        // 铺满整个列表的一块空白，只为记下列表在窗口里的位置。
+                        .child(
+                            canvas(move |bounds, _, _| outside.set(Some(bounds)), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        )
+                        .children(items),
+                ),
+            ))
+        })
+}
+
+/// 下拉框展开后的一行选项，selected 表示当前选中的是它。
+pub fn choice(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    h().id(id)
+        .h(px(26.))
+        .px(px(8.))
+        .gap(px(6.))
+        .mx(px(4.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.hover))
+        .child(cut(label, 13., if selected { p.accent } else { p.text }).flex_1())
+        .when(selected, |b| b.child(icon("check", 14., p.accent)))
 }
 
 pub fn check(

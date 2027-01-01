@@ -325,6 +325,7 @@ impl Shell {
         self.active = None;
         self.message = None;
         self.prefs.remote = None;
+        self.prefs.language_open = false;
         self.editing_favorite = None;
         self.focus.focus(window, cx);
         if page == Page::Backups {
@@ -588,7 +589,10 @@ impl Shell {
             (true, ",") => self.page(Page::Settings, w, cx),
             (false, "f1") => self.page(Page::Help, w, cx),
             (false, "escape") if self.active.is_none() => {
-                if self.prefs.remote.take().is_none() {
+                if self.prefs.language_open {
+                    // 先收起展开的语言下拉框，不离开当前页。
+                    self.prefs.language_open = false;
+                } else if self.prefs.remote.take().is_none() {
                     self.page(Page::Home, w, cx);
                 }
                 cx.notify();

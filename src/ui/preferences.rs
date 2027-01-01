@@ -9,7 +9,7 @@ use bucolic::{
     storage::CacheStats,
     sync::{Backup, BackupRecord, restore_file, restore_group},
 };
-use std::time::Instant;
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 pub(super) struct RemoteForm {
     index: Option<usize>,
@@ -121,6 +121,20 @@ pub(super) struct Preferences {
     pub(super) restoring: Option<(Job, Instant)>,
     clearing: bool,
     page: usize,
+    // 设置页里语言下拉框是否展开，以及展开的列表在窗口里的位置。
+    pub(super) language_open: bool,
+    language_menu: MenuBounds,
+}
+
+/// 语言下拉框里的选项顺序。
+const LANGUAGE_OPTIONS: [Language; 3] = [Language::System, Language::ZhCn, Language::En];
+
+/// 语言在下拉框里显示的名字。
+fn language_name(language: Language) -> &'static str {
+    match language {
+        Language::System => tr!("prefs.language_system"),
+        other => other.native_name(),
+    }
 }
 
 impl Preferences {
@@ -136,6 +150,8 @@ impl Preferences {
             restoring: None,
             clearing: false,
             page: 0,
+            language_open: false,
+            language_menu: Rc::new(Cell::new(None)),
         }
     }
     pub(super) fn deleting_backups(&self) -> bool {
@@ -649,6 +665,7 @@ impl Shell {
 
     /// 立即切换界面语言并保存，不需要再点保存设置。
     fn switch_language(&mut self, language: Language, w: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.language_open = false;
         self.prefs.draft.language = language;
         let mut cfg = self.shared.config();
         cfg.language = language;
@@ -688,35 +705,39 @@ impl Shell {
                 .child(option("restore", tr!("prefs.restore_tabs"), cfg.restore, |c| c.restore = !c.restore))
                 .child(
                     v().w(px(210.)).gap(px(6.)).child(strong(tr!("prefs.language"), 13., p.muted)).child(
-                        h().gap(px(4.))
-                            .child(
-                                chip(
-                                    "lang-system",
-                                    tr!("prefs.language_system"),
-                                    cfg.language == Language::System,
-                                    p,
-                                )
-                                .on_click(
-                                    cx.listener(|s, _, w, cx| s.switch_language(Language::System, w, cx)),
-                                ),
-                            )
-                            .child(
-                                chip(
-                                    "lang-zh",
-                                    Language::ZhCn.native_name(),
-                                    cfg.language == Language::ZhCn,
-                                    p,
-                                )
-                                .on_click(
-                                    cx.listener(|s, _, w, cx| s.switch_language(Language::ZhCn, w, cx)),
-                                ),
-                            )
-                            .child(
-                                chip("lang-en", Language::En.native_name(), cfg.language == Language::En, p)
-                                    .on_click(
-                                        cx.listener(|s, _, w, cx| s.switch_language(Language::En, w, cx)),
-                                    ),
-                            ),
+                        dropdown(
+                            "language",
+                            language_name(cfg.language),
+                            self.prefs.language_open,
+                            210.,
+                            p,
+                            self.prefs.language_menu.clone(),
+                            LANGUAGE_OPTIONS
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, lang)| {
+                                    choice(("lang", i), language_name(lang), lang == cfg.language, p)
+                                        .on_click(
+                                            cx.listener(move |s, _, w, cx| s.switch_language(lang, w, cx)),
+                                        )
+                                })
+                                .collect(),
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.prefs.language_open = !s.prefs.language_open;
+                            cx.notify();
+                        }))
+                        // 点到列表和框以外的地方就收起。
+                        .on_mouse_down_out(cx.listener(
+                            |s, e: &MouseDownEvent, _, cx| {
+                                let inside =
+                                    s.prefs.language_menu.get().is_some_and(|b| b.contains(&e.position));
+                                if !inside {
+                                    s.prefs.language_open = false;
+                                    cx.notify();
+                                }
+                            },
+                        )),
                     ),
                 ),
         );
