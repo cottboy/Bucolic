@@ -1413,8 +1413,11 @@ impl Tab {
                 let (glyph, ink) = if is_dir && self.single.is_none() {
                     f.marks[index][side.index()].folder(size, p)
                 } else {
-                    let ink = (self.single.is_none() || issue).then(|| p.status(row.status));
-                    (file_icon(item.stamp.kind, name, size, p, ink), ink.unwrap_or(p.text))
+                    let status = (self.single.is_none() || issue).then_some(row.status);
+                    (
+                        file_icon(item.stamp.kind, name, size, p, status),
+                        status.map_or(p.text, |s| p.status(s)),
+                    )
                 };
                 title = title.child(glyph).child(cut(name.to_owned(), size, ink));
                 if issue

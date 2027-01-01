@@ -65,10 +65,20 @@ impl Palette {
         let color = |light, dark| Hsla::from(rgb(if self.dark { dark } else { light }));
         match s {
             Status::Same => self.muted,
-            Status::Changed => color(0xbd5000, 0xffa442),
+            Status::Changed => color(0x806800, 0xffdf3e),
             Status::LeftOnly | Status::RightOnly => color(0x7925cc, 0xcd94ff),
             Status::Conflict | Status::Error => color(0xd3152c, 0xff6979),
             Status::Skipped => self.faint,
+        }
+    }
+
+    // 浅色背景上用深金色显示文字，图标和文件夹拼色用更亮的黄色。
+    pub fn status_icon(self, status: Status) -> Hsla {
+        match status {
+            Status::Same | Status::Skipped => self.faint,
+            Status::Changed if !self.dark => rgb(0xf2cb00).into(),
+            _ if self.dark => self.status(status),
+            _ => Hsla { l: 0.53, ..self.status(status) },
         }
     }
 }
@@ -147,40 +157,44 @@ pub fn flex() -> Div {
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_shrink_0().text_color(color)
 }
+pub const FOLDER_ICON: &[u8] = include_bytes!("../../assets/file-icons/folder.svg");
+
+pub fn file_icon_size(font: f32) -> Pixels {
+    px((font + 3.).clamp(13., 22.))
+}
+
 pub fn file_icon(
     kind: bucolic::model::Kind,
     name: &str,
     font: f32,
     p: Palette,
-    ink: Option<Hsla>,
+    status: Option<Status>,
 ) -> AnyElement {
-    use bucolic::model::Kind;
-    let size = (font + 1.).clamp(12., 19.);
-    match kind {
-        Kind::Folder => {
-            static FOLDER: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
-            let image = FOLDER.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    include_bytes!("../../assets/directory.svg").to_vec(),
-                ))
-            });
-            img(image.clone()).size(px(size)).flex_shrink_0().into_any_element()
-        }
-        Kind::Link => icon("link-2", size, ink.unwrap_or(p.accent)).into_any_element(),
-        Kind::File => {
-            let (glyph, tint) = match Mode::for_path(name) {
-                Mode::Folders => ("file-archive", p.amber),
-                Mode::Image => ("file-image", p.blue),
-                Mode::Media => ("file-music", p.blue),
-                Mode::Table => ("file-spreadsheet", p.green),
-                Mode::Version | Mode::Registry => ("file-cog", p.blue),
-                Mode::Hex => ("file-digit", p.faint),
-                _ => ("file-text", p.faint),
-            };
-            icon(glyph, size, ink.unwrap_or(tint)).into_any_element()
-        }
-    }
+    use bucolic::model::{Kind, VIDEO_FILES, extension};
+    let (glyph, tint): (&[u8], Hsla) = match kind {
+        Kind::Folder => (FOLDER_ICON, rgb(0xe5ad2b).into()),
+        Kind::Link => (include_bytes!("../../assets/file-icons/link.svg"), p.accent),
+        Kind::File => match Mode::for_path(name) {
+            Mode::Folders => (include_bytes!("../../assets/file-icons/archive.svg"), p.amber),
+            Mode::Image => (include_bytes!("../../assets/file-icons/image.svg"), p.blue),
+            Mode::Media if VIDEO_FILES.contains(&extension(name).as_str()) => {
+                (include_bytes!("../../assets/file-icons/video.svg"), p.blue)
+            }
+            Mode::Media => (include_bytes!("../../assets/file-icons/audio.svg"), p.blue),
+            Mode::Table => (include_bytes!("../../assets/file-icons/table.svg"), p.green),
+            Mode::Version | Mode::Registry => {
+                (include_bytes!("../../assets/file-icons/application.svg"), p.blue)
+            }
+            Mode::Hex => (include_bytes!("../../assets/file-icons/binary.svg"), p.faint),
+            _ => (include_bytes!("../../assets/file-icons/document.svg"), p.faint),
+        },
+    };
+    svg()
+        .data(glyph)
+        .size(file_icon_size(font))
+        .flex_shrink_0()
+        .text_color(status.map_or(tint, |s| p.status_icon(s)))
+        .into_any_element()
 }
 pub fn text(value: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
     div().text_size(px(size)).text_color(color).line_height(px(size * 1.32)).child(value.into())

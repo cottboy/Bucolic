@@ -30,52 +30,38 @@ impl Marks {
             self.changed.then_some(Status::Changed),
             self.problem.then_some(Status::Error),
         ];
-        let mut colors = [p.faint; 3];
+        let mut states = [Status::Same; 3];
         let mut count = 0;
         for status in bands.into_iter().flatten() {
-            colors[count] = p.status(status);
+            states[count] = status;
             count += 1;
         }
-        let ink = match count {
-            0 => p.muted,
-            1 => colors[0],
-            _ => p.text,
-        };
-        // 小图标比同色文字更亮，灰色和深色主题保持原亮度。
-        if !p.dark {
-            for color in &mut colors[..count] {
-                color.l = 0.53;
-            }
-        }
+        let ink = if count > 1 { p.text } else { p.status(states[0]) };
         let n = count.max(1);
-        let width = (font + 3.).clamp(13., 22.);
         let icon = canvas(
             |_, _, _| (),
-            move |bounds, _, w, _| {
+            move |bounds, _, w, cx| {
                 let b = w.pixel_snap_bounds(bounds);
-                let front = Bounds::from_corners(
-                    point(b.left(), w.pixel_snap(b.top() + b.size.height * 0.32)),
-                    b.bottom_right(),
-                );
-                let tab = Bounds::new(b.origin, size(b.size.width * 0.46, b.size.height * 0.5));
-                let back = Bounds::new(b.origin + point(px(0.), px(2.)), front.size);
                 // 各色共用同一个文件夹轮廓，分界对齐像素，避免缩放后出现白缝。
                 let mut left = b.left();
-                for (i, color) in colors.into_iter().take(n).enumerate() {
+                for (i, status) in states.into_iter().take(n).enumerate() {
                     let right = w.pixel_snap(b.left() + b.size.width * ((i + 1) as f32 / n as f32));
                     let clip = Bounds::from_corners(point(left, b.top()), point(right, b.bottom()));
                     w.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
-                        let shade = color.blend(black().opacity(0.20));
-                        w.paint_quad(fill(tab, shade).corner_radii(px(1.5)));
-                        w.paint_quad(fill(back, shade).corner_radii(px(1.5)));
-                        w.paint_quad(fill(front, color).corner_radii(px(1.5)));
+                        let _ = w.paint_svg(
+                            b,
+                            "file-icons/folder.svg".into(),
+                            Some(FOLDER_ICON),
+                            Default::default(),
+                            p.status_icon(status),
+                            cx,
+                        );
                     });
                     left = right;
                 }
             },
         )
-        .w(px(width))
-        .h(px((width * 0.76).round()))
+        .size(file_icon_size(font))
         .flex_shrink_0();
         (icon.into_any_element(), ink)
     }

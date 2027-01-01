@@ -9,6 +9,8 @@ pub const ZIP_PACKAGES: &[&str] =
 pub const OTHER_ARCHIVES: &[&str] =
     &["7z", "tar", "tgz", "tbz2", "txz", "gz", "xz", "bz2", "zst", "crate", "gem"];
 pub const OBJECT_FILES: &[&str] = &["lib", "a", "rlib", "obj", "o"];
+pub const VIDEO_FILES: &[&str] =
+    &["mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "asf", "mpeg", "mpg", "flv", "m2ts"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Mode {
@@ -74,9 +76,10 @@ impl Mode {
         match extension(path).as_str() {
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" => Self::Image,
             "csv" | "tsv" | "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" => Self::Table,
-            "mp3" | "wav" | "ogg" | "flac" | "m4a" | "wma" | "mp4" | "mkv" | "aac" | "opus" | "mov"
-            | "avi" | "webm" | "m4v" | "mka" | "wmv" | "asf" | "mpeg" | "mpg" | "flv" | "m2ts" | "aiff"
-            | "ape" => Self::Media,
+            "mp3" | "wav" | "ogg" | "flac" | "m4a" | "wma" | "aac" | "opus" | "mka" | "aiff" | "ape" => {
+                Self::Media
+            }
+            ext if VIDEO_FILES.contains(&ext) => Self::Media,
             "exe" | "dll" | "sys" | "ocx" | "cpl" | "so" | "dylib" | "elf" => Self::Version,
             ext if OBJECT_FILES.contains(&ext) => Self::Version,
             ext if ZIP_PACKAGES.contains(&ext) || OTHER_ARCHIVES.contains(&ext) || ext == "bcsnap" => {
