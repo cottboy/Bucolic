@@ -1,4 +1,5 @@
 use super::*;
+use bucolic::tr;
 use bucolic::{
     files::{
         hex_text, parse_hex,
@@ -208,29 +209,23 @@ impl FileUi {
     }
     fn summary(&self) -> String {
         match self.data() {
-            Some(Data::Text(t)) => format!(
-                "共 {} 处差异　·　左侧 {} 行　·　右侧 {} 行",
-                t.diff.hunks.len(),
-                t.docs[0].count(),
-                t.docs[1].count()
-            ),
-            Some(Data::Hex(h)) => format!(
-                "{} 行不同　·　左侧 {} 字节　·　右侧 {} 字节",
-                h.different.len(),
-                h.bytes[0].len(),
-                h.bytes[1].len()
-            ),
-            Some(Data::Properties(props)) => {
-                format!("{} 项信息，{} 项不同", props.len(), props.iter().filter(|p| p.different()).count())
+            Some(Data::Text(t)) => {
+                tr!("files.text_summary", t.diff.hunks.len(), t.docs[0].count(), t.docs[1].count())
             }
-            Some(Data::Table(t)) => format!(
-                "{} 行，{} 列，{} 个单元格不同",
+            Some(Data::Hex(h)) => {
+                tr!("files.hex_summary", h.different.len(), h.bytes[0].len(), h.bytes[1].len())
+            }
+            Some(Data::Properties(props)) => {
+                tr!("files.props_summary", props.len(), props.iter().filter(|p| p.different()).count())
+            }
+            Some(Data::Table(t)) => tr!(
+                "files.table_summary",
                 t.rows.len(),
                 t.columns.len(),
                 t.rows.iter().map(|r| r.changed.len()).sum::<usize>()
             ),
             Some(Data::Image(p)) => p.description(),
-            _ => "就绪".into(),
+            _ => tr!("common.ready").into(),
         }
     }
     fn hunk(&self) -> Option<usize> {
@@ -355,11 +350,11 @@ impl Tab {
         let extra = match self.file.data() {
             Some(Data::Image(pic)) => pic.description(),
             Some(Data::Text(t)) => {
-                format!("{} 行 · {}", t.docs[side.index()].count(), t.docs[side.index()].codec.label())
+                tr!("files.doc_info", t.docs[side.index()].count(), t.docs[side.index()].codec.label())
             }
-            Some(Data::Table(t)) => format!("{} 行 · {} 列", t.rows.len(), t.columns.len()),
-            Some(Data::Hex(_)) => "点击字节或右侧文字即可编辑".into(),
-            _ => "单栏查看".into(),
+            Some(Data::Table(t)) => tr!("files.grid_info", t.rows.len(), t.columns.len()),
+            Some(Data::Hex(_)) => tr!("files.hex_editable").into(),
+            _ => tr!("files.single_view").into(),
         };
         format!("{side} · {size} · {extra}")
     }
@@ -384,7 +379,7 @@ impl Tab {
         self.file.live.invalidate();
         self.run_task(
             Work::Compare,
-            "正在重新比较",
+            tr!("files.recomparing"),
             w,
             cx,
             move |_, _, _| TextPair::new(docs, base, &rules),
@@ -460,9 +455,9 @@ impl Tab {
                 if !search {
                     self.focus.focus(w, cx);
                 }
-                self.info(format!("第 {} 行，第 {} 列", row + 1, col + 1), cx);
+                self.info(tr!("files.position", row + 1, col + 1), cx);
             } else {
-                self.info(if search { "没有找到匹配单元格" } else { "未发现差异单元格" }, cx);
+                self.info(if search { tr!("files.no_match_cell") } else { tr!("files.no_diff_cell") }, cx);
             }
             return;
         }
@@ -532,7 +527,7 @@ impl Tab {
                 return;
             }
         }
-        self.info(if search { "没有找到匹配内容" } else { "没有其他差异" }, cx);
+        self.info(if search { tr!("hex.not_found") } else { tr!("hex.no_more_differences") }, cx);
     }
 
     pub(super) fn file_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
@@ -617,19 +612,35 @@ impl Tab {
                     .px(px(20.))
                     .child(art(self.mode, 38.))
                     .child(strong(
-                        if path.is_empty() { format!("选择{side}文件") } else { compact_path(&path, 33) },
+                        if path.is_empty() {
+                            tr!("files.choose_side_file", side)
+                        } else {
+                            compact_path(&path, 33)
+                        },
                         17.,
                         p.text,
                     ))
-                    .child(text("拖入文件，或点击下方按钮选择", 13., p.muted));
+                    .child(text(tr!("files.drop_hint"), 13., p.muted));
                 let mut actions = h().gap(px(9.)).child(
-                    btn(("choose-file", side.index()), "folder-open", "打开文件", Tone::Border, p)
-                        .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
+                    btn(
+                        ("choose-file", side.index()),
+                        "folder-open",
+                        tr!("files.open_file"),
+                        Tone::Border,
+                        p,
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
                 );
                 if matches!(self.mode, Mode::Text | Mode::Merge) {
                     actions = actions.child(
-                        btn(("paste", side.index()), "clipboard-paste", "粘贴文本", Tone::Border, p)
-                            .on_click(cx.listener(move |s, _, w, cx| s.paste_text(side, w, cx))),
+                        btn(
+                            ("paste", side.index()),
+                            "clipboard-paste",
+                            tr!("files.paste_text"),
+                            Tone::Border,
+                            p,
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| s.paste_text(side, w, cx))),
                     );
                 }
                 panel = panel.child(actions).on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
@@ -696,7 +707,7 @@ impl Tab {
         .track_scroll(&self.scroll)
         .size_full();
         let content = if self.file.rows.is_empty() {
-            empty("circle-check", "没有要显示的差异", "可切换到全部内容查看。", p)
+            empty("circle-check", tr!("files.no_differences"), tr!("files.no_differences_hint"), p)
         } else {
             v().relative()
                 .flex_1()
@@ -730,7 +741,7 @@ impl Tab {
                             cx.notify();
                         }),
                     ))
-                    .child(text(format!("第 {} / {cols} 列", self.file.col + 1), 12., p.muted)),
+                    .child(text(tr!("files.column", self.file.col + 1, cols), 12., p.muted)),
             );
         }
         if self.mode == Mode::Merge && self.single.is_none() {

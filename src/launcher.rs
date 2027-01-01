@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::{
     config::{Session, app_dir, atomic_file},
     model::Mode,
@@ -16,10 +17,10 @@ fn checked_location(path: &str) -> Result<bool> {
     let location = Path::new(path);
     ensure!(
         location.is_absolute() && !path.starts_with(r"\\.\") && !path.starts_with(r"\\?\"),
-        "请在文件管理器中选择普通文件或文件夹"
+        tr!("launcher.pick_plain")
     );
-    let meta = fs::symlink_metadata(location).context("文件已不存在，或没有读取权限")?;
-    ensure!(meta.is_file() || meta.is_dir(), "不能使用链接或设备路径");
+    let meta = fs::symlink_metadata(location).context(tr!("launcher.gone"))?;
+    ensure!(meta.is_file() || meta.is_dir(), tr!("launcher.no_links"));
     Ok(meta.is_dir())
 }
 
@@ -48,7 +49,7 @@ pub fn auto_mode(location: &str) -> Mode {
 
 pub fn startup(args: Vec<String>) -> Result<Startup> {
     if args.first().is_some_and(|s| s == "--mark-left" || s == "--compare-right") {
-        ensure!(args.len() == 2, "请一次选择一个文件或文件夹");
+        ensure!(args.len() == 2, tr!("launcher.one_at_a_time"));
         let path = &args[1];
         let folder = checked_location(path)?;
         let memo = app_dir()?.join("explorer-left.txt");
@@ -56,15 +57,15 @@ pub fn startup(args: Vec<String>) -> Result<Startup> {
             atomic_file(&memo, path.as_bytes())?;
             return Ok(Startup::Marked);
         }
-        let meta = fs::symlink_metadata(&memo).context("请先右键选择「Bucolic 选作左侧」")?;
+        let meta = fs::symlink_metadata(&memo).context(tr!("launcher.mark_left_first"))?;
         ensure!(
             meta.is_file()
                 && meta.len() <= 128 * 1024
                 && meta.modified()?.elapsed()? < Duration::from_secs(24 * 60 * 60),
-            "之前选择的左侧已过期，请重新选择"
+            tr!("launcher.mark_expired")
         );
         let left = fs::read_to_string(&memo)?;
-        ensure!(checked_location(&left)? == folder, "请同时选择两个文件或两个文件夹");
+        ensure!(checked_location(&left)? == folder, tr!("launcher.same_kind"));
         let mode = if folder { Mode::Folders } else { Mode::for_path(&left) };
         return Ok(Startup::Open(Box::new(Session {
             paths: [left, path.clone()],
@@ -78,30 +79,30 @@ pub fn startup(args: Vec<String>) -> Result<Startup> {
     let mut args = args.into_iter();
     while let Some(s) = args.next() {
         match s.as_str() {
-            "--base" => session.base = args.next().context("请指定共同原稿")?,
-            "--output" => session.output = args.next().context("请指定输出位置")?,
+            "--base" => session.base = args.next().context(tr!("launcher.need_base"))?,
+            "--output" => session.output = args.next().context(tr!("launcher.need_output"))?,
             "--mode" => {
-                let value = args.next().context("请指定比较方式")?;
+                let value = args.next().context(tr!("launcher.need_mode"))?;
                 mode = Some(
                     Mode::ALL
                         .into_iter()
                         .chain([Mode::Transfer])
                         .find(|m| m.label() == value || format!("{m:?}").eq_ignore_ascii_case(&value))
-                        .context("无法识别这种比较方式")?,
+                        .context(tr!("launcher.unknown_mode"))?,
                 );
             }
             "--" => {
                 names.extend(args);
                 break;
             }
-            _ if s.starts_with("--") => bail!("无法识别参数 {s}"),
+            _ if s.starts_with("--") => bail!(tr!("launcher.unknown_argument", s)),
             _ => names.push(s),
         }
     }
     if names.is_empty() && mode.is_none() {
         return Ok(Startup::Home);
     }
-    ensure!(names.len() <= 2, "一次最多选择两个位置");
+    ensure!(names.len() <= 2, tr!("launcher.two_max"));
     for (i, v) in names.into_iter().enumerate() {
         session.paths[i] = v;
     }

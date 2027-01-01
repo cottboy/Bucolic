@@ -1,4 +1,5 @@
 use super::*;
+use bucolic::tr;
 
 const TAB_WIDTH: f32 = 202.;
 
@@ -165,7 +166,7 @@ impl Shell {
             .border_color(p.line)
             .child(tabs)
             .child(
-                btn("plus", "plus", "新建", Tone::Ghost, p)
+                btn("plus", "plus", tr!("common.create_new"), Tone::Ghost, p)
                     .on_click(cx.listener(|s, _, w, cx| s.page(Page::Home, w, cx))),
             )
             .child(

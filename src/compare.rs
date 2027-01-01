@@ -1,4 +1,5 @@
 pub mod search;
+use crate::tr;
 use crate::{
     config::{CompareBy, Options, Session, Settings, app_dir, atomic_file},
     job::{Job, Metered, workers},
@@ -34,13 +35,13 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Same => "相同",
-            Self::Changed => "不同",
-            Self::LeftOnly => "仅左侧",
-            Self::RightOnly => "仅右侧",
-            Self::Conflict => "冲突",
-            Self::Skipped => "跳过特殊项",
-            Self::Error => "读取失败",
+            Self::Same => tr!("status.same"),
+            Self::Changed => tr!("status.different"),
+            Self::LeftOnly => tr!("status.left_only"),
+            Self::RightOnly => tr!("status.right_only"),
+            Self::Conflict => tr!("status.conflict"),
+            Self::Skipped => tr!("status.skipped"),
+            Self::Error => tr!("status.read_failed"),
         }
     }
     pub fn different(self) -> bool {
@@ -126,30 +127,42 @@ impl Row {
             Some(Side::Right)
         }
     }
+    /// 导出 HTML 报告时这一行用的底色类别。
+    pub fn report_class(&self) -> &'static str {
+        match self.status {
+            Status::Same => "",
+            Status::Changed if !self.is_dir() && self.since == Since::Both => "x",
+            Status::Changed => "d",
+            Status::LeftOnly => "l",
+            Status::RightOnly => "r",
+            Status::Conflict | Status::Error => "x",
+            Status::Skipped => "d",
+        }
+    }
     pub fn status_label(&self) -> &'static str {
         if !self.is_dir() {
             match self.status {
                 Status::Same => {
                     return match self.basis {
-                        Basis::Time => "大小时间相同",
-                        Basis::Size => "大小相同",
-                        Basis::Text => "规则相同",
-                        Basis::Bytes => "内容相同",
-                        Basis::Checksum => "包内校验值相同",
-                        Basis::Previous => "上次已核对",
-                        Basis::Synced => "已同步",
-                        _ => "相同",
+                        Basis::Time => tr!("status.same_time_size"),
+                        Basis::Size => tr!("status.same_size"),
+                        Basis::Text => tr!("status.same_rules"),
+                        Basis::Bytes => tr!("status.same_content"),
+                        Basis::Checksum => tr!("status.same_checksum"),
+                        Basis::Previous => tr!("status.previously_verified"),
+                        Basis::Synced => tr!("status.synced"),
+                        _ => tr!("status.same"),
                     };
                 }
                 Status::Changed => {
                     return match self.since {
-                        Since::Both => "两侧都修改",
-                        Since::One(Side::Left) => "左侧修改",
-                        Since::One(Side::Right) => "右侧修改",
+                        Since::Both => tr!("status.changed_both"),
+                        Since::One(Side::Left) => tr!("status.changed_left"),
+                        Since::One(Side::Right) => tr!("status.changed_right"),
                         _ => match self.newer() {
-                            Some(Side::Left) => "左侧较新",
-                            Some(Side::Right) => "右侧较新",
-                            None => "不同",
+                            Some(Side::Left) => tr!("status.left_newer"),
+                            Some(Side::Right) => tr!("status.right_newer"),
+                            None => tr!("status.different"),
                         },
                     };
                 }
@@ -183,8 +196,8 @@ impl Summary {
         self.changed + self.left + self.right + self.conflicts + self.errors
     }
     pub fn describe(&self) -> String {
-        format!(
-            "{} 个文件，{} 个目录    相同 {}    不同 {}    仅左 {}    仅右 {}    冲突 {}    失败 {}    跳过 {}",
+        tr!(
+            "compare.summary",
             self.files,
             self.folders,
             self.same,
@@ -284,7 +297,7 @@ impl Comparison {
         let pool = workers(settings.workers)?;
         let filters = Filters::new(&session.options)?;
         let stats = CacheStats::default();
-        job.start(0, "正在读取文件列表");
+        job.start(0, tr!("compare.reading_lists"));
         pool.install(|| {
             let read = |i: usize| -> Result<_> {
                 job.check()?;
@@ -315,7 +328,7 @@ impl Comparison {
         refresh: bool,
         job: &Job,
     ) -> Result<Self> {
-        job.start(0, "正在连接两侧");
+        job.start(0, tr!("compare.connecting"));
         let pool = workers(settings.workers)?;
         let (l, r) = pool.install(|| {
             rayon::join(
@@ -323,7 +336,8 @@ impl Comparison {
                 || hub.folder(&session.paths[1], settings),
             )
         });
-        let stores = [l.context("无法打开左侧")?, r.context("无法打开右侧")?];
+        let stores =
+            [l.context(tr!("compare.cannot_open_left"))?, r.context(tr!("compare.cannot_open_right"))?];
         pool.install(|| Self::scan(stores, &session.options, settings.disk_cache, refresh, job))
     }
 
@@ -337,12 +351,13 @@ impl Comparison {
         let started = Instant::now();
         let filters = Filters::new(opts)?;
         let stats = CacheStats::default();
-        job.start(0, "正在读取文件列表");
+        job.start(0, tr!("compare.reading_lists"));
         let (l, r) = rayon::join(
             || scan_tree(&stores[0], &filters, refresh, &stats, job),
             || scan_tree(&stores[1], &filters, refresh, &stats, job),
         );
-        let trees = [l.context("读取左侧失败")?, r.context("读取右侧失败")?];
+        let trees =
+            [l.context(tr!("compare.read_left_failed"))?, r.context(tr!("compare.read_right_failed"))?];
         Self::pairs(stores, trees, &filters, remember, stats, started, job)
     }
 
@@ -366,10 +381,10 @@ impl Comparison {
         for path in paths {
             let path = path.replace('\\', "/");
             crate::model::validate_key(&path)?;
-            ensure!(opts.recursive || !path.contains('/'), "未启用子目录比较，无法选择 {path}");
+            ensure!(opts.recursive || !path.contains('/'), tr!("compare.not_recursive", path));
             let mut part = path.as_str();
             while !part.is_empty() {
-                ensure!(!filters.excluded(leaf(part), part), "已被规则排除的项目「{part}」");
+                ensure!(!filters.excluded(leaf(part), part), tr!("compare.excluded_item", part));
                 keys.insert(part.to_owned());
                 part = parent(part);
             }
@@ -382,8 +397,9 @@ impl Comparison {
                 || hub.folder(&session.paths[1], settings),
             )
         });
-        let stores = [a.context("无法打开左侧")?, b.context("无法打开右侧")?];
-        job.start(keys.len(), "正在查询所选文件");
+        let stores =
+            [a.context(tr!("compare.cannot_open_left"))?, b.context(tr!("compare.cannot_open_right"))?];
+        job.start(keys.len(), tr!("compare.querying_selected"));
         pool.install(|| {
             let candidates = keys
                 .par_iter()
@@ -411,7 +427,7 @@ impl Comparison {
                         let key = canonical(path, opts.match_case);
                         ensure!(
                             trees[i].insert(key, Item { path: path.clone(), stamp }).is_none(),
-                            "同一文件不能按多个名称重复选择"
+                            tr!("compare.duplicate_selection")
                         );
                     }
                 }
@@ -450,7 +466,7 @@ impl Comparison {
                 }
             }
             if let Some(side) = blocked.get(parent(&key)).copied() {
-                issues.push(format!("{side}上级目录无法访问"));
+                issues.push(tr!("compare.parent_unreadable", side));
                 blocked.insert(key.clone(), side);
             } else if let Some(side) = Side::BOTH
                 .into_iter()
@@ -472,7 +488,7 @@ impl Comparison {
             });
         }
         let history = History::open(&stores, remember);
-        job.start(pairs.len(), "正在核对文件");
+        job.start(pairs.len(), tr!("compare.verifying_files"));
         pairs.par_iter_mut().try_for_each(|row| -> Result<()> {
             job.check()?;
             if row.status == Status::Error {
@@ -542,7 +558,7 @@ impl Comparison {
             }
         }
         let candidates: Vec<_> = sizes.into_values().filter(|v| v.len() > 1).flatten().collect();
-        job.start(candidates.len(), "正在核对重复文件");
+        job.start(candidates.len(), tr!("compare.verifying_duplicates"));
         let hashed = candidates
             .par_iter()
             .map(|(side, item)| -> Result<_> {
@@ -580,7 +596,7 @@ fn masks(input: &str, case: bool) -> Result<GlobSet> {
             GlobBuilder::new(pattern.trim_end_matches('/'))
                 .case_insensitive(!case)
                 .build()
-                .with_context(|| format!("请检查文件筛选条件 {pattern}"))?,
+                .with_context(|| tr!("compare.bad_filter", pattern))?,
         );
     }
     Ok(builder.build()?)
@@ -590,12 +606,12 @@ fn date(input: &str, end: bool) -> Result<i64> {
     if input.is_empty() {
         return Ok(if end { i64::MAX } else { i64::MIN });
     }
-    let d = NaiveDate::parse_from_str(input, "%Y-%m-%d").context("日期请按 2026-12-28 这样的格式填写")?;
-    let d = if end { d.succ_opt().context("截止日期超出范围")? } else { d };
+    let d = NaiveDate::parse_from_str(input, "%Y-%m-%d").context(tr!("compare.date_format"))?;
+    let d = if end { d.succ_opt().context(tr!("compare.date_out_of_range"))? } else { d };
     Ok(Local
         .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
         .earliest()
-        .context("日期无效")?
+        .context(tr!("compare.date_invalid"))?
         .timestamp_millis())
 }
 
@@ -609,10 +625,10 @@ struct Filters<'a> {
 
 impl<'a> Filters<'a> {
     fn new(opts: &'a Options) -> Result<Self> {
-        ensure!(opts.max_size == 0 || opts.min_size <= opts.max_size, "最小文件不能大于最大文件");
+        ensure!(opts.max_size == 0 || opts.min_size <= opts.max_size, tr!("compare.size_range"));
         let since = date(&opts.since, false)?;
         let until = date(&opts.until, true)?;
-        ensure!(since < until, "开始日期应在结束日期之前");
+        ensure!(since < until, tr!("compare.date_order"));
         Ok(Self {
             opts,
             include: masks(&opts.include, opts.match_case)?,
@@ -666,7 +682,7 @@ pub fn single_tree(
     let mut tree = scan_tree(store, &f, refresh, &CacheStats::default(), job)?;
     for item in tree.values() {
         if let Some(issue) = &item.stamp.issue {
-            bail!("无法完整读取 {} · {issue}", item.path);
+            bail!(tr!("compare.cannot_read_fully", item.path, issue));
         }
     }
     tree.retain(|_, v| f.keep(&[Some(v.clone()), None]));
@@ -690,7 +706,7 @@ fn scan_tree(
                 let top = path.split('/').take(256).collect::<Vec<_>>().join("/");
                 tree.insert(
                     canonical(&top, filters.opts.match_case),
-                    Item { path: top, stamp: Stamp::unavailable(true, "存储桶中的目录层级过多") },
+                    Item { path: top, stamp: Stamp::unavailable(true, tr!("compare.bucket_too_deep")) },
                 );
                 continue;
             }
@@ -705,7 +721,7 @@ fn scan_tree(
                 let existing =
                     tree.entry(key).or_insert_with(|| Item { path: dir.into(), stamp: Stamp::dir() });
                 if !existing.stamp.is_dir() || existing.path != dir {
-                    existing.stamp.issue = Some(format!("遇到同名文件和目录或大小写冲突「{dir}」"));
+                    existing.stamp.issue = Some(tr!("compare.name_clash", dir));
                     skip = true;
                     break;
                 }
@@ -716,7 +732,7 @@ fn scan_tree(
             let key = canonical(path, filters.opts.match_case);
             if let Some(before) = tree.get_mut(&key) {
                 if before.path != *path || !before.stamp.is_dir() || !stamp.is_dir() {
-                    before.stamp.issue = Some(format!("与「{path}」冲突，请检查文件名或启用区分大小写"));
+                    before.stamp.issue = Some(tr!("compare.case_clash", path));
                 }
             } else {
                 tree.insert(key, Item { path: path.clone(), stamp: stamp.clone() });
@@ -728,7 +744,7 @@ fn scan_tree(
     let mut depth = 0;
     while !dirs.is_empty() {
         job.check()?;
-        ensure!(depth < 256, "目录层级过多，可能存在循环，请排除相关目录");
+        ensure!(depth < 256, tr!("compare.too_deep"));
         depth += 1;
         let pages = dirs
             .par_iter()
@@ -749,7 +765,7 @@ fn scan_tree(
                         item.stamp.issue = Some(format!("{e:#}"));
                         continue;
                     }
-                    return Err(e).with_context(|| format!("无法列出 {}", store.path(&dir)));
+                    return Err(e).with_context(|| tr!("compare.cannot_list", store.path(&dir)));
                 }
             };
             for (name, stamp) in page.iter() {
@@ -760,13 +776,13 @@ fn scan_tree(
                 }
                 let key = canonical(&path, filters.opts.match_case);
                 if let Some(before) = tree.get_mut(&key) {
-                    before.stamp.issue = Some(format!("与「{path}」同名，请启用区分大小写"));
+                    before.stamp.issue = Some(tr!("compare.same_name", path));
                     continue;
                 }
                 let mut stamp = stamp.clone();
                 if stamp.is_dir() && filters.opts.recursive && stamp.issue.is_none() {
                     if depth == 256 {
-                        stamp.issue = Some("目录过深，可能存在循环".into());
+                        stamp.issue = Some(tr!("compare.deep_loop").into());
                     } else {
                         next.push(path.clone());
                     }
@@ -790,21 +806,21 @@ fn bytes_equal(a: &Store, left: &Item, b: &Store, right: &Item, job: &Job) -> Re
     if left.stamp.size != right.stamp.size {
         return Ok(false);
     }
-    let mut a = Metered::new(a.read(&left.path).context("左侧无法读取")?, job);
-    let mut b = Metered::new(b.read(&right.path).context("右侧无法读取")?, job);
+    let mut a = Metered::new(a.read(&left.path).context(tr!("compare.left_unreadable"))?, job);
+    let mut b = Metered::new(b.read(&right.path).context(tr!("compare.right_unreadable"))?, job);
     let mut left_size = left.stamp.size;
     let len = left_size.clamp(1, 256 * 1024) as usize;
     let (mut va, mut vb) = (vec![0; len], vec![0; len]);
     while left_size > 0 {
         let n = left_size.min(len as u64) as usize;
-        a.read_exact(&mut va[..n]).context("左侧读取失败")?;
-        b.read_exact(&mut vb[..n]).context("右侧读取失败")?;
+        a.read_exact(&mut va[..n]).context(tr!("compare.left_read_failed"))?;
+        b.read_exact(&mut vb[..n]).context(tr!("compare.right_read_failed"))?;
         if va[..n] != vb[..n] {
             return Ok(false);
         }
         left_size -= n as u64;
     }
-    ensure!(a.read(&mut [0])? == 0 && b.read(&mut [0])? == 0, "内容长度已变化，请刷新");
+    ensure!(a.read(&mut [0])? == 0 && b.read(&mut [0])? == 0, tr!("compare.length_changed"));
     Ok(true)
 }
 
@@ -816,41 +832,41 @@ fn compare_row(
     job: &Job,
 ) -> Result<(Status, &'static str)> {
     if row.items.iter().flatten().any(|v| v.stamp.kind == Kind::Link) {
-        return Ok((Status::Skipped, "至少一侧是链接或特殊项目，为避免访问或覆盖其指向的文件，已跳过"));
+        return Ok((Status::Skipped, tr!("compare.link_skipped")));
     }
     let (a, b) = match &row.items {
         [Some(a), Some(b)] => (a, b),
-        [Some(_), None] => return Ok((Status::LeftOnly, "只在左侧找到")),
-        [None, Some(_)] => return Ok((Status::RightOnly, "只在右侧找到")),
+        [Some(_), None] => return Ok((Status::LeftOnly, tr!("compare.found_left"))),
+        [None, Some(_)] => return Ok((Status::RightOnly, tr!("compare.found_right"))),
         _ => unreachable!(),
     };
     let (x, y) = (&a.stamp, &b.stamp);
     if x.kind != y.kind {
-        return Ok((Status::Conflict, "文件与文件夹同名"));
+        return Ok((Status::Conflict, tr!("compare.file_folder_clash")));
     }
     if x.is_dir() {
-        return Ok((Status::Same, "文件夹"));
+        return Ok((Status::Same, tr!("common.folder")));
     }
     if opts.attributes && x.attributes != y.attributes {
-        return Ok((Status::Changed, "文件属性不同"));
+        return Ok((Status::Changed, tr!("compare.attributes_differ")));
     }
     if opts.compare == CompareBy::Text {
         let read = |i: usize, item: &Item| -> Result<Document> {
-            ensure!(item.stamp.size <= MAX_TEXT, "文件过大");
+            ensure!(item.stamp.size <= MAX_TEXT, tr!("compare.file_too_large"));
             Ok(Document::parse(&stores[i].read_bytes(&item.path, MAX_TEXT)?)?
                 .with_language(&crate::model::extension(&item.path)))
         };
         if let (Ok(l), Ok(r)) = (read(0, a), read(1, b)) {
             row.basis = Basis::Text;
             return Ok(if norm.equal(&l, &r) {
-                (Status::Same, "按文本规则一致")
+                (Status::Same, tr!("compare.same_by_text"))
             } else {
-                (Status::Changed, "文本不同")
+                (Status::Changed, tr!("compare.text_differs"))
             });
         }
     }
     if x.size != y.size {
-        return Ok((Status::Changed, "文件大小不同"));
+        return Ok((Status::Changed, tr!("compare.size_differs")));
     }
     let smart = opts.compare == CompareBy::Smart;
     if smart
@@ -860,41 +876,41 @@ fn compare_row(
     {
         row.basis = Basis::Checksum;
         return Ok(if x.tag == y.tag {
-            (Status::Same, "包内文件大小和校验值相同，未逐字节核对")
+            (Status::Same, tr!("compare.same_in_package"))
         } else {
-            (Status::Changed, "包内文件校验值不同")
+            (Status::Changed, tr!("compare.checksum_differs"))
         });
     }
     if opts.compare == CompareBy::Size {
         row.basis = Basis::Size;
-        return Ok((Status::Same, "大小一致，未核对内容"));
+        return Ok((Status::Same, tr!("compare.same_size_unverified")));
     }
     if smart && row.since == Since::Unchanged && (stores.iter().any(|s| s.remote) || x.size > 8 * 1024 * 1024)
     {
         row.basis = Basis::Previous;
-        return Ok((Status::Same, "与上次同步或核对记录一致"));
+        return Ok((Status::Same, tr!("compare.same_as_record")));
     }
     if matches!(opts.compare, CompareBy::Text | CompareBy::Content)
         || (smart && x.size <= 8 * 1024 * 1024 && stores.iter().all(|s| !s.remote && s.readable()))
     {
         row.basis = Basis::Bytes;
         return Ok(if bytes_equal(&stores[0], a, &stores[1], b, job)? {
-            (Status::Same, "内容一致")
+            (Status::Same, tr!("compare.same_bytes"))
         } else {
-            (Status::Changed, "实际内容不同")
+            (Status::Changed, tr!("compare.bytes_differ"))
         });
     }
     if smart && matches!(row.since, Since::One(_) | Since::Both) {
-        return Ok((Status::Changed, "上次同步后发生修改"));
+        return Ok((Status::Changed, tr!("compare.changed_since_sync")));
     }
     if x.modified == 0 || y.modified == 0 {
-        return Ok((Status::Changed, "缺少修改时间，请核对内容"));
+        return Ok((Status::Changed, tr!("compare.no_modified_time")));
     }
     row.basis = Basis::Time;
     if x.modified.abs_diff(y.modified) <= opts.time_slop.saturating_mul(1000) {
-        Ok((Status::Same, "大小和时间一致，未核对内容"))
+        Ok((Status::Same, tr!("compare.same_time_size_unverified")))
     } else {
-        Ok((Status::Changed, "修改时间不同"))
+        Ok((Status::Changed, tr!("compare.time_differs")))
     }
 }
 
@@ -982,7 +998,7 @@ impl History {
         }
         let Some(path) = &self.path else { return };
         let update = || -> Result<()> {
-            fs::create_dir_all(path.parent().context("核对记录位置无效")?)?;
+            fs::create_dir_all(path.parent().context(tr!("compare.record_path_invalid"))?)?;
             let lock = fs::File::options()
                 .create(true)
                 .truncate(false)
@@ -1046,7 +1062,7 @@ impl Comparison {
         force: bool,
         job: &Job,
     ) -> Result<Vec<(usize, Row)>> {
-        ensure!(!selection.is_empty(), "请先选择要核对的文件或文件夹");
+        ensure!(!selection.is_empty(), tr!("compare.pick_verify"));
         let dirs: BTreeSet<_> = selection
             .iter()
             .filter_map(|&i| self.rows.get(i))
@@ -1072,14 +1088,10 @@ impl Comparison {
                 chosen.then_some(index)
             })
             .collect();
-        ensure!(!indices.is_empty(), "所选范围没有可核对的文件");
+        ensure!(!indices.is_empty(), tr!("compare.nothing_to_verify"));
         job.start(
             indices.len(),
-            if force {
-                "正在逐字节核对所选文件"
-            } else {
-                "正在更新其他标签中保存的文件"
-            },
+            if force { tr!("compare.verifying_bytes") } else { tr!("compare.updating_saved") },
         );
         let mut opts = self.options.clone();
         opts.compare = CompareBy::Content;
@@ -1097,12 +1109,12 @@ impl Comparison {
                         if !self.stores[i].location.is_empty() {
                             row.items[i] = self.stores[i]
                                 .stat(&path)
-                                .with_context(|| format!("{side}无法读取"))?
+                                .with_context(|| tr!("compare.side_unreadable", side))?
                                 .map(|stamp| Item { path, stamp });
                         }
                     }
-                    ensure!(row.items.iter().any(Option::is_some), "两侧文件都已不存在，请重新比较");
-                    ensure!(!row.is_dir(), "文件已变为目录，请重新比较");
+                    ensure!(row.items.iter().any(Option::is_some), tr!("compare.both_gone"));
+                    ensure!(!row.is_dir(), tr!("compare.became_folder"));
                     row.since = self.history.since(&row);
                     let small_auto = self.options.compare == CompareBy::Smart
                         && row.items.iter().flatten().all(|i| i.stamp.size <= 8 * 1024 * 1024);
@@ -1152,11 +1164,11 @@ impl Pairing {
             return Ok(None);
         }
         for pattern in [a, b] {
-            ensure!(!pattern.is_empty() && pattern.len() <= 512, "请同时填写左右配对名称，或将两侧都留空");
-            crate::model::validate_name(&pattern.replace('*', "样例"))?;
-            ensure!(pattern.matches('*').count() <= 1, "配对名称里最多使用一个星号");
+            ensure!(!pattern.is_empty() && pattern.len() <= 512, tr!("compare.pairing_both"));
+            crate::model::validate_name(&pattern.replace('*', tr!("compare.sample")))?;
+            ensure!(pattern.matches('*').count() <= 1, tr!("compare.one_star"));
         }
-        ensure!(a.contains('*') == b.contains('*'), "配对名称中的星号需要左右对应");
+        ensure!(a.contains('*') == b.contains('*'), tr!("compare.star_both_sides"));
         let (before, after) = a.split_once('*').unwrap_or((a.as_str(), ""));
         let capture = if a.contains('*') { "(.*)" } else { "()" };
         let pattern = format!(r"\A{}{capture}{}\z", regex::escape(before), regex::escape(after));
@@ -1181,7 +1193,7 @@ impl Pairing {
             if left.contains_key(&candidate) || !right.get(&candidate).is_some_and(|item| item.stamp.file()) {
                 continue;
             }
-            ensure!(used.insert(candidate.clone()), "配对规则让多个文件对应同一目标，请缩小匹配范围");
+            ensure!(used.insert(candidate.clone()), tr!("compare.pairing_ambiguous"));
             moves.push((key.clone(), candidate));
         }
         for (key, previous) in moves {

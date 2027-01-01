@@ -1,4 +1,5 @@
 use super::{Backend, Listing, Reader};
+use crate::tr;
 use crate::{
     config::Profile,
     model::{Kind, Stamp, combine, parent},
@@ -61,7 +62,7 @@ impl DavItem {
                 return Ok(Stamp::dir());
             }
         }
-        ensure!(found, "服务器没有授予读取文件信息的权限");
+        ensure!(found, tr!("dav.no_propfind"));
         if self.href.ends_with('/') {
             return Ok(Stamp::dir());
         }
@@ -69,7 +70,7 @@ impl DavItem {
             .getcontentlength
             .as_deref()
             .filter(|s| !s.is_empty())
-            .context("服务器未返回文件大小")?
+            .context(tr!("dav.no_length"))?
             .trim()
             .parse()?;
         let modified = p
@@ -92,7 +93,7 @@ pub struct Dav {
 
 fn segments(url: &Url) -> Result<Vec<String>> {
     url.path_segments()
-        .context("地址缺少路径")?
+        .context(tr!("dav.no_path"))?
         .filter(|s| !s.is_empty())
         .map(|s| {
             let name = percent_encoding::percent_decode_str(s).decode_utf8()?.into_owned();
@@ -103,31 +104,31 @@ fn segments(url: &Url) -> Result<Vec<String>> {
 
 fn check(response: Response) -> Result<Response> {
     let status = response.status();
-    ensure!(status != StatusCode::MULTI_STATUS, "WebDAV 返回了多项操作结果，无法确认全部成功，请刷新核对");
+    ensure!(status != StatusCode::MULTI_STATUS, tr!("dav.multi_status"));
     if status.is_success() {
         return Ok(response);
     }
     let reason = match status.as_u16() {
-        301 | 302 | 307 | 308 => "服务器重定向了请求，请使用最终的 WebDAV 地址",
-        401 => "账号或密码不正确",
-        403 => "没有访问权限",
-        404 => "找不到文件或目录",
-        405 => "该位置不支持此操作，请检查 WebDAV 地址和权限",
-        409 => "上级目录不存在或文件被占用",
-        412 => "文件已变化，请先刷新",
-        423 => "文件被锁定",
-        429 => "请求太频繁，请调低并行数量",
-        507 => "远端空间不足",
-        _ => "请求失败",
+        301 | 302 | 307 | 308 => tr!("dav.redirected"),
+        401 => tr!("dav.unauthorized"),
+        403 => tr!("dav.forbidden"),
+        404 => tr!("dav.not_found"),
+        405 => tr!("dav.method_not_allowed"),
+        409 => tr!("dav.conflict"),
+        412 => tr!("dav.precondition"),
+        423 => tr!("dav.locked"),
+        429 => tr!("dav.too_many_requests"),
+        507 => tr!("dav.insufficient_storage"),
+        _ => tr!("dav.failed"),
     };
-    bail!("WebDAV {status}，{reason}")
+    bail!(tr!("dav.error", status, reason))
 }
 
 impl Dav {
     pub fn new(p: &Profile) -> Result<Self> {
         let mut base = Url::parse(&p.address)?;
         if !base.path().ends_with('/') {
-            base.path_segments_mut().map_err(|_| anyhow::anyhow!("地址格式不正确"))?.push("");
+            base.path_segments_mut().map_err(|_| anyhow::anyhow!(tr!("dav.bad_address")))?.push("");
         }
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(12))
@@ -144,7 +145,7 @@ impl Dav {
     fn url(&self, key: &str, dir: bool) -> Url {
         let mut u = self.base.clone();
         if !key.is_empty() {
-            let mut path = u.path_segments_mut().expect("已检查 WebDAV 地址");
+            let mut path = u.path_segments_mut().expect(tr!("dav.checked_address"));
             path.pop_if_empty().extend(key.split('/'));
             if dir {
                 path.push("");
@@ -154,7 +155,8 @@ impl Dav {
     }
 
     fn request(&self, verb: &str, u: Url) -> RequestBuilder {
-        let mut req = self.client.request(Method::from_bytes(verb.as_bytes()).expect("固定的请求类型"), u);
+        let mut req =
+            self.client.request(Method::from_bytes(verb.as_bytes()).expect(tr!("dav.fixed_method")), u);
         if !self.user.is_empty() {
             req = req.basic_auth(&self.user, Some(&self.password));
         }
@@ -199,20 +201,20 @@ impl Dav {
             response = check(response)?;
         }
         let limit = 128 * 1024 * 1024;
-        ensure!(response.content_length().is_none_or(|n| n <= limit), "远端返回的目录列表过大");
+        ensure!(response.content_length().is_none_or(|n| n <= limit), tr!("dav.list_too_large"));
         // 仅压缩清单，普通文件和续传仍按原始字节传输。解压后也限制大小并读到结尾校验完整性。
         let encoding = response.headers().get(CONTENT_ENCODING).map(|v| v.to_str()).transpose()?;
         let reader: Box<dyn Read> = match encoding.unwrap_or("identity").trim().to_ascii_lowercase().as_str()
         {
             "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(response)),
             "identity" => Box::new(response),
-            _ => bail!("服务器返回了不支持的目录压缩格式"),
+            _ => bail!(tr!("dav.unsupported_encoding")),
         };
         let mut body = Vec::new();
-        reader.take(limit + 1).read_to_end(&mut body).context("目录清单不完整或已损坏，请重新读取")?;
-        ensure!(body.len() as u64 <= limit, "远端返回的目录列表过大");
-        let items: MultiStatus = quick_xml::de::from_reader(body.as_slice())
-            .context("无法读取目录信息，请确认这是 WebDAV 地址")?;
+        reader.take(limit + 1).read_to_end(&mut body).context(tr!("dav.list_incomplete"))?;
+        ensure!(body.len() as u64 <= limit, tr!("dav.list_too_large"));
+        let items: MultiStatus =
+            quick_xml::de::from_reader(body.as_slice()).context(tr!("dav.no_folder_info"))?;
         drop(body);
         let root = segments(&u)?;
         let mut list = Listing::new();
@@ -224,7 +226,7 @@ impl Dav {
             let href = u.join(&item.href)?;
             ensure!(
                 href.origin() == u.origin() && href.query().is_none() && href.fragment().is_none(),
-                "远端目录中含有其他地址，已停止读取"
+                tr!("dav.foreign_href")
             );
             let parts = segments(&href)?;
             if parts == root {
@@ -233,25 +235,25 @@ impl Dav {
             }
             ensure!(
                 children && parts.len() == root.len() + 1 && parts.starts_with(&root),
-                "远端返回了当前目录之外的路径"
+                tr!("dav.outside_path")
             );
-            let name = parts.last().context("缺少文件名")?;
+            let name = parts.last().context(tr!("archive.missing_name"))?;
             let stamp = item
                 .stamp()
                 .unwrap_or_else(|e| Stamp::unavailable(item.href.ends_with('/'), format!("{e:#}")));
             if list.insert(name.clone(), stamp).is_some() {
-                list.insert(name.clone(), Stamp::unavailable(false, "远端返回了重名文件"));
+                list.insert(name.clone(), Stamp::unavailable(false, tr!("dav.duplicate_name")));
             }
         }
-        ensure!(own.is_some() || children && !list.is_empty(), "未收到请求位置的信息，无法确认目录内容");
+        ensure!(own.is_some() || children && !list.is_empty(), tr!("dav.no_self_info"));
         Ok(Some((own, list)))
     }
 }
 
 impl Backend for Dav {
     fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
-        let (own, list) = self.properties(key, true, job)?.context("远端目录不存在")?;
-        ensure!(own.is_none_or(|s| s.is_dir()), "所选位置不是文件夹");
+        let (own, list) = self.properties(key, true, job)?.context(tr!("dav.folder_missing"))?;
+        ensure!(own.is_none_or(|s| s.is_dir()), tr!("dav.not_folder"));
         Ok(list)
     }
 
@@ -270,14 +272,18 @@ impl Backend for Dav {
         }
         let response = check(req.send()?)?;
         if response.status() == StatusCode::PARTIAL_CONTENT {
-            let range = response.headers().get("Content-Range").context("服务器未确认续传位置")?.to_str()?;
+            let range =
+                response.headers().get("Content-Range").context(tr!("dav.no_content_range"))?.to_str()?;
             let expected = format!("bytes {offset}-{}/{}", stamp.size - 1, stamp.size);
-            ensure!(range == expected, "远端返回的续传范围不正确");
-            ensure!(response.content_length().is_none_or(|n| n == stamp.size - offset), "续传长度不符");
+            ensure!(range == expected, tr!("dav.bad_content_range"));
+            ensure!(
+                response.content_length().is_none_or(|n| n == stamp.size - offset),
+                tr!("dav.resume_length")
+            );
             Ok((Box::new(response), offset))
         } else {
-            ensure!(response.status() == StatusCode::OK, "服务器没有返回完整文件");
-            ensure!(response.content_length().is_none_or(|n| n == stamp.size), "远端文件长度已改变");
+            ensure!(response.status() == StatusCode::OK, tr!("dav.partial_file"));
+            ensure!(response.content_length().is_none_or(|n| n == stamp.size), tr!("dav.length_changed"));
             Ok((Box::new(response), 0))
         }
     }
@@ -290,7 +296,7 @@ impl Backend for Dav {
                 // 先把小文件完整读好，来源变化或读取失败时不向目标发起覆盖请求。
                 let mut bytes = Vec::with_capacity(source.size as usize);
                 data.take(source.size + 1).read_to_end(&mut bytes)?;
-                ensure!(bytes.len() as u64 == source.size, "读取时来源大小变化，已停止上传");
+                ensure!(bytes.len() as u64 == source.size, tr!("dav.source_grew"));
                 Body::from(bytes)
             } else {
                 Body::sized(data, source.size)
@@ -305,16 +311,15 @@ impl Backend for Dav {
         let temp = combine(parent(key), &format!(".bucolic-{}.part", uuid::Uuid::new_v4()));
         let result = (|| -> Result<()> {
             upload(&temp, None)?;
-            let staged = self.stat(&temp)?.context("未找到已上传的临时文件")?;
-            ensure!(staged.file() && staged.size == source.size, "上传未完成，原文件已保留");
+            let staged = self.stat(&temp)?.context(tr!("dav.temp_missing"))?;
+            ensure!(staged.file() && staged.size == source.size, tr!("dav.upload_incomplete"));
             super::check_expected(expected, self.stat(key)?.as_ref())?;
             let target = self.url(key, false);
             let request = self
                 .request("MOVE", self.url(&temp, false))
                 .header("Destination", target.as_str())
                 .header("Overwrite", if expected.is_some() { "T" } else { "F" });
-            check(self.conditional(request, Some(&staged)).send()?)
-                .context("服务器无法替换临时文件，请检查移动权限")?;
+            check(self.conditional(request, Some(&staged)).send()?).context(tr!("dav.cannot_move"))?;
             Ok(())
         })();
         if result.is_err() {
@@ -334,7 +339,7 @@ impl Backend for Dav {
 
     fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
         if old.is_dir() {
-            ensure!(self.list(key, None)?.is_empty(), "目录中仍有文件，已跳过删除");
+            ensure!(self.list(key, None)?.is_empty(), tr!("dav.folder_not_empty"));
         }
         let req = self.request("DELETE", self.url(key, old.is_dir()));
         check(self.conditional(req, Some(old)).send()?)?;

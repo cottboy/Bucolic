@@ -1,4 +1,5 @@
 use super::{Backend, Listing, Reader, check_expected};
+use crate::tr;
 use crate::{
     config::Profile,
     model::{Kind, Stamp, combine, millis, parent, validate_key},
@@ -48,7 +49,7 @@ fn missing(e: &FtpError) -> bool {
 impl Ftps {
     pub fn new(profile: &Profile) -> Result<Self> {
         let u = url::Url::parse(&profile.address)?;
-        let host = u.host_str().context("FTPS 主机名为空")?.to_owned();
+        let host = u.host_str().context(tr!("ftps.no_host"))?.to_owned();
         let root = percent_encoding::percent_decode_str(u.path()).decode_utf8()?.trim_matches('/').to_owned();
         if !root.is_empty() {
             validate_key(&root)?;
@@ -80,7 +81,7 @@ impl Ftps {
                 break;
             }
         }
-        let socket = socket.context("无法连接 FTPS 服务器，请检查主机和端口")?;
+        let socket = socket.context(tr!("ftps.connect_failed"))?;
         socket.set_read_timeout(Some(Duration::from_secs(60)))?;
         socket.set_write_timeout(Some(Duration::from_secs(60)))?;
         socket.set_nodelay(true)?;
@@ -96,7 +97,7 @@ impl Ftps {
             Ok(s)
         });
         let user = if self.profile.user.is_empty() { "anonymous" } else { self.profile.user.as_str() };
-        conn.login(user, self.profile.password()).context("FTPS 登录失败")?;
+        conn.login(user, self.profile.password()).context(tr!("ftps.login_failed"))?;
         conn.transfer_type(FileType::Binary)?;
         if !self.root.is_empty() {
             conn.cwd(format!("/{}", self.root))?;
@@ -190,14 +191,15 @@ impl Backend for Ftps {
                         ListParser::parse_posix(&line).or_else(|_| ListParser::parse_dos(&line))
                     };
                 let Ok(f) = f else {
-                    super::listing_issue(&mut entries, format!("无法识别 FTPS 文件信息 · {line:?}"));
+                    super::listing_issue(&mut entries, tr!("ftps.unreadable_entry", line));
                     continue;
                 };
                 if matches!(f.name(), "." | "..") {
                     continue;
                 }
                 if entries.insert(f.name().to_owned(), stamp(&f)).is_some() {
-                    entries.insert(f.name().to_owned(), Stamp::unavailable(false, "FTPS 目录中有重名项"));
+                    entries
+                        .insert(f.name().to_owned(), Stamp::unavailable(false, tr!("ftps.duplicate_name")));
                 }
             }
             Ok(entries)
@@ -220,7 +222,7 @@ impl Backend for Ftps {
             let tmp = combine(parent(key), &format!(".bucolic-{}.part", uuid::Uuid::new_v4()));
             let run = (|| -> Result<()> {
                 let size = conn.put_file(&tmp, &mut data)?;
-                ensure!(size == source.size, "源文件长度变化");
+                ensure!(size == source.size, tr!("cloud.source_grew"));
                 if source.modified != 0
                     && let Some(t) = chrono::DateTime::from_timestamp_millis(source.modified)
                 {
@@ -237,13 +239,13 @@ impl Backend for Ftps {
                     // 部分 FTPS 服务器禁止直接替换。先保留旧文件，新文件就位后再清理。
                     check_expected(expected, Self::info(conn, key)?.as_ref())?;
                     let previous = combine(parent(key), &format!(".bucolic-{}.old", uuid::Uuid::new_v4()));
-                    conn.rename(key, previous.as_str()).context("无法暂存旧文件")?;
+                    conn.rename(key, previous.as_str()).context(tr!("ftps.cannot_stage"))?;
                     if let Err(e) = conn.rename(tmp.as_str(), key) {
                         conn.rename(previous.as_str(), key)
-                            .with_context(|| format!("替换失败，旧文件保存在 {previous}"))?;
-                        bail!("替换失败，已恢复原文件，{e}");
+                            .with_context(|| tr!("ftps.replace_failed", previous))?;
+                        bail!(tr!("ftps.replace_restored", e));
                     }
-                    conn.rm(&previous).with_context(|| format!("新文件已写入，旧文件保存在 {previous}"))?;
+                    conn.rm(&previous).with_context(|| tr!("ftps.old_kept", previous))?;
                 }
                 Ok(())
             })();
@@ -258,7 +260,7 @@ impl Backend for Ftps {
             if let Err(e) = conn.mkdir(key)
                 && !Self::info(conn, key)?.is_some_and(|s| s.is_dir())
             {
-                bail!("创建 FTPS 目录失败，{e}");
+                bail!(tr!("ftps.mkdir_failed", e));
             }
             Ok(())
         })

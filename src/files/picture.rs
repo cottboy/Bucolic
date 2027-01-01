@@ -1,4 +1,5 @@
 use crate::model::Side;
+use crate::tr;
 use anyhow::{Context, Result, ensure};
 use image::{ImageReader, Limits, Rgba, RgbaImage, imageops};
 use rayon::prelude::*;
@@ -40,10 +41,10 @@ pub struct Pictures {
 
 pub(super) fn load(bytes: &[u8]) -> Result<RgbaImage> {
     let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format();
-    let (w, h) = reader()?.into_dimensions().context("无法识别图片尺寸")?;
+    let (w, h) = reader()?.into_dimensions().context(tr!("picture.no_dimensions"))?;
     ensure!(
         w > 0 && h > 0 && w as u64 * h as u64 <= 48_000_000 && w.max(h) <= 32768,
-        "图片超过 4800 万像素或边长超过 32768"
+        tr!("picture.too_large")
     );
     let mut reader = reader()?;
     let mut limits = Limits::default();
@@ -51,7 +52,7 @@ pub(super) fn load(bytes: &[u8]) -> Result<RgbaImage> {
     limits.max_image_width = Some(32768);
     limits.max_image_height = Some(32768);
     reader.limits(limits);
-    Ok(reader.decode().context("无法解码图片")?.into_rgba8())
+    Ok(reader.decode().context(tr!("picture.cannot_decode"))?.into_rgba8())
 }
 
 impl Pictures {
@@ -115,7 +116,7 @@ impl Pictures {
         let [left, right] = &self.images;
         let w = left.width().max(right.width());
         let h = left.height().max(right.height());
-        ensure!(u64::from(w) * u64::from(h) <= 52_000_000, "合并画布过大，请先缩小图片");
+        ensure!(u64::from(w) * u64::from(h) <= 52_000_000, tr!("picture.canvas_too_large"));
         let mut out = RgbaImage::new(w, h);
         let count = AtomicU64::new(0);
         let alpha = self.alpha.min(100) as u16;
@@ -154,15 +155,10 @@ impl Pictures {
     }
     pub fn description(&self) -> String {
         if self.single.is_some() {
-            return format!("{} × {} 像素", self.result.width(), self.result.height());
+            return tr!("picture.pixels", self.result.width(), self.result.height());
         }
         let n = u64::from(self.result.width()) * u64::from(self.result.height());
-        format!(
-            "{} 个像素不同  ·  {:.3}%   ·  容差 {}",
-            self.changed,
-            100. * self.changed as f64 / n.max(1) as f64,
-            self.tolerance
-        )
+        tr!("picture.summary", self.changed, 100. * self.changed as f64 / n.max(1) as f64, self.tolerance)
     }
     // 仅在导出时拼接原图。尺寸不同的部分保留透明，分界线和手柄不写入图片。
     fn wipe_image(&self) -> RgbaImage {

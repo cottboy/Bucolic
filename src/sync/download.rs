@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::Reader;
+use crate::tr;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -53,10 +54,10 @@ impl Download {
         let path = folder()?.join(format!("{id}.part"));
         let checkpoint = path.with_extension("json");
         if let Ok(meta) = fs::symlink_metadata(&path) {
-            ensure!(meta.is_file(), "续传文件不是普通文件");
+            ensure!(meta.is_file(), tr!("download.not_regular"));
         }
         let mut file = File::options().read(true).write(true).create(true).truncate(false).open(&path)?;
-        file.try_lock().context("这个文件正在下载，请等待任务完成")?;
+        file.try_lock().context(tr!("download.in_progress"))?;
         let mut hasher = blake3::Hasher::new();
         let saved = fs::metadata(&checkpoint)
             .ok()
@@ -97,7 +98,7 @@ impl Download {
     fn receive(&mut self, source: &FileRef, stamp: &Stamp, job: &Job) -> Result<u64> {
         let (mut remote, start) = source.store.read_from(&source.key, self.offset, stamp)?;
         if start != self.offset {
-            ensure!(start == 0, "续传位置不正确");
+            ensure!(start == 0, tr!("download.bad_offset"));
             self.reset()?;
         }
         let mut checkpoint = self.offset;
@@ -110,7 +111,7 @@ impl Download {
             }
             if n as u64 > stamp.size - self.offset {
                 self.reset()?;
-                anyhow::bail!("远端文件长度已改变");
+                anyhow::bail!(tr!("dav.length_changed"));
             }
             self.file.write_all(&buffer[..n])?;
             self.hasher.update(&buffer[..n]);
@@ -121,7 +122,7 @@ impl Download {
                 checkpoint = self.offset;
             }
         }
-        ensure!(self.offset == stamp.size, "远端提前断开，下载未完成");
+        ensure!(self.offset == stamp.size, tr!("download.disconnected"));
         Ok(start)
     }
 
@@ -156,7 +157,7 @@ impl Download {
                     self.save()?;
                     job.check()?;
                     if attempt == 2 {
-                        return Err(e.context("下载未完成，已保留进度，再次执行可续传"));
+                        return Err(e.context(tr!("download.incomplete")));
                     }
                 }
             }

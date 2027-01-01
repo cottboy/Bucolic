@@ -1,7 +1,9 @@
 mod search;
 use super::*;
+use bucolic::tr;
 use bucolic::{
     compare::{Status, canonical},
+    i18n::Language,
     job::workers,
     merge::Decision,
     model::{Kind, format_time, parent},
@@ -34,8 +36,15 @@ enum Sort {
 
 pub(super) struct Receipt {
     summary: String,
-    lines: Vec<String>,
+    lines: Vec<(String, ReceiptLine)>,
     retry: Option<Plan>,
+}
+
+#[derive(Clone, Copy)]
+enum ReceiptLine {
+    Failed,
+    Skipped,
+    Done,
 }
 struct FoldBand {
     rows: Vec<usize>,
@@ -311,18 +320,15 @@ impl FolderUi {
         if self.cmp.is_none() {
             return String::new();
         }
-        format!("显示 {} 项    已选 {} 项", self.visible.len(), self.selected.len())
+        tr!("folders.visible", self.visible.len(), self.selected.len())
     }
     pub fn summary(&self) -> String {
         let Some(cmp) = &self.cmp else { return String::new() };
         let s = &cmp.summary;
         if cmp.stores.iter().any(|s| s.location.is_empty()) {
-            return format!(
-                "{} 个文件，{} 个文件夹　·　{} 项无法读取　·　复用 {} 个目录",
-                s.files, s.folders, s.errors, s.cached
-            );
+            return tr!("folders.summary", s.files, s.folders, s.errors, s.cached);
         }
-        format!("{}   ·   {:.2} 秒   ·   复用 {} 个目录", s.describe(), s.elapsed_ms as f64 / 1000., s.cached)
+        tr!("folders.summary_cached", s.describe(), s.elapsed_ms as f64 / 1000., s.cached)
     }
     fn select(&mut self, pos: usize, shift: bool, control: bool) {
         let Some(&i) = self.visible.get(pos) else { return };
@@ -416,7 +422,7 @@ impl Tab {
             }
             self.run_task(
                 work,
-                "正在应用最新筛选和排序",
+                tr!("folders.applying"),
                 w,
                 cx,
                 move |_, _, _| {
@@ -459,7 +465,7 @@ impl Tab {
             return;
         }
         if self.stale(cx) {
-            self.fail("请先重新比较", cx);
+            self.fail(tr!("folders.compare_again_first"), cx);
             return;
         }
         let Some(cmp) = self.folders.cmp.clone() else { return };
@@ -469,13 +475,13 @@ impl Tab {
             self.folders.selected.clone()
         };
         if selection.is_empty() {
-            self.fail("请选择要核对的文件或文件夹，可用 Ctrl + A 全选", cx);
+            self.fail(tr!("folders.pick_verify"), cx);
             return;
         }
         let expand = !self.folders.filtered();
         self.run_task(
             Work::Read,
-            "正在核对内容",
+            tr!("folders.verifying"),
             w,
             cx,
             move |_, cfg, job| {
@@ -498,9 +504,9 @@ impl Tab {
                 s.folders.rebuild(&value(&s.search, cx));
                 s.folders.selected =
                     s.folders.visible.iter().filter(|v| selected.contains(v)).copied().collect();
-                s.info(format!("已核对 {n} 个文件，发现 {different} 个差异或异常"), cx);
+                s.info(tr!("folders.verified", n, different), cx);
                 if !errors.is_empty() {
-                    s.show(Dialog::Details("未能核对的文件".into(), errors), cx);
+                    s.show(Dialog::Details(tr!("folders.unverified").into(), errors), cx);
                 }
             },
         );
@@ -525,22 +531,22 @@ impl Tab {
             return;
         }
         if self.single.is_some() || self.issues.iter().any(Option::is_some) {
-            self.fail("同步前请先打开两侧的文件夹", cx);
+            self.fail(tr!("folders.open_both"), cx);
             return;
         }
         if self.mode == Mode::FolderMerge {
-            self.fail("合并会保留两份输入，请使用合并预览输出到独立位置", cx);
+            self.fail(tr!("folders.merge_keeps_inputs"), cx);
             return;
         }
         if self.stale(cx) {
-            self.fail("位置或规则已改变，请先重新比较", cx);
+            self.fail(tr!("folders.setup_changed"), cx);
             return;
         }
         let Some(cmp) = self.folders.cmp.as_ref() else { return };
         if matches!(strategy, Strategy::Remove(_) | Strategy::Move(_) | Strategy::Force(_))
             && self.folders.selected.is_empty()
         {
-            self.fail("请先选中要操作的项目", cx);
+            self.fail(tr!("folders.pick_first"), cx);
             return;
         }
         let selection = self.folders.scope();
@@ -552,11 +558,11 @@ impl Tab {
         match result {
             Ok(plan) if plan.operations.is_empty() => {
                 if plan.skipped.is_empty() {
-                    self.info("这个方向没有需要处理的文件", cx);
+                    self.info(tr!("folders.nothing_in_direction"), cx);
                 } else {
                     let entries =
                         plan.skipped.iter().map(|(i, r)| format!("{}    {r}", cmp.rows[*i].path)).collect();
-                    self.show(Dialog::Details("以下项目需要单独处理".into(), entries), cx);
+                    self.show(Dialog::Details(tr!("folders.need_separate").into(), entries), cx);
                 }
             }
             Ok(plan) => self.show(Dialog::Plan(Box::new(Review::new(plan, cmp))), cx),
@@ -567,7 +573,7 @@ impl Tab {
     fn execute_plan(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.stale(cx) {
             self.dismiss(w, cx);
-            self.fail("位置变动，请先重新比较", cx);
+            self.fail(tr!("folders.location_changed"), cx);
             return;
         }
         let Some(Dialog::Plan(review)) = self.modal.take() else { return };
@@ -583,29 +589,34 @@ impl Tab {
         let query = value(&self.search, cx);
         self.run_task(
             Work::Save,
-            "正在同步",
+            tr!("folders.syncing"),
             w,
             cx,
             move |_, settings, job| {
                 let mut cmp = cmp;
                 let result = plan.run(&cmp, &settings, &job)?;
                 let summary = result.summary();
-                let mut lines: Vec<_> =
-                    result.errors.iter().map(|(_, msg)| format!("未完成    {msg}")).collect();
+                let mut lines: Vec<_> = result
+                    .errors
+                    .iter()
+                    .map(|(_, msg)| (tr!("receipt.failed", msg), ReceiptLine::Failed))
+                    .collect();
                 lines.extend(
-                    plan.skipped.iter().map(|(i, msg)| format!("跳过    {}    {msg}", cmp.rows[*i].path)),
+                    plan.skipped.iter().map(|(i, msg)| {
+                        (tr!("receipt.skipped", cmp.rows[*i].path, msg), ReceiptLine::Skipped)
+                    }),
                 );
                 lines.extend(result.updates.iter().map(|u| {
                     let label = if u.moved {
-                        "移入"
+                        tr!("folders.moved_in")
                     } else if u.stamp.is_none() {
-                        "删除"
+                        tr!("folders.deleted")
                     } else if u.stamp.as_ref().is_some_and(|v| v.is_dir()) {
-                        "建目录"
+                        tr!("folders.mkdir")
                     } else {
-                        "写入"
+                        tr!("folders.write")
                     };
-                    format!("完成    {label}{}    {}", u.dest, u.path)
+                    (tr!("receipt.done", label, u.dest, u.path), ReceiptLine::Done)
                 }));
                 let retry = result.apply_plan(Arc::make_mut(&mut cmp), plan);
                 let failed = result.cancelled || !result.errors.is_empty();
@@ -643,13 +654,11 @@ impl Tab {
             cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
                 range
                     .filter_map(|i| data.lines.get(i))
-                    .map(|line| {
-                        let color = if line.starts_with("未完成") {
-                            p.red
-                        } else if line.starts_with("跳过") {
-                            p.amber
-                        } else {
-                            p.text
+                    .map(|(line, kind)| {
+                        let color = match kind {
+                            ReceiptLine::Failed => p.red,
+                            ReceiptLine::Skipped => p.amber,
+                            ReceiptLine::Done => p.text,
                         };
                         h().h(px(32.)).border_b_1().border_color(p.line).px(px(8.)).child(cut(
                             line.clone(),
@@ -676,34 +685,42 @@ impl Tab {
                     .child(self.preview_motion.list(&self.preview_scroll, cx))
                     .child(Scrollbar::vertical(&self.preview_scroll)),
             )
-            .when(receipt.retry.is_some(), |b| {
-                b.child(text("重试会再次核对原文件。若文件已经改变，请关闭并按 F5 重新比较。", 12., p.muted))
-            });
+            .when(receipt.retry.is_some(), |b| b.child(text(tr!("folders.retry_hint"), 12., p.muted)));
         let copy = receipt.clone();
         let mut footer = h()
             .gap(px(8.))
-            .child(btn("copy-receipt", "copy", "复制全部", Tone::Border, p).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy.lines.join("\r\n")))
-            }))
-            .child(self.cancel("关闭", p, cx));
+            .child(btn("copy-receipt", "copy", tr!("common.copy_all"), Tone::Border, p).on_click(
+                move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        copy.lines.iter().map(|(line, _)| line.as_str()).collect::<Vec<_>>().join("\r\n"),
+                    ))
+                },
+            ))
+            .child(self.cancel(tr!("common.close"), p, cx));
         if let Some(plan) = &receipt.retry {
             footer = footer.child(
-                btn("retry", "rotate-cw", format!("预览重试 {} 项", plan.operations.len()), Tone::Primary, p)
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        if s.stale(cx) {
-                            s.dismiss(w, cx);
-                            s.fail("位置或规则已变动，请重新比较", cx);
-                            return;
-                        }
-                        if let (Some(Dialog::Receipt(r)), Some(cmp)) = (&s.modal, &s.folders.cmp)
-                            && let Some(plan) = r.retry.clone()
-                        {
-                            s.show(Dialog::Plan(Box::new(Review::new(plan, cmp))), cx);
-                        }
-                    })),
+                btn(
+                    "retry",
+                    "rotate-cw",
+                    tr!("folders.preview_retry", plan.operations.len()),
+                    Tone::Primary,
+                    p,
+                )
+                .on_click(cx.listener(|s, _, w, cx| {
+                    if s.stale(cx) {
+                        s.dismiss(w, cx);
+                        s.fail(tr!("folders.setup_changed_now"), cx);
+                        return;
+                    }
+                    if let (Some(Dialog::Receipt(r)), Some(cmp)) = (&s.modal, &s.folders.cmp)
+                        && let Some(plan) = r.retry.clone()
+                    {
+                        s.show(Dialog::Plan(Box::new(Review::new(plan, cmp))), cx);
+                    }
+                })),
             );
         }
-        modal(770., "本次同步记录", p, body, footer)
+        modal(770., tr!("folders.sync_log"), p, body, footer)
     }
 
     fn choose_merge(&mut self, choice: Decision, w: &mut Window, cx: &mut Context<Self>) {
@@ -718,9 +735,9 @@ impl Tab {
             .is_some_and(|merge| selected.iter().any(|&i| matches!(merge.choices[i], Decision::Edited(_))))
         {
             self.confirm(
-                "替换手动合并的内容",
-                "所选范围中已有手动合并结果，改用这项选择后将替换这些结果。",
-                "替换",
+                tr!("folders.replace_manual"),
+                tr!("folders.replace_manual_detail"),
+                tr!("common.replace"),
                 w,
                 cx,
                 move |s, _, cx| s.apply_choice(choice, &selected, cx),
@@ -733,7 +750,7 @@ impl Tab {
     fn apply_choice(&mut self, choice: Decision, selected: &BTreeSet<usize>, cx: &mut Context<Self>) {
         if let (Some(merge), Some(cmp)) = (&mut self.folders.merge, &self.folders.cmp) {
             if selected.is_empty() {
-                self.fail("请先选择要处理的冲突或文件", cx);
+                self.fail(tr!("folders.pick_conflict"), cx);
                 return;
             }
             merge.choose(cmp, selected, choice);
@@ -741,7 +758,7 @@ impl Tab {
             let n = merge.conflicts();
             self.folders.rebuild(&value(&self.search, cx));
             cx.emit(TabEvent::Refresh);
-            self.info(format!("还剩 {n} 个冲突"), cx);
+            self.info(tr!("folders.conflicts_left", n), cx);
         }
     }
 
@@ -750,13 +767,13 @@ impl Tab {
             return;
         }
         if self.stale(cx) {
-            self.fail("请先按当前路径重新比较", cx);
+            self.fail(tr!("folders.compare_current_paths"), cx);
             return;
         }
         let (Some(cmp), Some(merge)) = (self.folders.cmp.clone(), self.folders.merge.clone()) else { return };
         if merge.conflicts() > 0 {
             self.set_filter(Filter::Issues, cx);
-            self.fail("请先处理剩余冲突", cx);
+            self.fail(tr!("folders.resolve_remaining"), cx);
             return;
         }
         if value(&self.output, cx).is_empty() {
@@ -772,7 +789,7 @@ impl Tab {
         }
         self.run_task(
             Work::Read,
-            "正在检查输出目录",
+            tr!("merge.checking_output"),
             w,
             cx,
             move |hub, settings, job| merge.plan(&cmp, hub.folder(&path, &settings)?, &job),
@@ -787,17 +804,17 @@ impl Tab {
         let Some(Dialog::MergePlan(plan)) = self.modal.take() else { return };
         let Some(cmp) = self.folders.cmp.clone() else { return };
         self.run(
-            "正在合并文件夹",
+            tr!("folders.merging"),
             w,
             cx,
             move |_, settings, job| plan.run(&cmp, &settings, &job),
             |s, errors, _, cx| {
                 if errors.is_empty() {
                     s.folders.unwritten = false;
-                    s.info("合并完成，已写入输出目录", cx);
+                    s.info(tr!("folders.merge_done"), cx);
                 } else {
-                    s.fail(format!("{} 个文件未能合并", errors.len()), cx);
-                    s.show(Dialog::Details("未完成的操作".into(), errors), cx);
+                    s.fail(tr!("folders.merge_failed_count", errors.len()), cx);
+                    s.show(Dialog::Details(tr!("folders.unfinished").into(), errors), cx);
                 }
             },
         );
@@ -927,7 +944,7 @@ impl Tab {
                 return;
             }
         }
-        self.info("当前列表没有其他差异文件", cx);
+        self.info(tr!("folders.no_more_differences"), cx);
     }
 
     pub(super) fn folder_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
@@ -1021,20 +1038,22 @@ impl Tab {
     }
 
     pub(super) fn folder_actions_inline(&self, w: &Window) -> bool {
-        self.has_folder_list() && w.viewport_size().width >= px(1280.)
+        // 英文按钮更宽，需要更大的窗口才放得下。
+        let least = if bucolic::i18n::language() == Language::En { 1500. } else { 1280. };
+        self.has_folder_list() && w.viewport_size().width >= px(least)
     }
 
     pub(super) fn folder_toolbar(&self, p: Palette, narrow: bool, cx: &mut Context<Self>) -> Div {
         let mut bar = h().gap(px(2.)).h(px(28.));
         if let Some(side) = self.single {
             return bar
-                .child(strong(format!("{side}预览"), 13., p.accent))
+                .child(strong(tr!("folders.side_preview", side), 13., p.accent))
                 .child(
-                    btn("add-other", "folder-open", format!("打开{}进行比较", side.other()), Tone::Ghost, p)
+                    btn("add-other", "folder-open", tr!("folders.open_other", side.other()), Tone::Ghost, p)
                         .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side.other()), w, cx))),
                 )
                 .child(
-                    btn("more", "ellipsis", "更多操作", Tone::Ghost, p)
+                    btn("more", "ellipsis", tr!("folders.more"), Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, _, cx| s.show(Dialog::More, cx))),
                 )
                 .child(flex());
@@ -1043,48 +1062,48 @@ impl Tab {
             let n = self.folders.merge.as_ref().map_or(0, FolderMerge::conflicts);
             bar = bar
                 .child(
-                    btn("take-left", "arrow-left", "取左侧", Tone::Ghost, p).on_click(
+                    btn("take-left", "arrow-left", tr!("merge.take_left"), Tone::Ghost, p).on_click(
                         cx.listener(|s, _, w, cx| s.choose_merge(Decision::Use(Side::Left), w, cx)),
                     ),
                 )
                 .child(
-                    btn("take-right", "arrow-right", "取右侧", Tone::Ghost, p).on_click(
+                    btn("take-right", "arrow-right", tr!("merge.take_right"), Tone::Ghost, p).on_click(
                         cx.listener(|s, _, w, cx| s.choose_merge(Decision::Use(Side::Right), w, cx)),
                     ),
                 )
                 .child(
-                    btn("skip-choice", "minus", "忽略", Tone::Ghost, p)
+                    btn("skip-choice", "minus", tr!("common.ignore"), Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.choose_merge(Decision::Skip, w, cx))),
                 )
                 .child(
                     btn(
                         "conflicts",
                         "triangle-alert",
-                        format!("待处理 {n}"),
+                        tr!("folders.pending", n),
                         if n == 0 { Tone::Ghost } else { Tone::Danger },
                         p,
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.set_filter(Filter::Issues, cx))),
                 )
                 .child(
-                    btn("do-merge", "git-merge", "合并预览", Tone::Primary, p)
+                    btn("do-merge", "git-merge", tr!("folders.merge_preview"), Tone::Primary, p)
                         .on_click(cx.listener(|s, _, w, cx| s.merge_propose(w, cx))),
                 );
         } else {
             bar = bar
                 .child(
-                    btn("copy-l", "arrow-left", "向左复制", Tone::Ghost, p)
+                    btn("copy-l", "arrow-left", tr!("folders.copy_left"), Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.propose(Strategy::Copy(Side::Right), w, cx))),
                 )
                 .child(
-                    btn("copy-r", "arrow-right", "向右复制", Tone::Ghost, p)
+                    btn("copy-r", "arrow-right", tr!("folders.copy_right"), Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.propose(Strategy::Copy(Side::Left), w, cx))),
                 )
                 .child(
                     btn(
                         "sync",
                         "refresh-cw",
-                        if narrow { "双向更新" } else { "双向更新较新文件" },
+                        if narrow { tr!("folders.both_ways") } else { tr!("strategy.newer") },
                         if self.mode == Mode::Sync { Tone::Primary } else { Tone::Ghost },
                         p,
                     )
@@ -1094,22 +1113,40 @@ impl Tab {
         bar.child(sep(p))
             .when(self.mode != Mode::FolderMerge, |b| {
                 b.child(
-                    btn("verify", "scan-search", "核对所选", Tone::Ghost, p)
+                    btn("verify", "scan-search", tr!("folders.verify_selected"), Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.verify_selected(w, cx))),
                 )
             })
             .child(
-                btn("more", "ellipsis", if narrow { "更多" } else { "更多操作" }, Tone::Ghost, p)
-                    .on_click(cx.listener(|s, _, _, cx| s.show(Dialog::More, cx))),
+                btn(
+                    "more",
+                    "ellipsis",
+                    if narrow { tr!("common.more") } else { tr!("folders.more") },
+                    Tone::Ghost,
+                    p,
+                )
+                .on_click(cx.listener(|s, _, _, cx| s.show(Dialog::More, cx))),
             )
             .child(flex())
             .child(
-                btn("prev-diff", "chevron-up", if narrow { "" } else { "上一处" }, Tone::Ghost, p)
-                    .on_click(cx.listener(|s, _, w, cx| s.folder_next(true, w, cx))),
+                btn(
+                    "prev-diff",
+                    "chevron-up",
+                    if narrow { "" } else { tr!("common.previous") },
+                    Tone::Ghost,
+                    p,
+                )
+                .on_click(cx.listener(|s, _, w, cx| s.folder_next(true, w, cx))),
             )
             .child(
-                btn("next-diff", "chevron-down", if narrow { "" } else { "下一处" }, Tone::Ghost, p)
-                    .on_click(cx.listener(|s, _, w, cx| s.folder_next(false, w, cx))),
+                btn(
+                    "next-diff",
+                    "chevron-down",
+                    if narrow { "" } else { tr!("common.next") },
+                    Tone::Ghost,
+                    p,
+                )
+                .on_click(cx.listener(|s, _, w, cx| s.folder_next(false, w, cx))),
             )
     }
 
@@ -1119,13 +1156,13 @@ impl Tab {
         if let Some(cmp) = &f.cmp {
             let r = &cmp.summary;
             for (i, (filter, label, n)) in [
-                (Filter::All, "全部", cmp.rows.len()),
-                (Filter::Diff, "差异", r.different()),
-                (Filter::Left, "仅左侧", r.left),
-                (Filter::Right, "仅右侧", r.right),
-                (Filter::Changed, "不同", r.changed),
-                (Filter::Same, "相同", r.same),
-                (Filter::Issues, "异常", r.errors + r.conflicts),
+                (Filter::All, tr!("common.all"), cmp.rows.len()),
+                (Filter::Diff, tr!("common.difference"), r.different()),
+                (Filter::Left, tr!("status.left_only"), r.left),
+                (Filter::Right, tr!("status.right_only"), r.right),
+                (Filter::Changed, tr!("status.different"), r.changed),
+                (Filter::Same, tr!("status.same"), r.same),
+                (Filter::Issues, tr!("folders.issues"), r.errors + r.conflicts),
             ]
             .into_iter()
             .enumerate()
@@ -1163,20 +1200,26 @@ impl Tab {
                     compact_input(&self.search, p).prefix(icon("search", 14., p.muted)).cleanable(true),
                 ))
                 .child(sep(p))
-                .child(chip("tree-mode", if flat { "切换树形" } else { "平铺路径" }, flat, p).on_click(
-                    cx.listener(move |s, _, _, cx| {
+                .child(
+                    chip(
+                        "tree-mode",
+                        if flat { tr!("folders.tree_view") } else { tr!("folders.flat_view") },
+                        flat,
+                        p,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
                         s.folders.sort = if flat { Sort::Tree } else { Sort::Name };
                         s.folders.reverse = false;
                         s.folders.rebuild(&value(&s.search, cx));
                         cx.notify();
-                    }),
-                ))
+                    })),
+                )
                 .when(!f.branches.is_empty() && self.options.recursive, |b| {
                     b.child(
                         btn(
                             "toggle-all",
                             if collapsed { "chevrons-down-up" } else { "chevrons-up-down" },
-                            if collapsed { "全部展开" } else { "全部折叠" },
+                            if collapsed { tr!("folders.expand_all") } else { tr!("folders.collapse_all") },
                             Tone::Ghost,
                             p,
                         )
@@ -1210,17 +1253,25 @@ impl Tab {
                 .when(s == self.side, |b| b.bg(p.pane))
                 .child(sortable(
                     if left { "ln" } else { "rn" },
-                    if left { "左侧名称" } else { "右侧名称" },
+                    if left { tr!("folders.left_name") } else { tr!("folders.right_name") },
                     0.,
                     Sort::Name,
                     f,
                     p,
                     cx,
                 ))
-                .child(sortable(if left { "ls" } else { "rs" }, "大小", 74., Sort::Size(s), f, p, cx))
+                .child(sortable(
+                    if left { "ls" } else { "rs" },
+                    tr!("common.size"),
+                    74.,
+                    Sort::Size(s),
+                    f,
+                    p,
+                    cx,
+                ))
                 .child(sortable(
                     if left { "lt" } else { "rt" },
-                    "修改时间",
+                    tr!("common.modified"),
                     if narrow { 80. } else { 138. },
                     Sort::Time(s),
                     f,
@@ -1237,7 +1288,11 @@ impl Tab {
             .child(
                 sortable(
                     "state",
-                    if self.mode == Mode::FolderMerge { "合并方式" } else { "比较结果" },
+                    if self.mode == Mode::FolderMerge {
+                        tr!("folders.merge_method")
+                    } else {
+                        tr!("folders.result")
+                    },
                     MIDDLE,
                     Sort::State,
                     f,
@@ -1282,7 +1337,7 @@ impl Tab {
         let status = if ancestor {
             ""
         } else if issue {
-            "读取失败"
+            tr!("status.read_failed")
         } else if let Some(m) = &f.merge {
             m.choices[index].label()
         } else {
@@ -1352,7 +1407,7 @@ impl Tab {
                         h().id("read-error")
                             .gap(px(4.))
                             .child(icon("circle-alert", 14., p.red))
-                            .child(cut(format!("无法读取 · {message}"), detail_size, p.red))
+                            .child(cut(tr!("folders.unreadable", message), detail_size, p.red))
                             .w(px(if narrow { 160. } else { 230. }))
                             .flex_shrink_0()
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -1509,17 +1564,17 @@ impl Tab {
                             color,
                         )))
                         .child(strong(
-                            if shown { compact_path(&path, 36) } else { format!("选择{side}文件夹") },
+                            if shown { compact_path(&path, 36) } else { tr!("folders.choose_side", side) },
                             17.,
                             p.text,
                         ))
                         .child(text(
                             if self.issues[side.index()].is_some() {
-                                "请检查访问权限或更换位置"
+                                tr!("folders.check_access")
                             } else if shown {
-                                "已选择，准备比较"
+                                tr!("folders.selected_ready")
                             } else {
-                                "也可以拖入文件夹，或使用远端连接"
+                                tr!("folders.drop_hint")
                             },
                             13.,
                             p.muted,
@@ -1531,7 +1586,11 @@ impl Tab {
                                     btn(
                                         ("pick-folder", side.index()),
                                         "folder-open",
-                                        if shown { "更换文件夹" } else { "选择文件夹" },
+                                        if shown {
+                                            tr!("folders.change_folder")
+                                        } else {
+                                            tr!("common.choose_folder")
+                                        },
                                         Tone::Border,
                                         p,
                                     )
@@ -1540,10 +1599,16 @@ impl Tab {
                                     ),
                                 )
                                 .child(
-                                    btn(("pick-cloud", side.index()), "cloud", "远端连接", Tone::Border, p)
-                                        .on_click(
-                                            cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx)),
-                                        ),
+                                    btn(
+                                        ("pick-cloud", side.index()),
+                                        "cloud",
+                                        tr!("nav.remote"),
+                                        Tone::Border,
+                                        p,
+                                    )
+                                    .on_click(
+                                        cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx)),
+                                    ),
                                 ),
                         )
                         .on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
@@ -1559,12 +1624,7 @@ impl Tab {
         }
         root = root.child(self.filters(p, narrow, cx)).child(self.columns(p, narrow, cx));
         if self.folders.visible.is_empty() {
-            return root.child(empty(
-                "list-filter",
-                "没有匹配的项目",
-                "目录为空，或没有符合当前筛选的项目。",
-                p,
-            ));
+            return root.child(empty("list-filter", tr!("browser.no_matches"), tr!("folders.empty"), p));
         }
         // 底色延伸到列表末尾，短目录和展开动画都能看清当前一侧。
         let mut area = v().relative().flex_1().overflow_hidden();
@@ -1669,11 +1729,11 @@ impl Tab {
                                 .child(
                                     text(
                                         if op.overwrite() {
-                                            "覆盖"
+                                            tr!("common.overwrite")
                                         } else if op.removes() {
-                                            "移除"
+                                            tr!("common.remove")
                                         } else {
-                                            "新增"
+                                            tr!("common.add_new")
                                         },
                                         12.,
                                         color,
@@ -1687,7 +1747,7 @@ impl Tab {
                                     if matches!(op.action, Action::Mkdir(_))
                                         || op.old.as_ref().is_some_and(|t| t.is_dir())
                                     {
-                                        "文件夹".into()
+                                        tr!("common.folder").into()
                                     } else {
                                         format_size(op.source.as_ref().map_or_else(
                                             || op.old.as_ref().map_or(0, |s| s.size),
@@ -1711,7 +1771,7 @@ impl Tab {
                                 .and_then(|cmp| cmp.rows.get(*idx))
                                 .map_or("", |r| r.path.as_str());
                             row = row
-                                .child(text("跳过", 12., p.amber))
+                                .child(text(tr!("folders.skip"), 12., p.amber))
                                 .child(cut(format!("{path}    {reason}"), 12., p.muted).flex_1());
                         }
                         row
@@ -1721,33 +1781,38 @@ impl Tab {
         )
         .track_scroll(&self.preview_scroll)
         .size_full();
-        let mut controls = h().gap(px(8.)).child(check("all-operations", "全选", review.all(), p).on_click(
-            cx.listener(|s, _, _, cx| {
-                if let Some(Dialog::Plan(r)) = &mut s.modal {
-                    r.select_all(!r.all());
-                    cx.notify();
-                }
-            }),
-        ));
-        if !matches!(review.plan.strategy, Strategy::Move(_) | Strategy::Remove(_)) {
-            controls = controls.child(btn("only-new", "file-plus", "仅新增", Tone::Border, p).on_click(
-                cx.listener(|s, _, _, cx| {
+        let mut controls = h().gap(px(8.)).child(
+            check("all-operations", tr!("common.select_all"), review.all(), p).on_click(cx.listener(
+                |s, _, _, cx| {
                     if let Some(Dialog::Plan(r)) = &mut s.modal {
-                        r.new_files_only();
+                        r.select_all(!r.all());
                         cx.notify();
                     }
-                }),
-            ));
+                },
+            )),
+        );
+        if !matches!(review.plan.strategy, Strategy::Move(_) | Strategy::Remove(_)) {
+            controls = controls.child(
+                btn("only-new", "file-plus", tr!("folders.only_new"), Tone::Border, p).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        if let Some(Dialog::Plan(r)) = &mut s.modal {
+                            r.new_files_only();
+                            cx.notify();
+                        }
+                    },
+                )),
+            );
             if matches!(review.plan.strategy, Strategy::Mirror(_)) {
-                controls =
-                    controls.child(btn("no-deletes", "shield", "取消删除项", Tone::Border, p).on_click(
+                controls = controls.child(
+                    btn("no-deletes", "shield", tr!("folders.no_deletes"), Tone::Border, p).on_click(
                         cx.listener(|s, _, _, cx| {
                             if let Some(Dialog::Plan(r)) = &mut s.modal {
                                 r.no_removals();
                                 cx.notify();
                             }
                         }),
-                    ));
+                    ),
+                );
             }
         }
         let body = v()
@@ -1755,11 +1820,7 @@ impl Tab {
             .flex_shrink_0()
             .child(strong(review.summary(), 13., p.text))
             .child(controls.child(flex()).child(text(
-                if backed {
-                    "覆盖和删除前会先在本机备份。"
-                } else {
-                    "已关闭备份，覆盖或删除后可能无法恢复。"
-                },
+                if backed { tr!("folders.backup_on") } else { tr!("folders.backup_off") },
                 12.5,
                 if backed { p.muted } else { p.red },
             )))
@@ -1773,25 +1834,21 @@ impl Tab {
                     .child(self.preview_motion.list(&self.preview_scroll, cx))
                     .child(Scrollbar::vertical(&self.preview_scroll)),
             )
-            .child(text(
-                "点击一行可勾选或取消，只执行勾选的操作。选择文件夹会同时选择其中的项目。",
-                12.,
-                p.muted,
-            ));
-        let mut footer = h().gap(px(10.)).child(self.cancel("取消", p, cx));
+            .child(text(tr!("folders.review_hint"), 12., p.muted));
+        let mut footer = h().gap(px(10.)).child(self.cancel(tr!("common.cancel"), p, cx));
         if review.any() {
             footer = footer.child(
                 btn(
                     "commit",
                     "check",
-                    if dangerous { "确认执行（含删除）" } else { "确认执行" },
+                    if dangerous { tr!("folders.run_with_delete") } else { tr!("folders.run") },
                     if dangerous { Tone::Destructive } else { Tone::Primary },
                     p,
                 )
                 .on_click(cx.listener(|s, _, w, cx| s.execute_plan(w, cx))),
             );
         }
-        modal(800., &format!("同步预览    ·    {}", review.plan.strategy.label()), p, body, footer)
+        modal(800., &tr!("folders.sync_preview", review.plan.strategy.label()), p, body, footer)
     }
 
     pub(super) fn merge_preview(
@@ -1817,7 +1874,7 @@ impl Tab {
                             .child(text(f.decision.label(), 12., p.accent).w(px(70.)))
                             .child(cut(f.key.clone(), 13., p.text).flex_1())
                             .child(text(
-                                if f.old.is_some() { "覆盖" } else { "新增" },
+                                if f.old.is_some() { tr!("common.overwrite") } else { tr!("common.add_new") },
                                 12.,
                                 if f.old.is_some() { p.amber } else { p.green },
                             ))
@@ -1829,10 +1886,10 @@ impl Tab {
         .size_full();
         modal(
             715.,
-            "合并预览",
+            tr!("folders.merge_preview"),
             p,
             v().gap(px(12.))
-                .child(text(format!("输出到    {}", plan.target.location), 13., p.muted))
+                .child(text(tr!("folders.output_to", plan.target.location), 13., p.muted))
                 .child(strong(plan.summary(), 14., p.text))
                 .child(
                     v().h(px(260.))
@@ -1842,8 +1899,8 @@ impl Tab {
                         .child(self.preview_motion.list(&self.preview_scroll, cx))
                         .child(Scrollbar::vertical(&self.preview_scroll)),
                 ),
-            h().gap(px(9.)).child(self.cancel("取消", p, cx)).child(
-                btn("merge", "git-merge", "确认合并", Tone::Primary, p)
+            h().gap(px(9.)).child(self.cancel(tr!("common.cancel"), p, cx)).child(
+                btn("merge", "git-merge", tr!("folders.confirm_merge"), Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.execute_merge(w, cx))),
             ),
         )
@@ -1857,11 +1914,11 @@ impl Tab {
         let Some(cmp) = self.folders.cmp.clone() else { return };
         let side = self.side;
         let (label, name, ext) = match kind {
-            0 => ("导出比较报告", "文件夹比较.html", "html"),
-            1 => ("导出表格", "文件夹比较.csv", "csv"),
-            2 => ("保存目录快照", "目录快照.bcsnap", "bcsnap"),
-            3 => ("打包成 ZIP", "文件备份.zip", "zip"),
-            _ => ("导出比较结果", "文件夹比较.json", "json"),
+            0 => (tr!("actions.export_report"), tr!("folders.report_html_name"), "html"),
+            1 => (tr!("folders.export_table"), tr!("folders.report_csv_name"), "csv"),
+            2 => (tr!("folders.save_snapshot"), tr!("folders.snapshot_name"), "bcsnap"),
+            3 => (tr!("folders.pack_zip"), tr!("folders.zip_name"), "zip"),
+            _ => (tr!("folders.export_results"), tr!("folders.report_json_name"), "json"),
         };
         picker(
             rfd::AsyncFileDialog::new().set_title(label).set_file_name(name).add_filter(label, &[ext]),
@@ -1870,7 +1927,7 @@ impl Tab {
             cx,
             move |s, path, w, cx| {
                 s.run(
-                    "正在导出",
+                    tr!("folders.exporting"),
                     w,
                     cx,
                     move |_, _, job| {
@@ -1881,7 +1938,7 @@ impl Tab {
                         }
                         Ok(path)
                     },
-                    |s, path, _, cx| s.info(format!("已保存到 {}", path.display()), cx),
+                    |s, path, _, cx| s.info(tr!("actions.saved_to", path.display()), cx),
                 );
             },
         );
@@ -1892,13 +1949,13 @@ impl Tab {
         self.dismiss(w, cx);
         self.run_task(
             Work::Read,
-            "正在查找重复文件",
+            tr!("folders.finding_duplicates"),
             w,
             cx,
             move |_, cfg, job| workers(cfg.workers)?.install(|| cmp.duplicates(&job)),
             |s, groups, _, cx| {
                 let n = groups.len();
-                s.info(format!("找到 {n} 组相同内容"), cx);
+                s.info(tr!("folders.duplicates_found", n), cx);
                 if n > 0 {
                     let lines = groups
                         .iter()
@@ -1906,10 +1963,10 @@ impl Tab {
                         .map(|(i, g)| {
                             let names =
                                 g.iter().map(|(side, path)| format!("{side}    {path}")).collect::<Vec<_>>();
-                            format!("第 {} 组\n{}", i + 1, names.join("\n"))
+                            tr!("folders.duplicate_group", i + 1, names.join("\n"))
                         })
                         .collect();
-                    s.show(Dialog::Details("相同内容与可能改名的文件".into(), lines), cx);
+                    s.show(Dialog::Details(tr!("folders.duplicates_title").into(), lines), cx);
                 }
             },
         );
@@ -1921,28 +1978,28 @@ impl Tab {
             return;
         }
         if self.mode == Mode::FolderMerge {
-            self.fail("合并时保留两份原稿，请在文件夹比较里改名", cx);
+            self.fail(tr!("folders.rename_in_compare"), cx);
             return;
         }
         if self.folders.selected.len() != 1 {
-            self.fail("请只选择一个项目", cx);
+            self.fail(tr!("folders.pick_one"), cx);
             return;
         }
         let Some(cmp) = &self.folders.cmp else { return };
         let idx = *self.folders.selected.first().unwrap();
         if self.folders.ancestors.contains(&idx) {
-            self.fail("请先清除筛选再重命名上级文件夹", cx);
+            self.fail(tr!("folders.clear_filter_parent"), cx);
             return;
         }
         if cmp.rows[idx].status == Status::Error {
-            self.fail("无法访问的项目不能重命名", cx);
+            self.fail(tr!("folders.cannot_rename"), cx);
             return;
         }
         let Some(item) = cmp.rows[idx].item(self.side) else {
-            self.fail("这一侧没有文件", cx);
+            self.fail(tr!("folders.no_file_side"), cx);
             return;
         };
-        let f = field(leaf(&item.path), "新名称", w, cx);
+        let f = field(leaf(&item.path), tr!("folders.new_name"), w, cx);
         f.update(cx, |f, cx| f.focus(w, cx));
         self.show(Dialog::Rename(self.side, idx, f), cx);
     }
@@ -1958,21 +2015,21 @@ impl Tab {
         let field = f.clone();
         modal(
             490.,
-            &format!("重命名{side}项目"),
+            &tr!("folders.rename_side", side),
             p,
-            input("新名称", f, p),
-            h().gap(px(8.)).child(self.cancel("取消", p, cx)).child(
-                btn("do-rename", "check", "重命名", Tone::Primary, p).on_click(cx.listener(
+            input(tr!("folders.new_name"), f, p),
+            h().gap(px(8.)).child(self.cancel(tr!("common.cancel"), p, cx)).child(
+                btn("do-rename", "check", tr!("common.rename"), Tone::Primary, p).on_click(cx.listener(
                     move |s, _, w, cx| {
                         let name = value(&field, cx);
                         s.dismiss(w, cx);
                         let Some(cmp) = s.folders.cmp.clone() else { return };
                         if s.stale(cx) {
-                            s.fail("请刷新后再操作", cx);
+                            s.fail(tr!("folders.refresh_first"), cx);
                             return;
                         }
                         s.run(
-                            "正在重命名",
+                            tr!("folders.renaming"),
                             w,
                             cx,
                             move |_, _, _| {
@@ -1994,7 +2051,7 @@ impl Tab {
             && self.single.is_none()
             && self.issues.iter().all(Option::is_none);
         if editing {
-            body = body.child(strong("同步方式", 14., p.text));
+            body = body.child(strong(tr!("folders.sync_direction"), 14., p.text));
             let mut index = 0usize;
             for pair in [
                 [Strategy::Force(Side::Left), Strategy::Force(Side::Right)],
@@ -2020,12 +2077,10 @@ impl Tab {
                 }
                 body = body.child(row);
             }
-            body = body
-                .child(text("镜像会删除目标中多出来的项目，执行前可查看清单。", 12.5, p.amber))
-                .child(rule(p));
+            body = body.child(text(tr!("folders.mirror_warning"), 12.5, p.amber)).child(rule(p));
         }
         body = body
-            .child(strong(format!("文件操作    ·    当前为{side}"), 14., p.text))
+            .child(strong(tr!("actions.file_tools_title", side), 14., p.text))
             .child(
                 h().gap(px(8.))
                     .when(editing, |b| {
@@ -2033,14 +2088,14 @@ impl Tab {
                             btn(
                                 "copy-other",
                                 if side == Side::Left { "arrow-right" } else { "arrow-left" },
-                                format!("复制到{}", side.other()),
+                                tr!("folders.copy_to", side.other()),
                                 Tone::Border,
                                 p,
                             )
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if s.folders.selected.is_empty() {
                                     s.dismiss(w, cx);
-                                    s.fail("请先选中要复制的文件或文件夹", cx);
+                                    s.fail(tr!("folders.pick_copy"), cx);
                                     return;
                                 }
                                 s.propose(Strategy::Copy(side), w, cx);
@@ -2053,7 +2108,7 @@ impl Tab {
                                 ),
                         )
                         .child(
-                            btn("rename", "pencil", "重命名", Tone::Border, p)
+                            btn("rename", "pencil", tr!("common.rename"), Tone::Border, p)
                                 .on_click(cx.listener(|s, _, w, cx| s.rename_current(w, cx))),
                         )
                         .child(
@@ -2062,8 +2117,8 @@ impl Tab {
                             ),
                         )
                     })
-                    .child(btn("copy-path", "copy", "复制路径", Tone::Border, p).on_click(cx.listener(
-                        move |s, _, w, cx| {
+                    .child(btn("copy-path", "copy", tr!("folders.copy_path"), Tone::Border, p).on_click(
+                        cx.listener(move |s, _, w, cx| {
                             if let Some(cmp) = &s.folders.cmp {
                                 let paths = s
                                     .folders
@@ -2077,53 +2132,57 @@ impl Tab {
                                 }
                             }
                             s.dismiss(w, cx);
-                        },
-                    ))),
+                        }),
+                    )),
             )
             .child(
                 h().gap(px(8.))
-                    .child(btn("ignore", "eye-off", "忽略所选", Tone::Border, p).on_click(cx.listener(
-                        |s, _, w, cx| {
+                    .child(btn("ignore", "eye-off", tr!("folders.hide_selected"), Tone::Border, p).on_click(
+                        cx.listener(|s, _, w, cx| {
                             s.folders.ignore_selected();
                             s.folders.rebuild(&value(&s.search, cx));
                             s.dismiss(w, cx);
-                        },
-                    )))
-                    .child(btn("unignore", "eye", "恢复显示", Tone::Border, p).on_click(cx.listener(
-                        |s, _, w, cx| {
+                        }),
+                    ))
+                    .child(btn("unignore", "eye", tr!("folders.show_hidden"), Tone::Border, p).on_click(
+                        cx.listener(|s, _, w, cx| {
                             s.folders.ignored.clear();
                             s.folders.rebuild(&value(&s.search, cx));
                             s.dismiss(w, cx);
-                        },
-                    )))
+                        }),
+                    ))
                     .child(
-                        btn("duplicates", "scan-search", "重复与改名检查", Tone::Border, p)
+                        btn("duplicates", "scan-search", tr!("folders.duplicates_check"), Tone::Border, p)
                             .on_click(cx.listener(|s, _, w, cx| s.find_duplicates(w, cx))),
                     ),
             )
             .child(
                 h().gap(px(8.))
                     .child(
-                        btn("find-in-files", "search", "查找文件内容", Tone::Border, p)
+                        btn("find-in-files", "search", tr!("search.find_in_files"), Tone::Border, p)
                             .on_click(cx.listener(|s, _, w, cx| s.find_form(w, cx))),
                     )
                     .child(
-                        btn("different-dirs", "file-search", "跨目录找同名文件", Tone::Border, p)
+                        btn("different-dirs", "file-search", tr!("folders.same_names"), Tone::Border, p)
                             .on_click(cx.listener(|s, _, _, cx| s.show_moved(cx))),
                     )
                     .child(
-                        btn("compare-chosen", "columns-2", "比较选中的两份", Tone::Border, p)
+                        btn("compare-chosen", "columns-2", tr!("folders.compare_two"), Tone::Border, p)
                             .on_click(cx.listener(|s, _, w, cx| s.pair_selection(w, cx))),
                     ),
             )
             .child(rule(p))
-            .child(strong("报告和备份", 14., p.text));
+            .child(strong(tr!("folders.reports_backups"), 14., p.text));
         for group in [
-            [(0, "file-text", "网页报告"), (1, "sheet", "CSV 表格"), (4, "braces", "JSON 数据")],
             [
-                (2, "camera", "保存当前侧快照"),
-                (3, "archive", "当前侧打包为 ZIP"),
-                (5, "list", "查看选中详情"),
+                (0, "file-text", tr!("actions.html_report")),
+                (1, "sheet", tr!("folders.csv_table")),
+                (4, "braces", tr!("actions.json_data")),
+            ],
+            [
+                (2, "camera", tr!("folders.snapshot_side")),
+                (3, "archive", tr!("folders.zip_side")),
+                (5, "list", tr!("folders.selected_details")),
             ],
         ] {
             let mut row = h().gap(px(9.));
@@ -2153,14 +2212,14 @@ impl Tab {
                                     format!("{}    {}    {}", row.display_path(), row.status_label(), reason)
                                 })
                                 .collect();
-                            s.show(Dialog::Details("项目详情".into(), details), cx);
+                            s.show(Dialog::Details(tr!("folders.item_details").into(), details), cx);
                         }
                     }),
                 ));
             }
             body = body.child(row);
         }
-        modal(644., "更多操作", p, body, self.cancel("关闭", p, cx))
+        modal(644., tr!("folders.more"), p, body, self.cancel(tr!("common.close"), p, cx))
     }
 }
 
@@ -2196,7 +2255,7 @@ impl Tab {
         for (index, side) in found {
             let row = &mut cmp.rows[index];
             row.status = Status::Error;
-            row.detail = format!("{side}无法读取 · {reason}");
+            row.detail = tr!("folders.side_unreadable", side, reason);
         }
         cmp.summarize();
         self.folders.receipt = None;
@@ -2234,7 +2293,7 @@ impl Tab {
         self.modal = None;
         self.folders.receipt = None;
         self.run(
-            "正在更新已保存文件",
+            tr!("folders.updating_saved"),
             w,
             cx,
             move |hub, settings, job| {
@@ -2265,13 +2324,13 @@ impl Tab {
                     s.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
                 }
                 if failures.is_empty() {
-                    s.info(format!("已更新 {} 个文件    {}", indices.len(), s.folders.summary()), cx);
+                    s.info(tr!("folders.updated", indices.len(), s.folders.summary()), cx);
                     if !s.folders.changed_in_tabs.is_empty() {
                         s.refresh_written(w, cx);
                     }
                 } else {
-                    s.fail("有文件未能重新核对，请刷新", cx);
-                    s.show(Dialog::Details("文件更新失败".into(), failures), cx);
+                    s.fail(tr!("folders.reverify_failed"), cx);
+                    s.show(Dialog::Details(tr!("folders.update_failed").into(), failures), cx);
                 }
             },
         );
@@ -2285,37 +2344,28 @@ impl Tab {
         bytes: Arc<[u8]>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        anyhow::ensure!(
-            !self.working() && !self.stale(cx),
-            "文件夹任务正在运行或位置已变更，请等待或重新比较"
-        );
+        anyhow::ensure!(!self.working() && !self.stale(cx), tr!("folders.task_running"));
         let Some(cmp) = &self.folders.cmp else {
-            return Err(anyhow!("文件夹比较已关闭"));
+            return Err(anyhow!(tr!("folders.compare_closed")));
         };
-        anyhow::ensure!(
-            link.comparison.ptr_eq(&Arc::downgrade(cmp)),
-            "文件夹已经重新比较，请先单独保存编辑结果"
-        );
+        anyhow::ensure!(link.comparison.ptr_eq(&Arc::downgrade(cmp)), tr!("folders.save_edits_first"));
         let Some(merge) = &mut self.folders.merge else {
-            return Err(anyhow!("原合并任务已关闭"));
+            return Err(anyhow!(tr!("folders.merge_closed")));
         };
-        let current = merge.choices.get_mut(link.index).ok_or_else(|| anyhow!("原来的文件已不在清单中"))?;
+        let current = merge.choices.get_mut(link.index).ok_or_else(|| anyhow!(tr!("folders.file_gone")))?;
         let unchanged = match (&current, &link.previous) {
             (Decision::Edited(old), Some(previous)) => Arc::ptr_eq(old, previous),
             (Decision::Edited(_), None) | (_, Some(_)) => false,
             _ => true,
         };
-        anyhow::ensure!(unchanged, "另一处已修改此文件的合并方案，请单独保存后重新打开");
+        anyhow::ensure!(unchanged, tr!("folders.choice_changed"));
         *current = Decision::Edited(bytes);
         self.folders.unwritten = true;
         self.modal = None;
         let remaining = merge.conflicts();
         let name = cmp.rows[link.index].path.clone();
         self.folders.rebuild(&value(&self.search, cx));
-        self.info(
-            format!("已接收「{name}」的手动修改，还剩 {remaining} 个冲突。请点“合并预览”写入输出目录。"),
-            cx,
-        );
+        self.info(tr!("folders.manual_accepted", name, remaining), cx);
         cx.emit(TabEvent::Refresh);
         Ok(())
     }

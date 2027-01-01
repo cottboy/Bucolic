@@ -1,5 +1,6 @@
 use super::{Backend, Listing, Reader, check_expected};
 use crate::model::{Kind, Stamp, millis};
+use crate::tr;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, Metadata},
@@ -43,7 +44,7 @@ fn stamp(meta: Metadata) -> Stamp {
 impl Local {
     pub fn new(root: &Path) -> Result<Self> {
         let root = fs::canonicalize(root)?;
-        ensure!(root.is_dir(), "该位置不是文件夹");
+        ensure!(root.is_dir(), tr!("local.not_folder"));
         // 在后台打开目录时只查询一次磁盘规则，写入预览和占用检查使用同一结果。
         #[cfg(target_os = "macos")]
         let case_sensitive = {
@@ -73,7 +74,7 @@ impl Local {
             path.push(name);
             if parts.peek().is_some() {
                 match fs::symlink_metadata(&path) {
-                    Ok(m) => ensure!(stamp(m).is_dir(), "路径中包含链接或非目录项，已停止访问"),
+                    Ok(m) => ensure!(stamp(m).is_dir(), tr!("local.link_in_path")),
                     Err(e) if e.kind() == ErrorKind::NotFound => break,
                     Err(e) => return Err(e.into()),
                 }
@@ -84,7 +85,7 @@ impl Local {
 
     fn open_file(&self, key: &str) -> Result<File> {
         let path = self.path(key)?;
-        ensure!(stamp(fs::symlink_metadata(&path)?).file(), "不能读取链接或目录");
+        ensure!(stamp(fs::symlink_metadata(&path)?).file(), tr!("local.not_regular"));
         let mut options = File::options();
         options.read(true);
         #[cfg(windows)]
@@ -98,7 +99,7 @@ impl Local {
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let file = options.open(path)?;
-        ensure!(stamp(file.metadata()?).file(), "文件类型发生了变化，已停止读取");
+        ensure!(stamp(file.metadata()?).file(), tr!("local.type_changed"));
         Ok(file)
     }
 }
@@ -109,7 +110,7 @@ impl Backend for Local {
     }
     fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing> {
         let path = self.path(key)?;
-        ensure!(stamp(fs::symlink_metadata(&path)?).is_dir(), "已跳过目录链接");
+        ensure!(stamp(fs::symlink_metadata(&path)?).is_dir(), tr!("local.folder_link_skipped"));
         let mut out = Listing::new();
         for (i, item) in fs::read_dir(&path)?.enumerate() {
             if let Some(job) = job {
@@ -118,10 +119,7 @@ impl Backend for Local {
             let item = match item {
                 Ok(item) => item,
                 Err(e) => {
-                    out.insert(
-                        format!("无法读取的项目 #{}", i + 1),
-                        Stamp::unavailable(false, e.to_string()),
-                    );
+                    out.insert(tr!("local.unreadable_item", i + 1), Stamp::unavailable(false, e.to_string()));
                     continue;
                 }
             };
@@ -133,9 +131,10 @@ impl Backend for Local {
                     });
                     (name, info)
                 }
-                Err(name) => {
-                    (name.to_string_lossy().into_owned(), Stamp::unavailable(false, "无法识别文件名"))
-                }
+                Err(name) => (
+                    name.to_string_lossy().into_owned(),
+                    Stamp::unavailable(false, tr!("local.unreadable_name")),
+                ),
             };
             out.insert(name, info);
         }
@@ -164,19 +163,19 @@ impl Backend for Local {
 
     fn write(&self, key: &str, mut data: Reader, source: &Stamp, expected: Option<&Stamp>) -> Result<()> {
         let dest = self.path(key)?;
-        let dir = dest.parent().context("找不到上级目录")?;
+        let dir = dest.parent().context(tr!("local.no_parent"))?;
         let mut f = tempfile::Builder::new().prefix(".bucolic-").tempfile_in(dir)?;
         let copied = io::copy(&mut data, &mut f)?;
-        ensure!(copied == source.size, "读取长度变化，原文件未被覆盖");
+        ensure!(copied == source.size, tr!("local.length_changed"));
         f.flush()?;
         if source.modified != 0 {
             let timestamp =
-                chrono::DateTime::from_timestamp_millis(source.modified).context("文件时间无法识别")?;
+                chrono::DateTime::from_timestamp_millis(source.modified).context(tr!("local.bad_time"))?;
             f.as_file().set_modified(timestamp.into())?;
         }
         if let Some(_old) = expected {
             let permissions = fs::symlink_metadata(&dest)?.permissions();
-            ensure!(!permissions.readonly(), "文件为只读，不能覆盖");
+            ensure!(!permissions.readonly(), tr!("local.readonly"));
             #[cfg(unix)]
             let permissions = {
                 use std::os::unix::fs::PermissionsExt;
@@ -266,20 +265,20 @@ pub fn smb_root(profile: &crate::config::Profile) -> Result<PathBuf> {
                 && u.port().is_none()
                 && u.query().is_none()
                 && u.fragment().is_none(),
-            "请单独填写账号和密码，SMB 地址只填写主机和共享路径"
+            tr!("local.smb_credentials")
         );
-        let host = u.host_str().context("请填写共享主机")?;
+        let host = u.host_str().context(tr!("local.share_host_required"))?;
         let decoded = percent_encoding::percent_decode_str(u.path()).decode_utf8()?;
         format!(r"\\{host}{}", decoded.replace('/', r"\"))
     } else {
         profile.address.replace('/', r"\")
     };
-    let raw = path.strip_prefix(r"\\").context(r"共享路径应为 \\主机\共享名")?.trim_end_matches('\\');
+    let raw = path.strip_prefix(r"\\").context(tr!("local.share_format"))?.trim_end_matches('\\');
     let full = raw.replace('\\', "/");
     validate_key(&full)?;
     let mut pieces = raw.split('\\');
-    let host = pieces.next().context("缺少主机名")?;
-    let share = pieces.next().context("缺少共享名")?;
+    let host = pieces.next().context(tr!("local.no_host"))?;
+    let share = pieces.next().context(tr!("local.no_share"))?;
     if !profile.user.is_empty() {
         let mut unc: Vec<u16> = format!("\\\\{host}\\{share}\0").encode_utf16().collect();
         let user: Vec<u16> = format!("{}\0", profile.user).encode_utf16().collect();
@@ -305,7 +304,7 @@ pub fn smb_root(profile: &crate::config::Profile) -> Result<PathBuf> {
     for part in pieces {
         root.push(part);
         if !stamp(fs::symlink_metadata(&root)?).is_dir() {
-            anyhow::bail!("共享路径内含有链接或文件");
+            anyhow::bail!(tr!("local.share_has_link"));
         }
     }
     Ok(root)

@@ -1,4 +1,5 @@
 use super::*;
+use bucolic::tr;
 
 impl Tab {
     pub(super) fn file_toolbar(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
@@ -13,14 +14,14 @@ impl Tab {
             if self.mode != Mode::Edit && self.single.is_none() {
                 bar = bar
                     .child(
-                        btn("compare-again", "columns-2", "返回比较", Tone::Primary, p)
+                        btn("compare-again", "columns-2", tr!("display.back_to_compare"), Tone::Primary, p)
                             .on_click(cx.listener(|s, _, w, cx| s.recompare_text(w, cx))),
                     )
                     .child(
                         btn(
                             "link-scroll",
                             "link-2",
-                            if narrow { "" } else { "联动滚动" },
+                            if narrow { "" } else { tr!("display.linked_scroll") },
                             if f.live.linked { Tone::On } else { Tone::Ghost },
                             p,
                         )
@@ -38,35 +39,41 @@ impl Tab {
                             .on_click(cx.listener(|s, _, w, cx| s.file_next(false, false, w, cx))),
                     )
                     .child(
-                        btn("edit-left", "arrow-left", "向左", Tone::Border, p)
+                        btn("edit-left", "arrow-left", tr!("common.left"), Tone::Border, p)
                             .on_click(cx.listener(|s, _, w, cx| s.take_side(Side::Right, w, cx))),
                     )
                     .child(
-                        btn("edit-right", "arrow-right", "向右", Tone::Border, p)
+                        btn("edit-right", "arrow-right", tr!("common.right"), Tone::Border, p)
                             .on_click(cx.listener(|s, _, w, cx| s.take_side(Side::Left, w, cx))),
                     );
             }
             bar = bar
                 .child(
-                    btn("wrap", "text-wrap", "自动换行", if f.wrap { Tone::On } else { Tone::Ghost }, p)
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            s.file.wrap = !s.file.wrap;
-                            for e in &s.file.editors {
-                                e.update(cx, |e, cx| e.set_soft_wrap(s.file.wrap, w, cx));
-                            }
-                            cx.on_next_frame(w, |s, _, cx| s.mark_editors(cx));
-                            cx.notify();
-                        })),
+                    btn(
+                        "wrap",
+                        "text-wrap",
+                        tr!("display.wrap"),
+                        if f.wrap { Tone::On } else { Tone::Ghost },
+                        p,
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.file.wrap = !s.file.wrap;
+                        for e in &s.file.editors {
+                            e.update(cx, |e, cx| e.set_soft_wrap(s.file.wrap, w, cx));
+                        }
+                        cx.on_next_frame(w, |s, _, cx| s.mark_editors(cx));
+                        cx.notify();
+                    })),
                 )
                 .child(
-                    btn("replace", "replace", "查找替换", Tone::Ghost, p)
+                    btn("replace", "replace", tr!("actions.find_replace"), Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.prepare_replace(w, cx))),
                 )
                 .child(flex());
         } else if self.single.is_some() {
             if self.mode == Mode::Table {
                 bar = bar.child(
-                    btn("edit", "pencil", "编辑单元格", Tone::Ghost, p)
+                    btn("edit", "pencil", tr!("display.edit_cell"), Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.edit_current(w, cx))),
                 );
             }
@@ -76,23 +83,33 @@ impl Tab {
                 ));
         } else {
             bar = bar
-                .child(chip("show-all", "全部", !f.only_diff, p).on_click(cx.listener(|s, _, _, cx| {
-                    s.file.only_diff = false;
-                    s.file.reset_rows();
-                    cx.notify();
-                })))
-                .child(chip("show-diff", "仅差异", f.only_diff, p).on_click(cx.listener(|s, _, _, cx| {
-                    s.file.only_diff = true;
-                    s.file.reset_rows();
-                    cx.notify();
-                })))
+                .child(chip("show-all", tr!("common.all"), !f.only_diff, p).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        s.file.only_diff = false;
+                        s.file.reset_rows();
+                        cx.notify();
+                    },
+                )))
+                .child(chip("show-diff", tr!("common.differences_only"), f.only_diff, p).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        s.file.only_diff = true;
+                        s.file.reset_rows();
+                        cx.notify();
+                    }),
+                ))
                 .child(sep(p))
                 .child(
-                    btn("prev", "chevron-up", if narrow { "" } else { "上一处" }, Tone::Ghost, p)
-                        .on_click(cx.listener(|s, _, w, cx| s.file_next(true, false, w, cx))),
+                    btn(
+                        "prev",
+                        "chevron-up",
+                        if narrow { "" } else { tr!("common.previous") },
+                        Tone::Ghost,
+                        p,
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.file_next(true, false, w, cx))),
                 )
                 .child(
-                    btn("next", "chevron-down", if narrow { "" } else { "下一处" }, Tone::Ghost, p)
+                    btn("next", "chevron-down", if narrow { "" } else { tr!("common.next") }, Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, w, cx| s.file_next(false, false, w, cx))),
                 );
             if matches!(self.mode, Mode::Text | Mode::Table) {
@@ -102,7 +119,11 @@ impl Tab {
                         btn(
                             "to-left",
                             "arrow-left",
-                            if self.mode == Mode::Table { "向左整行" } else { "向左" },
+                            if self.mode == Mode::Table {
+                                tr!("display.left_row")
+                            } else {
+                                tr!("common.left")
+                            },
                             Tone::Border,
                             p,
                         )
@@ -112,14 +133,18 @@ impl Tab {
                         btn(
                             "to-right",
                             "arrow-right",
-                            if self.mode == Mode::Table { "向右整行" } else { "向右" },
+                            if self.mode == Mode::Table {
+                                tr!("display.right_row")
+                            } else {
+                                tr!("common.right")
+                            },
                             Tone::Border,
                             p,
                         )
                         .on_click(cx.listener(|s, _, w, cx| s.take_side(Side::Left, w, cx))),
                     )
                     .child(
-                        btn("edit", "pencil", "编辑", Tone::Ghost, p)
+                        btn("edit", "pencil", tr!("common.edit"), Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.edit_current(w, cx))),
                     );
             }
@@ -128,7 +153,7 @@ impl Tab {
                     btn(
                         "table-options",
                         "sliders-horizontal",
-                        if narrow { "" } else { "对齐规则" },
+                        if narrow { "" } else { tr!("display.align_rules") },
                         Tone::Ghost,
                         p,
                     )
@@ -147,13 +172,13 @@ impl Tab {
                         .as_ref()
                         .is_some_and(|l| l.sources[self.side.index()].restored_language().is_some()) =>
                 {
-                    "另存代码"
+                    tr!("display.save_code")
                 }
-                _ if self.single.is_some() => "保存",
-                Mode::Merge => "保存合并",
-                Mode::Edit => "保存",
-                _ if self.side == Side::Left => "保存左侧",
-                _ => "保存右侧",
+                _ if self.single.is_some() => tr!("common.save"),
+                Mode::Merge => tr!("display.save_merge"),
+                Mode::Edit => tr!("common.save"),
+                _ if self.side == Side::Left => tr!("actions.save_left"),
+                _ => tr!("actions.save_right"),
             };
             bar = bar.child(
                 btn("save", "save", save, Tone::Border, p)
@@ -164,21 +189,23 @@ impl Tab {
                 && let Some(Data::Properties(props)) = f.data()
                 && bucolic::files::info::supports_csharp(props, self.single)
             {
-                bar = bar.child(btn("read-code", "code", "查看 C# 代码", Tone::Border, p).on_click(
-                    cx.listener(|s, _, _, cx| {
-                        let mut session = s.session(cx);
-                        session.mode = Mode::Text;
-                        cx.emit(TabEvent::Open(session));
-                    }),
-                ));
+                bar = bar.child(
+                    btn("read-code", "code", tr!("display.view_csharp"), Tone::Border, p).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            let mut session = s.session(cx);
+                            session.mode = Mode::Text;
+                            cx.emit(TabEvent::Open(session));
+                        }),
+                    ),
+                );
             }
             bar = bar.child(
-                btn("report", "file-text", "导出报告", Tone::Border, p)
+                btn("report", "file-text", tr!("display.export_report"), Tone::Border, p)
                     .on_click(cx.listener(|s, _, w, cx| s.export_report(w, cx))),
             );
         }
         bar.child(
-            btn("file-tools", "ellipsis", if narrow { "" } else { "更多" }, Tone::Ghost, p)
+            btn("file-tools", "ellipsis", if narrow { "" } else { tr!("common.more") }, Tone::Ghost, p)
                 .on_click(cx.listener(|s, _, _, cx| s.show(Dialog::FileTools, cx))),
         )
     }
@@ -187,7 +214,8 @@ impl Tab {
         let mut header = h().h(px(27.)).bg(p.subtle).border_b_1().border_color(p.line).flex_shrink_0();
         let f = &self.file;
         if matches!(f.data(), Some(Data::Properties(_))) {
-            header = header.child(strong("比较项目", 12.5, p.muted).w(px(232.)).pl(px(16.)).flex_shrink_0());
+            header = header
+                .child(strong(tr!("display.item"), 12.5, p.muted).w(px(232.)).pl(px(16.)).flex_shrink_0());
         }
         for side in Side::BOTH {
             if self.single.is_some_and(|s| s != side) {
@@ -200,17 +228,14 @@ impl Tab {
                     if let Some(lang) = f.loaded.as_ref().and_then(|l| l.sources[i].restored_language()) =>
                 {
                     let name = if lang == "java" { "Java" } else { "C#" };
-                    format!("还原的 {name} 代码 · 仅供参考 · {} 行", t.docs[i].count())
+                    tr!("display.decompiled", name, t.docs[i].count())
                 }
-                Some(Data::Text(t)) => format!(
-                    "{}    {}    {} 行",
-                    t.docs[i].codec.label(),
-                    t.docs[i].eol_label(),
-                    t.docs[i].count()
-                ),
-                Some(Data::Hex(bytes)) => format!("{} 字节", bytes.bytes[i].len()),
+                Some(Data::Text(t)) => {
+                    tr!("display.doc_info", t.docs[i].codec.label(), t.docs[i].eol_label(), t.docs[i].count())
+                }
+                Some(Data::Hex(bytes)) => tr!("display.bytes", bytes.bytes[i].len()),
                 Some(Data::Table(t)) => {
-                    format!("{}   ·   {} 行", t.sheet(side).name, t.sheet(side).rows.len())
+                    tr!("display.sheet_info", t.sheet(side).name, t.sheet(side).rows.len())
                 }
                 _ => String::new(),
             };
@@ -224,12 +249,12 @@ impl Tab {
                 })
                 .child(strong(side.label(), 12., color))
                 .child(cut(tag, 12., p.muted))
-                .when(f.dirty[i], |b| b.child(text("未保存", 12., p.amber)));
+                .when(f.dirty[i], |b| b.child(text(tr!("display.unsaved"), 12., p.amber)));
             if let Some(Data::Table(t)) = f.data() {
                 cell = cell.child(flex());
                 if t.books[i].sheets.len() > 1 {
                     cell = cell.child(
-                        btn(("sheet", i), "sheet", "换工作表", Tone::Ghost, p)
+                        btn(("sheet", i), "sheet", tr!("display.change_sheet"), Tone::Ghost, p)
                             .h(px(26.))
                             .on_click(cx.listener(move |s, _, _, cx| s.change_sheet(side, cx))),
                     );
@@ -242,7 +267,7 @@ impl Tab {
                         }),
                     ))
                     .child(text(
-                        format!("{} / {} 列", (f.col + 1).min(t.columns.len()), t.columns.len()),
+                        tr!("display.columns", (f.col + 1).min(t.columns.len()), t.columns.len()),
                         12.,
                         p.muted,
                     ))
@@ -381,10 +406,10 @@ impl Tab {
                         && t.diff.hunks[h].rows.start == i
                     {
                         let name = match f.choices[h] {
-                            Choice::Left => "左",
-                            Choice::Right => "右",
-                            Choice::Both => "合",
-                            Choice::Skip => "略",
+                            Choice::Left => tr!("display.choice_left"),
+                            Choice::Right => tr!("display.choice_right"),
+                            Choice::Both => tr!("display.choice_both"),
+                            Choice::Skip => tr!("display.choice_skip"),
                         };
                         cell = cell.child(strong(name, 11., p.accent).px(px(5.)));
                     }
@@ -458,9 +483,9 @@ impl Tab {
     pub(super) fn output_view(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
         let three = self.file.pair().is_some_and(|t| t.base.is_some());
         let label = if three {
-            format!("合并结果  ·  {} 处冲突", self.file.conflicts)
+            tr!("display.merge_conflicts", self.file.conflicts)
         } else {
-            "合并结果".into()
+            tr!("common.merge_result").into()
         };
         let mut bar = h()
             .px(px(12.))
@@ -469,12 +494,16 @@ impl Tab {
             .gap(px(6.))
             .flex_shrink_0()
             .child(strong(label, 13., p.text))
-            .child(text(if three { "处理首处冲突" } else { "处理所选差异" }, 12., p.muted));
+            .child(text(
+                if three { tr!("display.resolve_first") } else { tr!("display.resolve_selected") },
+                12.,
+                p.muted,
+            ));
         for (i, (name, choice)) in [
-            ("取左侧", Choice::Left),
-            ("取右侧", Choice::Right),
-            ("两边都取", Choice::Both),
-            ("都不取", Choice::Skip),
+            (tr!("merge.take_left"), Choice::Left),
+            (tr!("merge.take_right"), Choice::Right),
+            (tr!("display.take_both"), Choice::Both),
+            (tr!("display.take_none"), Choice::Skip),
         ]
         .into_iter()
         .enumerate()
@@ -485,15 +514,15 @@ impl Tab {
                     .on_click(cx.listener(move |s, _, w, cx| s.merge_choice(choice, w, cx))),
             );
         }
-        bar =
-            bar.child(flex()).child(btn("reset-output", "rotate-ccw", "重置结果", Tone::Ghost, p).on_click(
+        bar = bar.child(flex()).child(
+            btn("reset-output", "rotate-ccw", tr!("display.reset_result"), Tone::Ghost, p).on_click(
                 cx.listener(|s, _, w, cx| {
                     if let Some(original) = s.file.original_merge.clone() {
                         s.keep_edit(cx);
                         s.confirm(
-                            "重置合并结果",
-                            "将还原最初的合并结果，当前修改会丢失。确认继续吗？",
-                            "重置结果",
+                            tr!("display.reset_title"),
+                            tr!("display.reset_detail"),
+                            tr!("display.reset_result"),
                             w,
                             cx,
                             move |s, w, cx| {
@@ -508,12 +537,19 @@ impl Tab {
                         );
                     }
                 }),
-            ));
+            ),
+        );
         if self.merge_link.is_some() {
             bar = bar.child(
-                btn("apply-folder-merge", "folder-check", "交回文件夹合并", Tone::Primary, p)
-                    .h(px(28.))
-                    .on_click(cx.listener(|s, _, _, cx| s.return_merge(cx))),
+                btn(
+                    "apply-folder-merge",
+                    "folder-check",
+                    tr!("display.hand_to_folder_merge"),
+                    Tone::Primary,
+                    p,
+                )
+                .h(px(28.))
+                .on_click(cx.listener(|s, _, _, cx| s.return_merge(cx))),
             );
         }
         v().h((w.viewport_size().height * 0.31).max(px(155.)))
@@ -543,10 +579,10 @@ impl Tab {
     ) -> Div {
         if self.single.is_none() {
             for (i, (title, view)) in [
-                ("并排", View::Pair),
-                ("差异", View::Difference),
-                ("叠加", View::Blend),
-                ("划分", View::Wipe),
+                (tr!("display.side_by_side"), View::Pair),
+                (tr!("common.difference"), View::Difference),
+                (tr!("display.blend"), View::Blend),
+                (tr!("display.wipe"), View::Wipe),
             ]
             .into_iter()
             .enumerate()
@@ -562,9 +598,9 @@ impl Tab {
                 if i == 1 {
                     bar = bar.child(text(
                         match mode {
-                            View::Wipe => format!("比例 {:.0}%", pic.split * 100.),
-                            View::Blend => format!("比例 {}%", pic.alpha),
-                            _ => format!("容差 {}", pic.tolerance),
+                            View::Wipe => tr!("display.ratio_wipe", pic.split * 100.),
+                            View::Blend => tr!("display.ratio_blend", pic.alpha),
+                            _ => tr!("display.tolerance", pic.tolerance),
                         },
                         13.,
                         p.muted,
@@ -605,7 +641,7 @@ impl Tab {
                     "fit",
                     "",
                     if self.file.zoom == 0. {
-                        "适应".to_owned()
+                        tr!("display.fit").to_owned()
                     } else {
                         format!("{}%", (self.file.zoom * 100.) as u32)
                     },
@@ -642,8 +678,14 @@ impl Tab {
             )));
         }
         bar.child(
-            btn("save-png", "download", if narrow { "" } else { "导出图片" }, Tone::Border, p)
-                .on_click(cx.listener(|s, _, w, cx| s.save_current(true, w, cx))),
+            btn(
+                "save-png",
+                "download",
+                if narrow { "" } else { tr!("display.export_image") },
+                Tone::Border,
+                p,
+            )
+            .on_click(cx.listener(|s, _, w, cx| s.save_current(true, w, cx))),
         )
         .child(
             btn("tools", "ellipsis", "", Tone::Ghost, p)

@@ -1,4 +1,5 @@
 use super::Store;
+use crate::tr;
 use anyhow::{Result, ensure};
 use std::{
     collections::BTreeSet,
@@ -33,7 +34,7 @@ impl Reservation {
         for path in &requested {
             let conflict = path.ancestors().any(|p| busy.contains(p))
                 || busy.range::<PathBuf, _>(path..).next().is_some_and(|p| p.starts_with(path));
-            ensure!(!conflict, "另一个任务正在修改同一位置，请等待完成后重新比较");
+            ensure!(!conflict, tr!("guard.busy"));
         }
         busy.extend(requested.iter().cloned());
         Ok(Self(requested))

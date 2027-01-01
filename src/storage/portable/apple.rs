@@ -1,4 +1,5 @@
 use super::*;
+use crate::tr;
 use idevice::{
     IdeviceError, IdeviceService,
     afc::{AfcClient, errors::AfcError, file::OwnedFileDescriptor, opcode::AfcFopenMode},
@@ -11,7 +12,7 @@ pub(super) struct Apple {
 
 fn session(device: &UsbmuxdDevice) -> Result<AfcClient> {
     let provider = device.to_provider(UsbmuxdAddr::default(), "Bucolic");
-    runtime().block_on(AfcClient::connect(&provider)).context("请解锁苹果设备，在系统中完成信任配对后重试")
+    runtime().block_on(AfcClient::connect(&provider)).context(tr!("apple.locked"))
 }
 
 fn info(client: &mut AfcClient, key: &str) -> Result<Option<Stamp>> {
@@ -39,10 +40,7 @@ impl Apple {
     fn parent_checked(&self, key: &str) -> Result<std::sync::MutexGuard<'_, AfcClient>> {
         let mut client = self.metadata.lock().unwrap();
         for (end, _) in key.match_indices('/') {
-            ensure!(
-                info(&mut client, &key[..end])?.is_some_and(|s| s.is_dir()),
-                "共享路径包含链接或无效目录"
-            );
+            ensure!(info(&mut client, &key[..end])?.is_some_and(|s| s.is_dir()), tr!("apple.share_invalid"));
         }
         Ok(client)
     }
@@ -61,7 +59,7 @@ impl Read for Stream {
         }
         let bytes = runtime().block_on(self.file.read_n(count)).map_err(io::Error::other)?;
         if bytes.is_empty() || bytes.len() > count {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "苹果设备返回的文件长度不符"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, tr!("apple.size_mismatch")));
         }
         buf[..bytes.len()].copy_from_slice(&bytes);
         self.left -= bytes.len() as u64;
@@ -73,7 +71,7 @@ impl Backend for Apple {
     fn list(&self, key: &str, job: Option<&Job>) -> Result<Listing> {
         let mut client = self.parent_checked(key)?;
         if !key.is_empty() {
-            ensure!(info(&mut client, key)?.is_some_and(|s| s.is_dir()), "请选择共享目录");
+            ensure!(info(&mut client, key)?.is_some_and(|s| s.is_dir()), tr!("apple.pick_share"));
         }
         let mut listing = Listing::new();
         for name in runtime().block_on(client.list_dir(format!("/{key}")))? {
@@ -89,10 +87,10 @@ impl Backend for Apple {
             }
             let stamp = match info(&mut client, &combine(key, &name)) {
                 Ok(Some(stamp)) => stamp,
-                Ok(None) => Stamp::unavailable(false, "项目已不存在，请刷新"),
+                Ok(None) => Stamp::unavailable(false, tr!("apple.item_gone")),
                 Err(e) => Stamp::unavailable(false, e.to_string()),
             };
-            ensure!(listing.insert(name, stamp).is_none(), "苹果设备返回了同名项目");
+            ensure!(listing.insert(name, stamp).is_none(), tr!("apple.duplicate_name"));
         }
         Ok(listing)
     }
@@ -103,8 +101,8 @@ impl Backend for Apple {
     }
 
     fn read(&self, key: &str) -> Result<Reader> {
-        let stamp = self.stat(key)?.context("设备文件不存在")?;
-        ensure!(stamp.file(), "请选择普通文件");
+        let stamp = self.stat(key)?.context(tr!("apple.file_missing"))?;
+        ensure!(stamp.file(), tr!("files.pick_regular"));
         // 每个打开的文件单独持有连接，结束读取时一并释放，复制时不占用目录查询连接。
         let file =
             runtime().block_on(session(&self.device)?.open_owned(format!("/{key}"), AfcFopenMode::RdOnly))?;
@@ -124,7 +122,7 @@ impl Backend for Apple {
                 left -= n as u64;
             }
             runtime().block_on(file.close())?;
-            ensure!(data.read(&mut [0])? == 0, "来源文件长度已变化");
+            ensure!(data.read(&mut [0])? == 0, tr!("apple.source_changed"));
             if source.modified > 0
                 && let Some(time) = (source.modified as u64).checked_mul(1_000_000)
             {
@@ -150,7 +148,7 @@ impl Backend for Apple {
     }
 
     fn rename(&self, key: &str, dest: &str, old: &Stamp) -> Result<()> {
-        ensure!(parent(key) == parent(dest), "只能在原目录内改名");
+        ensure!(parent(key) == parent(dest), tr!("apple.rename_same_folder"));
         let mut client = self.parent_checked(key)?;
         check_expected(Some(old), info(&mut client, key)?.as_ref())?;
         check_expected(None, info(&mut client, dest)?.as_ref())?;

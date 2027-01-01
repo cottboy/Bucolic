@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::{
     model::{Mode, OBJECT_FILES, Stamp, digest, extension, format_size, format_time},
     text::decode,
@@ -13,10 +14,11 @@ use std::{
 };
 
 pub type Properties = BTreeMap<String, String>;
-const RUNTIME: &str = "运行环境";
 
 pub fn supports_csharp(rows: &[Property], single: Option<crate::model::Side>) -> bool {
-    let Ok(index) = rows.binary_search_by_key(&RUNTIME, |row| row.key.as_str()) else { return false };
+    let Ok(index) = rows.binary_search_by_key(&tr!("info.runtime"), |row| row.key.as_str()) else {
+        return false;
+    };
     rows[index]
         .values
         .iter()
@@ -48,12 +50,12 @@ pub fn properties(mode: Mode, path: &str, bytes: &[u8], stamp: &Stamp) -> Result
         return reg_file(&decode(bytes)?.0);
     }
     let mut p = Properties::new();
-    p.insert("文件大小".into(), format!("{}（{} 字节）", format_size(stamp.size), stamp.size));
-    p.insert("内容指纹 · BLAKE3".into(), digest(bytes));
+    p.insert(tr!("info.file_size").into(), tr!("info.size_bytes", format_size(stamp.size), stamp.size));
+    p.insert(tr!("info.fingerprint").into(), digest(bytes));
     if OBJECT_FILES.contains(&extension(path).as_str()) {
         super::library::describe(bytes, &mut p)?;
     } else {
-        p.insert("修改时间".into(), format_time(stamp.modified));
+        p.insert(tr!("common.modified").into(), format_time(stamp.modified));
         version(bytes, &mut p)?;
     }
     Ok(p)
@@ -61,49 +63,49 @@ pub fn properties(mode: Mode, path: &str, bytes: &[u8], stamp: &Stamp) -> Result
 
 fn media(bytes: &[u8], p: &mut Properties) -> Result<()> {
     let f =
-        Probe::new(Cursor::new(bytes)).guess_file_type()?.read().context("不支持这种媒体格式或文件已损坏")?;
+        Probe::new(Cursor::new(bytes)).guess_file_type()?.read().context(tr!("info.unsupported_media"))?;
     let props = f.properties();
-    p.insert("媒体格式".into(), format!("{:?}", f.file_type()));
+    p.insert(tr!("info.media_format").into(), format!("{:?}", f.file_type()));
     let ms = props.duration().as_millis();
     p.insert(
-        "时长".into(),
+        tr!("info.duration").into(),
         format!("{:02}:{:02}:{:02}.{:03}", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000),
     );
     if let Some(v) = props.overall_bitrate() {
-        p.insert("总码率".into(), format!("{v} kb/s"));
+        p.insert(tr!("info.overall_bitrate").into(), format!("{v} kb/s"));
     }
     if let Some(v) = props.audio_bitrate() {
-        p.insert("音频码率".into(), format!("{v} kb/s"));
+        p.insert(tr!("info.audio_bitrate").into(), format!("{v} kb/s"));
     }
     if let Some(v) = props.sample_rate() {
-        p.insert("采样率".into(), format!("{v} Hz"));
+        p.insert(tr!("info.sample_rate").into(), format!("{v} Hz"));
     }
     if let Some(v) = props.channels() {
-        p.insert("声道".into(), v.to_string());
+        p.insert(tr!("info.channels").into(), v.to_string());
     }
     if let Some(v) = props.bit_depth() {
-        p.insert("位深".into(), format!("{v} 位"));
+        p.insert(tr!("info.bit_depth").into(), tr!("info.bits", v));
     }
     for tag in f.tags() {
         let section = format!("{:?}", tag.tag_type());
         for item in tag.items() {
             let raw = format!("{:?}", item.key());
             let name = match raw.as_str() {
-                "TrackTitle" => "标题",
-                "TrackArtist" => "艺术家",
-                "AlbumTitle" => "专辑",
-                "AlbumArtist" => "专辑艺术家",
-                "Genre" => "流派",
-                "Comment" => "注释",
-                "RecordingDate" => "录制日期",
-                "Year" => "年份",
-                "TrackNumber" => "曲目",
-                "TrackTotal" => "总曲数",
-                "DiscNumber" => "碟号",
-                "Composer" => "作曲",
-                "CopyrightMessage" => "版权",
-                "EncoderSoftware" => "编码软件",
-                "Lyrics" => "歌词",
+                "TrackTitle" => tr!("info.title"),
+                "TrackArtist" => tr!("info.artist"),
+                "AlbumTitle" => tr!("info.album"),
+                "AlbumArtist" => tr!("info.album_artist"),
+                "Genre" => tr!("info.genre"),
+                "Comment" => tr!("info.comment"),
+                "RecordingDate" => tr!("info.recording_date"),
+                "Year" => tr!("info.year"),
+                "TrackNumber" => tr!("info.track"),
+                "TrackTotal" => tr!("info.track_total"),
+                "DiscNumber" => tr!("info.disc"),
+                "Composer" => tr!("info.composer"),
+                "CopyrightMessage" => tr!("info.copyright"),
+                "EncoderSoftware" => tr!("info.encoder"),
+                "Lyrics" => tr!("info.lyrics"),
                 _ => &raw,
             };
             let val = item.value();
@@ -111,7 +113,7 @@ fn media(bytes: &[u8], p: &mut Properties) -> Result<()> {
                 .text()
                 .or_else(|| val.locator())
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("二进制内容 {}", digest(val.binary().unwrap_or_default())));
+                .unwrap_or_else(|| tr!("info.binary_content", digest(val.binary().unwrap_or_default())));
             p.entry(format!("{name} · {section}"))
                 .and_modify(|old| {
                     old.push_str(" / ");
@@ -121,7 +123,7 @@ fn media(bytes: &[u8], p: &mut Properties) -> Result<()> {
         }
         for (i, cover) in tag.pictures().iter().enumerate() {
             p.insert(
-                format!("封面 {} · {section}", i + 1),
+                tr!("info.cover", i + 1, section),
                 format!("{}  {}", format_size(cover.data().len() as u64), digest(cover.data())),
             );
         }
@@ -143,19 +145,19 @@ fn version(bytes: &[u8], p: &mut Properties) -> Result<()> {
             FileKind,
             read::macho::{FatArch, MachOFatFile32, MachOFatFile64},
         };
-        let slices = match FileKind::parse(bytes).context("无法识别程序文件")? {
+        let slices = match FileKind::parse(bytes).context(tr!("info.unknown_binary"))? {
             FileKind::MachOFat32 => {
                 let fat = MachOFatFile32::parse(bytes)?;
-                ensure!((1..=64).contains(&fat.arches().len()), "程序架构数量异常");
+                ensure!((1..=64).contains(&fat.arches().len()), tr!("info.too_many_arches"));
                 fat.arches().iter().map(|a| a.data(bytes)).collect::<Result<Vec<_>, _>>()?
             }
             FileKind::MachOFat64 => {
                 let fat = MachOFatFile64::parse(bytes)?;
-                ensure!((1..=64).contains(&fat.arches().len()), "程序架构数量异常");
+                ensure!((1..=64).contains(&fat.arches().len()), tr!("info.too_many_arches"));
                 fat.arches().iter().map(|a| a.data(bytes)).collect::<Result<Vec<_>, _>>()?
             }
             FileKind::Elf32 | FileKind::Elf64 | FileKind::MachO32 | FileKind::MachO64 => vec![bytes],
-            _ => bail!("请选择 Windows、macOS 或 Linux 的程序和组件"),
+            _ => bail!(tr!("info.pick_known_platform")),
         };
         for slice in &slices {
             use object::Object;
@@ -163,23 +165,23 @@ fn version(bytes: &[u8], p: &mut Properties) -> Result<()> {
             let arch = format!("{:?}", binary.architecture());
             let field =
                 |name: &str| if slices.len() == 1 { name.to_owned() } else { format!("{arch} · {name}") };
-            p.insert(field("处理器架构"), arch.clone());
-            p.insert(field("文件格式"), format!("{:?}", binary.format()));
-            p.insert(field("程序位数"), if binary.is_64() { "64" } else { "32" }.into());
-            p.insert(field("区段数量"), binary.sections().count().to_string());
+            p.insert(field(tr!("info.arch")), arch.clone());
+            p.insert(field(tr!("info.file_format")), format!("{:?}", binary.format()));
+            p.insert(field(tr!("info.bitness")), if binary.is_64() { "64" } else { "32" }.into());
+            p.insert(field(tr!("info.sections")), binary.sections().count().to_string());
             if let Some(id) = binary.mach_uuid()? {
-                p.insert(field("构建标识"), uuid::Uuid::from_bytes(id).to_string());
+                p.insert(field(tr!("info.build_id")), uuid::Uuid::from_bytes(id).to_string());
             }
             if let Some(id) = binary.build_id()? {
-                ensure!(id.len() <= 256, "程序构建标识过长");
-                p.insert(field("构建标识"), id.iter().map(|b| format!("{b:02x}")).collect());
+                ensure!(id.len() <= 256, tr!("info.build_id_long"));
+                p.insert(field(tr!("info.build_id")), id.iter().map(|b| format!("{b:02x}")).collect());
             }
         }
         return Ok(());
     }
-    let pe = pelite::PeFile::from_bytes(bytes).context("无法识别 Windows 程序文件")?;
+    let pe = pelite::PeFile::from_bytes(bytes).context(tr!("info.unknown_pe"))?;
     if managed(bytes) {
-        p.insert(RUNTIME.into(), ".NET".into());
+        p.insert(tr!("info.runtime").into(), ".NET".into());
     }
     let head = pe.file_header();
     let arch = match head.Machine {
@@ -187,38 +189,38 @@ fn version(bytes: &[u8], p: &mut Properties) -> Result<()> {
         0x14c => "x86",
         0xaa64 => "ARM64",
         0x1c4 => "ARM",
-        _ => "未知",
+        _ => tr!("common.unknown"),
     };
-    p.insert("处理器架构".into(), arch.into());
+    p.insert(tr!("info.arch").into(), arch.into());
     p.insert(
-        "程序类型".into(),
-        if head.Characteristics & 0x2000 != 0 { "动态链接库" } else { "应用程序" }.into(),
+        tr!("info.app_type").into(),
+        if head.Characteristics & 0x2000 != 0 { tr!("info.dll") } else { tr!("info.application") }.into(),
     );
-    p.insert("区段数量".into(), head.NumberOfSections.to_string());
-    p.insert("文件头时间".into(), format_time(head.TimeDateStamp as i64 * 1000));
+    p.insert(tr!("info.sections").into(), head.NumberOfSections.to_string());
+    p.insert(tr!("info.header_time").into(), format_time(head.TimeDateStamp as i64 * 1000));
     if let Ok(resources) = pe.resources()
         && let Ok(info) = resources.version_info()
     {
         if let Some(fixed) = info.fixed() {
-            p.insert("文件版本".into(), fixed.dwFileVersion.to_string());
-            p.insert("产品版本".into(), fixed.dwProductVersion.to_string());
-            p.insert("文件标志".into(), format!("0x{:08X}", fixed.dwFileFlags));
+            p.insert(tr!("info.file_version").into(), fixed.dwFileVersion.to_string());
+            p.insert(tr!("info.product_version").into(), fixed.dwProductVersion.to_string());
+            p.insert(tr!("info.file_flags").into(), format!("0x{:08X}", fixed.dwFileFlags));
         }
         for lang in info.translation() {
             info.strings(*lang, |key, value| {
                 let name = match key {
-                    "CompanyName" => "公司名称",
-                    "FileDescription" => "文件说明",
-                    "FileVersion" => "文件版本说明",
-                    "InternalName" => "内部名称",
-                    "LegalCopyright" => "版权",
-                    "LegalTrademarks" => "商标",
-                    "OriginalFilename" => "原始文件名",
-                    "ProductName" => "产品名称",
-                    "ProductVersion" => "产品版本说明",
-                    "Comments" => "备注",
-                    "PrivateBuild" => "专用构建",
-                    "SpecialBuild" => "特殊构建",
+                    "CompanyName" => tr!("info.company"),
+                    "FileDescription" => tr!("info.description"),
+                    "FileVersion" => tr!("info.file_version_text"),
+                    "InternalName" => tr!("info.internal_name"),
+                    "LegalCopyright" => tr!("info.copyright"),
+                    "LegalTrademarks" => tr!("info.trademarks"),
+                    "OriginalFilename" => tr!("info.original_filename"),
+                    "ProductName" => tr!("info.product_name"),
+                    "ProductVersion" => tr!("info.product_version_text"),
+                    "Comments" => tr!("info.comments"),
+                    "PrivateBuild" => tr!("info.private_build"),
+                    "SpecialBuild" => tr!("info.special_build"),
                     _ => key,
                 };
                 let name =
@@ -253,12 +255,12 @@ fn reg_file(text: &str) -> Result<Properties> {
             let split = if line.starts_with('"') { line.find("\"=").map(|i| i + 1) } else { line.find('=') };
             if let Some(i) = split {
                 let name = line[..i].trim_matches('"');
-                let name = if name == "@" { "(默认)" } else { name };
+                let name = if name == "@" { tr!("info.default_hive") } else { name };
                 result.insert(format!("{section} \\ {name}"), line[i + 1..].to_owned());
             }
         }
     }
-    ensure!(!result.is_empty(), "没有读到注册表项，请打开 .reg 文件或输入完整注册表路径");
+    ensure!(!result.is_empty(), tr!("info.registry_empty"));
     Ok(result)
 }
 
@@ -281,26 +283,26 @@ pub fn live_registry(path: &str) -> bool {
 #[cfg(windows)]
 pub fn registry(path: &str) -> Result<Properties> {
     use winreg::{RegKey, enums::*};
-    let (root, sub) = path.split_once('\\').context("请选择一个具体子项")?;
-    ensure!(!sub.trim_matches('\\').is_empty() && !path.contains('\0'), "请输入具体的注册表子项");
+    let (root, sub) = path.split_once('\\').context(tr!("info.registry_pick_subkey"))?;
+    ensure!(!sub.trim_matches('\\').is_empty() && !path.contains('\0'), tr!("info.registry_enter_subkey"));
     let hive = match root.to_ascii_uppercase().as_str() {
         "HKCU" | "HKEY_CURRENT_USER" => HKEY_CURRENT_USER,
         "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
         "HKCR" | "HKEY_CLASSES_ROOT" => HKEY_CLASSES_ROOT,
         "HKU" | "HKEY_USERS" => HKEY_USERS,
         "HKCC" | "HKEY_CURRENT_CONFIG" => HKEY_CURRENT_CONFIG,
-        _ => bail!("注册表根路径无法识别"),
+        _ => bail!(tr!("info.registry_root_unknown")),
     };
     let start = RegKey::predef(hive).open_subkey_with_flags(sub, KEY_READ)?;
     let mut result = Properties::new();
     let mut work = vec![(String::new(), 0)];
     while let Some((prefix, depth)) = work.pop() {
-        ensure!(depth < 96 && result.len() < 200000, "注册表范围过大，请选择更具体的子项");
+        ensure!(depth < 96 && result.len() < 200000, tr!("info.registry_too_large"));
         let key = start.open_subkey_with_flags(&prefix, KEY_READ)?;
         result.insert(format!("[{prefix}]"), String::new());
         for value in key.enum_values() {
             let (name, v) = value?;
-            let name = if name.is_empty() { "(默认)".into() } else { name };
+            let name = if name.is_empty() { tr!("info.default_hive").into() } else { name };
             result.insert(format!("{prefix} \\ {name}"), format!("{:?}    {}", v.vtype, v));
         }
         for sub in key.enum_keys() {
@@ -317,24 +319,24 @@ pub fn registry(path: &str) -> Result<Properties> {
         io::{BufRead, BufReader},
         path::PathBuf,
     };
-    let (root, sub) = path.split_once('\\').context("请选择一个具体子项")?;
-    ensure!(!sub.is_empty() && !sub.chars().any(char::is_control), "注册表子项无效");
+    let (root, sub) = path.split_once('\\').context(tr!("info.registry_pick_subkey"))?;
+    ensure!(!sub.is_empty() && !sub.chars().any(char::is_control), tr!("info.registry_invalid"));
     // Wine 将注册表存入文本文件。只读已保存的数据，不启动 Wine，也不创建新的环境。
     let prefix = std::env::var_os("WINEPREFIX")
         .map(PathBuf::from)
         .or_else(|| directories::BaseDirs::new().map(|base| base.home_dir().join(".wine")))
-        .context("找不到 Wine 配置目录")?;
+        .context(tr!("info.wine_dir_missing"))?;
     let (file, key) = match root.to_ascii_uppercase().as_str() {
         "HKCU" | "HKEY_CURRENT_USER" => ("user.reg", sub.to_owned()),
         "HKLM" | "HKEY_LOCAL_MACHINE" => ("system.reg", sub.to_owned()),
         "HKCR" | "HKEY_CLASSES_ROOT" => ("system.reg", format!("Software\\Classes\\{sub}")),
-        _ => bail!("请选择 .reg 文件，或输入 Wine 的 HKCU、HKLM 或 HKCR 子项"),
+        _ => bail!(tr!("info.wine_pick")),
     };
     let file = prefix.join(file);
-    let meta = fs::symlink_metadata(&file).context("没有找到 Wine 注册表，请选择 .reg 导出文件")?;
-    ensure!(meta.is_file() && meta.len() <= 128 * 1024 * 1024, "Wine 注册表不是普通文件或过大");
+    let meta = fs::symlink_metadata(&file).context(tr!("info.wine_missing"))?;
+    ensure!(meta.is_file() && meta.len() <= 128 * 1024 * 1024, tr!("info.wine_invalid"));
     let key = key.trim_end_matches('\\').to_lowercase();
-    ensure!(!key.is_empty(), "请选择一个具体子项");
+    ensure!(!key.is_empty(), tr!("info.registry_pick_subkey"));
     let mut selected = false;
     let mut text = String::new();
     for line in BufReader::new(fs::File::open(file)?).lines() {
@@ -352,17 +354,17 @@ pub fn registry(path: &str) -> Result<Properties> {
             text.push('\n');
         }
     }
-    reg_file(&text).context("Wine 注册表中没有这个子项")
+    reg_file(&text).context(tr!("info.wine_subkey_missing"))
 }
 
 pub fn media_properties(source: &super::Source, bytes: Vec<u8>) -> Result<Properties> {
     use mediainfo::{InfoKind, MediaInfo, StreamKind};
-    let file = source.file.as_ref().context("未选择媒体文件")?;
-    let stamp = source.stamp.as_ref().context("缺少媒体文件信息")?;
+    let file = source.file.as_ref().context(tr!("info.no_media_file"))?;
+    let stamp = source.stamp.as_ref().context(tr!("info.no_media_info"))?;
     let mut data = MediaInfo::new();
     let mut props = Properties::new();
-    props.insert("文件大小".into(), format!("{}（{} 字节）", format_size(stamp.size), stamp.size));
-    props.insert("修改时间".into(), format_time(stamp.modified));
+    props.insert(tr!("info.file_size").into(), tr!("info.size_bytes", format_size(stamp.size), stamp.size));
+    props.insert(tr!("common.modified").into(), format_time(stamp.modified));
     let recognized = if bytes.is_empty()
         && stamp.size > 0
         && let Some(root) = &file.store.local_root
@@ -371,54 +373,54 @@ pub fn media_properties(source: &super::Source, bytes: Vec<u8>) -> Result<Proper
         file.store.checked(&file.key, Some(stamp))?;
         let ok = data.open(root.join(&file.key));
         file.store.checked(&file.key, Some(stamp))?;
-        props.insert("核对范围".into(), "媒体属性，未逐字节核对".into());
+        props.insert(tr!("info.check_scope").into(), tr!("info.media_scope").into());
         ok
     } else {
-        ensure!(!bytes.is_empty(), "媒体文件是空的");
-        props.insert("内容指纹 · BLAKE3".into(), digest(&bytes));
+        ensure!(!bytes.is_empty(), tr!("info.media_empty"));
+        props.insert(tr!("info.fingerprint").into(), digest(&bytes));
         let tagged = media(&bytes, &mut props).is_ok();
         data.open_bytes(bytes, Some(&file.key)) || tagged
     };
-    ensure!(recognized, "未识别这种媒体格式，请使用十六进制或按文件内容比较");
+    ensure!(recognized, tr!("info.media_unrecognized"));
     let fields = [
-        ("Format", "格式", ""),
-        ("Format_Profile", "格式配置", ""),
-        ("CodecID", "编码标识", ""),
-        ("Duration", "时长", " 毫秒"),
-        ("Title", "标题", ""),
-        ("Language", "语言", ""),
-        ("Width", "画面宽度", " 像素"),
-        ("Height", "画面高度", " 像素"),
-        ("DisplayAspectRatio", "显示宽高比", ""),
-        ("FrameRate", "帧率", " 帧/秒"),
-        ("FrameCount", "帧数", ""),
-        ("BitRate", "码率", " 位/秒"),
-        ("BitDepth", "位深", " 位"),
-        ("ColorSpace", "色彩空间", ""),
-        ("ChromaSubsampling", "色度采样", ""),
-        ("Rotation", "旋转", "°"),
-        ("ScanType", "扫描方式", ""),
-        ("Channel(s)", "声道数", ""),
-        ("ChannelLayout", "声道排列", ""),
-        ("SamplingRate", "采样率", " Hz"),
-        ("Compression_Mode", "压缩方式", ""),
-        ("Encoded_Library", "编码工具", ""),
-        ("Performer", "表演者", ""),
-        ("Album", "专辑", ""),
-        ("Genre", "流派", ""),
-        ("Recorded_Date", "录制日期", ""),
-        ("Encoded_Date", "编码日期", ""),
-        ("WritingApplication", "写入程序", ""),
+        ("Format", tr!("info.format"), ""),
+        ("Format_Profile", tr!("info.format_profile"), ""),
+        ("CodecID", tr!("info.codec_id"), ""),
+        ("Duration", tr!("info.duration"), tr!("info.ms")),
+        ("Title", tr!("info.title"), ""),
+        ("Language", tr!("info.language"), ""),
+        ("Width", tr!("info.width"), tr!("info.px")),
+        ("Height", tr!("info.height"), tr!("info.px")),
+        ("DisplayAspectRatio", tr!("info.aspect"), ""),
+        ("FrameRate", tr!("info.frame_rate"), tr!("info.fps")),
+        ("FrameCount", tr!("info.frame_count"), ""),
+        ("BitRate", tr!("info.bitrate"), tr!("info.bps")),
+        ("BitDepth", tr!("info.bit_depth"), tr!("info.bits_unit")),
+        ("ColorSpace", tr!("info.color_space"), ""),
+        ("ChromaSubsampling", tr!("info.chroma"), ""),
+        ("Rotation", tr!("info.rotation"), "°"),
+        ("ScanType", tr!("info.scan_type"), ""),
+        ("Channel(s)", tr!("info.channel_count"), ""),
+        ("ChannelLayout", tr!("info.channel_layout"), ""),
+        ("SamplingRate", tr!("info.sample_rate"), " Hz"),
+        ("Compression_Mode", tr!("info.compression"), ""),
+        ("Encoded_Library", tr!("info.encoding_library"), ""),
+        ("Performer", tr!("info.performer"), ""),
+        ("Album", tr!("info.album"), ""),
+        ("Genre", tr!("info.genre"), ""),
+        ("Recorded_Date", tr!("info.recording_date"), ""),
+        ("Encoded_Date", tr!("info.encoded_date"), ""),
+        ("WritingApplication", tr!("info.writing_app"), ""),
     ];
     for (kind, title) in [
-        (StreamKind::General, "容器"),
-        (StreamKind::Video, "视频"),
-        (StreamKind::Audio, "音轨"),
-        (StreamKind::Text, "字幕"),
-        (StreamKind::Image, "嵌入图片"),
+        (StreamKind::General, tr!("info.container")),
+        (StreamKind::Video, tr!("info.video")),
+        (StreamKind::Audio, tr!("info.audio")),
+        (StreamKind::Text, tr!("info.subtitle")),
+        (StreamKind::Image, tr!("info.embedded_image")),
     ] {
         let streams = data.streams(kind).len();
-        ensure!(streams <= 512, "媒体轨道数量过多");
+        ensure!(streams <= 512, tr!("info.too_many_tracks"));
         for index in 0..streams {
             let group =
                 if kind == StreamKind::General { title.to_owned() } else { format!("{title} {}", index + 1) };

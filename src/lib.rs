@@ -1,6 +1,7 @@
 pub mod compare;
 pub mod config;
 pub mod files;
+pub mod i18n;
 pub mod job;
 pub mod launcher;
 pub mod merge;

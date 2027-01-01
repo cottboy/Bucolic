@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::{Context as _, ensure};
 use bucolic::files::HexPair;
+use bucolic::tr;
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -47,8 +48,8 @@ pub(super) struct BinaryUi {
 }
 impl BinaryUi {
     pub fn new(w: &mut Window, cx: &mut Context<Tab>) -> Self {
-        let replacement = field("", "替换为，留空可删除", w, cx);
-        let offset = field("", "十进制，或 0x 开头的十六进制", w, cx);
+        let replacement = field("", tr!("hex.replace_hint"), w, cx);
+        let offset = field("", tr!("hex.offset_hint"), w, cx);
         cx.subscribe_in(&replacement, w, |s, _, e: &InputEvent, w, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
                 s.hex_replace(false, w, cx);
@@ -159,11 +160,7 @@ impl Tab {
         f.binary.cursor.select(at..at);
         self.hex_reveal(false, cx);
         self.info(
-            if self.file.dirty[self.side.index()] {
-                "修改尚未保存 · Ctrl + S 保存"
-            } else {
-                "内容未改变"
-            },
+            if self.file.dirty[self.side.index()] { tr!("hex.unsaved_hint") } else { tr!("hex.unchanged") },
             cx,
         );
         cx.emit(TabEvent::Refresh);
@@ -171,14 +168,14 @@ impl Tab {
 
     pub(super) fn hex_history(&mut self, redo: bool, cx: &mut Context<Self>) {
         if !redo && self.file.binary.cursor.high.take().is_some() {
-            self.info("已取消未输完的字节", cx);
+            self.info(tr!("hex.byte_cancelled"), cx);
             return;
         }
         match self.file.hex_mut().history(redo) {
             Ok((side, at)) => {
                 self.side = side;
                 self.hex_changed(at, cx);
-                self.info(if redo { "已重做" } else { "已撤销" }, cx);
+                self.info(if redo { tr!("actions.redone") } else { tr!("actions.undone") }, cx);
             }
             Err(e) => self.fail(e.to_string(), cx),
         }
@@ -195,13 +192,13 @@ impl Tab {
         let out = if selected.is_empty() {
             let bytes = h.row(from, row).to_owned();
             if bytes.is_empty() {
-                self.fail("来源这一行没有内容", cx);
+                self.fail(tr!("hex.row_empty"), cx);
                 return;
             }
             h.edit(dest, row, &bytes).map(|()| row * 16)
         } else {
             let Some(bytes) = h.bytes[from.index()].get(selected.clone()).map(<[u8]>::to_vec) else {
-                self.fail("来源缺少选中范围的内容", cx);
+                self.fail(tr!("hex.range_missing"), cx);
                 return;
             };
             let at = selected.start;
@@ -218,7 +215,7 @@ impl Tab {
     }
 
     fn hex_write(&mut self, bytes: &[u8], typed: bool, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(self.hex_editable(), "请等待当前操作结束");
+        ensure!(self.hex_editable(), tr!("hex.wait_operation"));
         let c = &self.file.binary.cursor;
         let mut range = c.selection();
         let data = &self.file.hex().bytes[self.side.index()];
@@ -257,17 +254,14 @@ impl Tab {
             if text == " " {
                 return Ok(());
             }
-            let digit = text
-                .chars()
-                .next()
-                .and_then(|c| c.to_digit(16))
-                .context("字节区请输入 0–9 或 A–F，按 Tab 切换到文字区")? as u8;
+            let digit =
+                text.chars().next().and_then(|c| c.to_digit(16)).context(tr!("hex.hex_digits"))? as u8;
             if let Some(high) = self.file.binary.cursor.high.take() {
                 self.hex_write(&[(high << 4) | digit], false, cx)
             } else {
                 self.keep_edit(cx);
                 self.file.binary.cursor.high = Some(digit);
-                self.info("再输入一位完成这个字节，Esc 取消", cx);
+                self.info(tr!("hex.one_more_digit"), cx);
                 Ok(())
             }
         } else {
@@ -277,7 +271,7 @@ impl Tab {
 
     fn hex_remove(&mut self, back: bool, cx: &mut Context<Self>) -> Result<()> {
         if self.file.binary.cursor.high.take().is_some() {
-            self.info("已取消未输完的字节", cx);
+            self.info(tr!("hex.byte_cancelled"), cx);
             return Ok(());
         }
         let mut range = self.hex_range(!back);
@@ -297,12 +291,12 @@ impl Tab {
 
     fn hex_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) -> Result<()> {
         let range = self.hex_range(true);
-        ensure!(range.len() <= 16 * 1024 * 1024, "复制范围过大，请分段复制");
-        ensure!(!range.is_empty(), "请先选中内容");
+        ensure!(range.len() <= 16 * 1024 * 1024, tr!("hex.copy_too_large"));
+        ensure!(!range.is_empty(), tr!("hex.pick_first"));
         let data = &self.file.hex().bytes[self.side.index()][range];
         let text = if self.file.binary.cursor.text {
-            let text = std::str::from_utf8(data).context("选区不是完整的 UTF-8 文字，请在字节区复制")?;
-            ensure!(!text.contains('\0'), "包含空字节，请在字节区复制");
+            let text = std::str::from_utf8(data).context(tr!("hex.not_utf8"))?;
+            ensure!(!text.contains('\0'), tr!("hex.has_nul"));
             text.to_owned()
         } else {
             hex_text(data)
@@ -311,7 +305,7 @@ impl Tab {
         if cut {
             self.hex_remove(false, cx)?;
         } else {
-            self.info("已复制所选内容", cx);
+            self.info(tr!("hex.copied"), cx);
         }
         Ok(())
     }
@@ -368,17 +362,19 @@ impl Tab {
         }
         let result = match (ctrl, key) {
             (true, "c" | "x") => self.hex_clipboard(key == "x", cx),
-            (true, "v") => {
-                cx.read_from_clipboard().and_then(|c| c.text()).context("剪贴板中没有文字").and_then(|s| {
+            (true, "v") => cx
+                .read_from_clipboard()
+                .and_then(|c| c.text())
+                .context(tr!("actions.no_clipboard_text"))
+                .and_then(|s| {
                     if self.file.binary.cursor.text {
                         self.hex_write(s.as_bytes(), true, cx)
                     } else {
                         let bytes = parse_hex(&s)?;
-                        ensure!(!bytes.is_empty(), "没有可粘贴的字节");
+                        ensure!(!bytes.is_empty(), tr!("hex.nothing_to_paste"));
                         self.hex_write(&bytes, false, cx)
                     }
-                })
-            }
+                }),
             (false, "backspace" | "delete") => self.hex_remove(key == "backspace", cx),
             _ => {
                 match (ctrl, key) {
@@ -437,7 +433,7 @@ impl Tab {
     pub(in crate::ui::tab) fn hex_escape(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let c = &mut self.file.binary.cursor;
         if c.high.take().is_some() {
-            self.info("已取消未输完的字节", cx);
+            self.info(tr!("hex.byte_cancelled"), cx);
         } else if self.file.binary.panel.is_some() {
             self.hex_panel(None, w, cx);
         } else {
@@ -469,9 +465,9 @@ impl Tab {
             self.file.binary.cursor.select(at..at);
             self.hex_panel(None, w, cx);
             self.hex_reveal(true, cx);
-            self.info(format!("已跳到 0x{at:08X}"), cx);
+            self.info(tr!("hex.jumped", format!("{at:08X}")), cx);
         } else {
-            self.fail(format!("请输入 0 到 {len} 的位置，也可使用 0x 开头的十六进制数"), cx);
+            self.fail(tr!("hex.offset_range", len), cx);
         }
     }
 
@@ -482,7 +478,7 @@ impl Tab {
 
     fn hex_needle(&self, cx: &App) -> Result<Vec<u8>> {
         let needle = self.hex_query(&self.search, cx)?;
-        ensure!(!needle.is_empty(), "请先输入要查找的内容");
+        ensure!(!needle.is_empty(), tr!("hex.enter_needle"));
         Ok(needle)
     }
 
@@ -503,10 +499,10 @@ impl Tab {
             self.file.binary.cursor.select(at..at + needle.len());
             self.file.binary.cursor.text = self.file.binary.find_text;
             self.hex_reveal(true, cx);
-            let wrap = if prev && at >= from || !prev && at < from { "已绕回 · " } else { "" };
-            self.info(format!("{wrap}{} · 位置 0x{at:08X} · 已选 {} 字节", self.side, needle.len()), cx);
+            let wrap = if prev && at >= from || !prev && at < from { tr!("hex.wrapped") } else { "" };
+            self.info(tr!("hex.found", wrap, self.side, format!("{at:08X}"), needle.len()), cx);
         } else {
-            self.info(format!("{}没有匹配内容", self.side), cx);
+            self.info(tr!("hex.no_match", self.side), cx);
         }
     }
 
@@ -514,7 +510,7 @@ impl Tab {
         let f = &self.file;
         let changes = &f.hex().different;
         if changes.is_empty() {
-            self.info("没有其他差异", cx);
+            self.info(tr!("hex.no_more_differences"), cx);
             return;
         }
         let row = match (prev, f.cursor) {
@@ -532,7 +528,7 @@ impl Tab {
         }
         self.file.binary.cursor.select(pos..pos + 1);
         self.hex_reveal(true, cx);
-        self.info(format!("差异位置 0x{pos:08X}"), cx);
+        self.info(tr!("hex.difference_at", format!("{pos:08X}")), cx);
     }
 
     fn hex_replace(&mut self, all: bool, _w: &mut Window, cx: &mut Context<Self>) {
@@ -542,7 +538,7 @@ impl Tab {
         let mut run = || -> Result<()> {
             let needle = self.hex_needle(cx)?;
             let replacement = self.hex_query(&self.file.binary.replacement, cx)?;
-            ensure!(needle != replacement, "查找和替换内容完全相同");
+            ensure!(needle != replacement, tr!("hex.same_find_replace"));
             if all {
                 let (count, at) = self.file.hex_mut().replace_all(self.side, &needle, &replacement)?;
                 if count > 0 {
@@ -550,12 +546,12 @@ impl Tab {
                     self.file.binary.cursor.select(at..at + replacement.len());
                     self.hex_reveal(true, cx);
                 }
-                self.info(format!("{}已替换 {count} 处", self.side), cx);
+                self.info(tr!("hex.replaced", self.side, count), cx);
             } else {
                 let mut range = self.hex_range(false);
                 if self.file.hex().bytes[self.side.index()][range.clone()] != needle {
                     let Some(pos) = self.file.hex().find(self.side, &needle, range.end, false) else {
-                        self.info("没有找到匹配内容", cx);
+                        self.info(tr!("hex.not_found"), cx);
                         return Ok(());
                     };
                     range = pos..pos + needle.len();
@@ -564,7 +560,7 @@ impl Tab {
                 let next = range.start + replacement.len();
                 self.hex_changed(next, cx);
                 self.hex_find(false, cx);
-                self.info("已替换 1 处 · Ctrl + Z 撤销", cx);
+                self.info(tr!("hex.replaced_one"), cx);
             }
             Ok(())
         };
@@ -639,8 +635,14 @@ impl Tab {
         if dual {
             let only = self.file.only_diff;
             bar = bar
-                .child(chip("hex-filter", if only { "显示全部" } else { "仅差异" }, only, p).on_click(
-                    cx.listener(move |s, _, w, cx| {
+                .child(
+                    chip(
+                        "hex-filter",
+                        if only { tr!("hex.show_all") } else { tr!("common.differences_only") },
+                        only,
+                        p,
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| {
                         s.file.only_diff = !only;
                         s.scroll = UniformListScrollHandle::new();
                         s.motion.stop();
@@ -652,8 +654,8 @@ impl Tab {
                         }
                         s.focus.focus(w, cx);
                         cx.notify();
-                    }),
-                ))
+                    })),
+                )
                 .child(
                     btn("hex-previous", "chevron-up", "", Tone::Ghost, p)
                         .on_click(cx.listener(|s, _, _, cx| s.hex_difference(true, cx))),
@@ -663,16 +665,28 @@ impl Tab {
                         .on_click(cx.listener(|s, _, _, cx| s.hex_difference(false, cx))),
                 )
                 .child(
-                    btn("hex-left", "arrow-left", if compact { "" } else { "向左" }, Tone::Border, p)
-                        .on_click(cx.listener(|s, _, _, cx| s.hex_copy_side(Side::Right, cx))),
+                    btn(
+                        "hex-left",
+                        "arrow-left",
+                        if compact { "" } else { tr!("common.left") },
+                        Tone::Border,
+                        p,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.hex_copy_side(Side::Right, cx))),
                 )
                 .child(
-                    btn("hex-right", "arrow-right", if compact { "" } else { "向右" }, Tone::Border, p)
-                        .on_click(cx.listener(|s, _, _, cx| s.hex_copy_side(Side::Left, cx))),
+                    btn(
+                        "hex-right",
+                        "arrow-right",
+                        if compact { "" } else { tr!("common.right") },
+                        Tone::Border,
+                        p,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.hex_copy_side(Side::Left, cx))),
                 )
                 .child(sep(p));
         }
-        for (i, label) in ["字节", "文字"].into_iter().enumerate() {
+        for (i, label) in [tr!("rules.bytes"), tr!("hex.text")].into_iter().enumerate() {
             bar = bar.child(
                 chip(("hex-zone", i), label, c.text == (i == 1), p)
                     .on_click(cx.listener(move |s, _, w, cx| s.hex_mode(i == 1, w, cx))),
@@ -682,7 +696,7 @@ impl Tab {
             btn(
                 "hex-insert",
                 "",
-                if c.insert { "插入" } else { "覆盖" },
+                if c.insert { tr!("hex.insert") } else { tr!("common.overwrite") },
                 if c.insert { Tone::On } else { Tone::Border },
                 p,
             )
@@ -702,11 +716,11 @@ impl Tab {
         )
         .child(flex())
         .child(
-            btn("hex-jump", "crosshair", "跳转", Tone::Ghost, p)
+            btn("hex-jump", "crosshair", tr!("hex.jump"), Tone::Ghost, p)
                 .on_click(cx.listener(|s, _, w, cx| s.hex_panel(Some(Panel::Go), w, cx))),
         )
         .child(
-            btn("hex-find", "replace", "查找替换", Tone::Ghost, p)
+            btn("hex-find", "replace", tr!("actions.find_replace"), Tone::Ghost, p)
                 .on_click(cx.listener(|s, _, w, cx| s.hex_panel(Some(Panel::Replace), w, cx))),
         )
         .child(
@@ -714,11 +728,11 @@ impl Tab {
                 "hex-save",
                 "save",
                 if !dual {
-                    "保存"
+                    tr!("common.save")
                 } else if self.side == Side::Left {
-                    "保存左侧"
+                    tr!("actions.save_left")
                 } else {
-                    "保存右侧"
+                    tr!("actions.save_right")
                 },
                 Tone::Border,
                 p,
@@ -740,15 +754,15 @@ impl Tab {
         ));
         if panel == Panel::Go {
             bar = bar
-                .child(text("跳转到", 13., p.muted))
+                .child(text(tr!("hex.jump_to"), 13., p.muted))
                 .child(div().w(px(290.)).child(compact_input(&b.offset, p).cleanable(true)))
                 .child(
-                    btn("jump", "arrow-right", "跳转", Tone::Primary, p)
+                    btn("jump", "arrow-right", tr!("hex.jump"), Tone::Primary, p)
                         .on_click(cx.listener(|s, _, w, cx| s.hex_jump(w, cx))),
                 )
                 .child(flex());
         } else {
-            for (i, label) in ["字节", "文字"].into_iter().enumerate() {
+            for (i, label) in [tr!("rules.bytes"), tr!("hex.text")].into_iter().enumerate() {
                 bar = bar.child(chip(("query-mode", i), label, b.find_text == (i == 1), p).on_click(
                     cx.listener(move |s, _, w, cx| {
                         s.file.binary.find_text = i == 1;
@@ -764,23 +778,23 @@ impl Tab {
                         .on_click(cx.listener(|s, _, _, cx| s.hex_find(true, cx))),
                 )
                 .child(
-                    btn("after", "chevron-down", "查找", Tone::Border, p)
+                    btn("after", "chevron-down", tr!("common.find"), Tone::Border, p)
                         .on_click(cx.listener(|s, _, _, cx| s.hex_find(false, cx))),
                 );
             if panel == Panel::Replace {
                 bar = bar
                     .child(flex().child(compact_input(&b.replacement, p).cleanable(true)))
                     .child(
-                        btn("replace-next", "", "替换", Tone::Border, p)
+                        btn("replace-next", "", tr!("common.replace"), Tone::Border, p)
                             .on_click(cx.listener(|s, _, w, cx| s.hex_replace(false, w, cx))),
                     )
                     .child(
-                        btn("replace-all", "", "全部替换", Tone::Primary, p)
+                        btn("replace-all", "", tr!("common.replace_all"), Tone::Primary, p)
                             .on_click(cx.listener(|s, _, w, cx| s.hex_replace(true, w, cx))),
                     );
             } else {
                 bar = bar.child(
-                    btn("replace-open", "replace", "替换", Tone::Border, p)
+                    btn("replace-open", "replace", tr!("common.replace"), Tone::Border, p)
                         .on_click(cx.listener(|s, _, w, cx| s.hex_panel(Some(Panel::Replace), w, cx))),
                 );
             }
@@ -810,7 +824,7 @@ impl Tab {
                 .flex_1()
                 .border_l_1()
                 .border_color(p.line)
-                .child(text("位置", 12., p.muted).w(px(address)).text_center());
+                .child(text(tr!("hex.position"), 12., p.muted).w(px(address)).text_center());
             for i in 0..16 {
                 let here = self.side == side && i == self.file.binary.cursor.at % 16;
                 pane = pane.child(
@@ -820,7 +834,7 @@ impl Tab {
                         .text_center(),
                 );
             }
-            header = header.child(pane.child(text("文字 · UTF-8", 12., p.muted).ml(px(14.))));
+            header = header.child(pane.child(text(tr!("hex.text_utf8"), 12., p.muted).ml(px(14.))));
         }
         header
     }
@@ -965,7 +979,12 @@ impl Tab {
         .track_scroll(&self.scroll)
         .size_full();
         if count == 0 {
-            root = root.child(empty("circle-check", "没有差异", "点击“显示全部”继续编辑。", p));
+            root = root.child(empty(
+                "circle-check",
+                tr!("hex.no_differences"),
+                tr!("hex.no_differences_hint"),
+                p,
+            ));
         } else {
             let view = cx.entity();
             let focus = self.focus.clone();
@@ -1003,11 +1022,11 @@ impl Tab {
                 .flex_shrink_0()
                 .bg(p.subtle)
                 .child(strong(format!("{} · 0x{at:08X}  ({at})", self.side), 12., p.accent))
-                .child(text(format!("已选 {} 字节", c.selection().len()), 12., p.text))
-                .child(text(if c.text { "文字 · UTF-8" } else { "十六进制" }, 12., p.muted))
+                .child(text(tr!("hex.selected_bytes", c.selection().len()), 12., p.text))
+                .child(text(if c.text { tr!("hex.text_utf8") } else { tr!("hex.hexadecimal") }, 12., p.muted))
                 .when(!c.composing.is_empty(), |a| a.child(cut(c.composing.clone(), 13., p.accent)))
                 .child(flex())
-                .child(cut("Tab 切换区域　Insert 切换覆盖 / 插入　Ctrl + G 跳转", 12., p.muted)),
+                .child(cut(tr!("hex.keys_hint"), 12., p.muted)),
         )
     }
 }

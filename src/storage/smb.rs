@@ -1,5 +1,6 @@
 //! macOS 和 Linux 直接访问共享目录，无需管理员挂载，也不把密码交给命令行。
 use super::{Backend, Listing, Reader, check_expected, cloud::runtime};
+use crate::tr;
 use crate::{
     config::Profile,
     job::Job,
@@ -19,26 +20,27 @@ use std::{
 
 pub(super) fn address(raw: &str) -> Result<String> {
     let path = raw.replace('\\', "/");
-    let path = path.strip_prefix("//").context("请填写共享主机")?.trim_end_matches('/');
+    let path = path.strip_prefix("//").context(tr!("local.share_host_required"))?.trim_end_matches('/');
     validate_key(path)?;
-    let (host, tail) = path.split_once('/').context("请填写共享名")?;
-    ensure!(!host.contains(['@', '?', '#', '%', ' ']), "共享主机名无效");
+    let (host, tail) = path.split_once('/').context(tr!("config.share_required"))?;
+    ensure!(!host.contains(['@', '?', '#', '%', ' ']), tr!("smb.bad_host"));
     let mut url = url::Url::parse(&format!("smb://{host}"))?;
-    url.path_segments_mut().map_err(|_| anyhow::anyhow!("共享地址无效"))?.extend(tail.split('/'));
+    url.path_segments_mut().map_err(|_| anyhow::anyhow!(tr!("smb.bad_address")))?.extend(tail.split('/'));
     Ok(url.into())
 }
 
 fn parts(raw: &str) -> Result<(String, String, String)> {
     let location = if raw.starts_with("smb://") { raw.to_owned() } else { address(raw)? };
     let url = url::Url::parse(&location)?;
-    let host = percent_encoding::percent_decode_str(url.host_str().context("缺少共享主机")?).decode_utf8()?;
+    let host =
+        percent_encoding::percent_decode_str(url.host_str().context(tr!("smb.no_host"))?).decode_utf8()?;
     let tail = percent_encoding::percent_decode_str(url.path()).decode_utf8()?;
     let tail = tail.trim_matches('/');
     validate_key(&host)?;
-    ensure!(!host.contains(['/', '@', '?', '#']), "共享主机名无效");
+    ensure!(!host.contains(['/', '@', '?', '#']), tr!("smb.bad_host"));
     validate_key(tail)?;
     let (share, root) = tail.split_once('/').unwrap_or((tail, ""));
-    ensure!(!share.eq_ignore_ascii_case("IPC$"), "请选择磁盘共享");
+    ensure!(!share.eq_ignore_ascii_case("IPC$"), tr!("smb.disk_share"));
     Ok((host.into_owned(), share.to_owned(), root.to_owned()))
 }
 
@@ -75,9 +77,8 @@ impl Smb {
         let target = ShareTarget::new(host, name)?;
         let auth = Credentials::ntlm(&profile.user, profile.password());
         let client = Client::new();
-        let share = runtime()
-            .block_on(client.connect_share(&target, auth))
-            .context("无法连接共享，请检查地址和账号")?;
+        let share =
+            runtime().block_on(client.connect_share(&target, auth)).context(tr!("smb.connect_failed"))?;
         Ok(Self { share, root, _client: client })
     }
 
@@ -87,7 +88,7 @@ impl Smb {
         for (end, _) in name.match_indices('/') {
             ensure!(
                 self.info(&SharePath::new(&name[..end])?)?.is_some_and(|s| s.is_dir()),
-                "共享路径包含链接或无效目录"
+                tr!("apple.share_invalid")
             );
         }
         Ok(SharePath::new(if name.is_empty() { "." } else { &name })?)
@@ -113,7 +114,7 @@ impl Smb {
             Resource::Directory(d) => {
                 runtime().block_on(d.close())?;
             }
-            Resource::Pipe(_) => bail!("共享位置不是普通文件或目录"),
+            Resource::Pipe(_) => bail!(tr!("smb.not_regular")),
         }
         Ok(Some(stamp(dir, m.is_reparse_point(), m.len(), m.written(), m.is_readonly())))
     }
@@ -161,7 +162,7 @@ impl Read for Stream {
             .block_on(self.file.read_at_into(self.offset, &mut buf[..len]))
             .map_err(io::Error::other)?;
         if n == 0 || n > len {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "共享文件长度已变化"));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, tr!("smb.length_changed")));
         }
         self.offset += n as u64;
         Ok(n)
@@ -189,7 +190,7 @@ impl Backend for Smb {
                 entry.written(),
                 entry.is_readonly(),
             );
-            ensure!(result.insert(entry.name().into(), info).is_none(), "共享目录出现重名，请刷新");
+            ensure!(result.insert(entry.name().into(), info).is_none(), tr!("smb.duplicate_name"));
         }
         drop(items);
         runtime().block_on(dir.close())?;
@@ -204,7 +205,7 @@ impl Backend for Smb {
         let options = FileOpenOptions::open_existing().with_background_cleanup();
         let file = runtime().block_on(self.share.open_file(&self.path(key)?, options))?;
         let m = file.opened_metadata();
-        ensure!(!m.is_reparse_point(), "已跳过共享链接");
+        ensure!(!m.is_reparse_point(), tr!("smb.link_skipped"));
         Ok(Box::new(Stream { file, offset: 0, len: m.len() }))
     }
 
@@ -222,11 +223,11 @@ impl Backend for Smb {
                 runtime().block_on(file.write_all_at(offset, bytes::Bytes::copy_from_slice(&buf[..n])))?;
                 offset += n as u64;
             }
-            ensure!(data.read(&mut [0])? == 0, "来源文件长度已变化");
+            ensure!(data.read(&mut [0])? == 0, tr!("apple.source_changed"));
             runtime().block_on(file.flush())?;
             if source.modified != 0 {
                 let time =
-                    chrono::DateTime::from_timestamp_millis(source.modified).context("文件时间无效")?;
+                    chrono::DateTime::from_timestamp_millis(source.modified).context(tr!("smb.bad_time"))?;
                 runtime().block_on(
                     file.set_metadata(MetadataUpdate { written: Some(time.into()), ..Default::default() }),
                 )?;
@@ -241,7 +242,7 @@ impl Backend for Smb {
         // 改名请求发出后若连接断开，不能按句柄删除可能已经就位的文件。
         runtime()
             .block_on(if expected.is_some() { file.rename_replace(&dest) } else { file.rename(&dest) })
-            .with_context(|| format!("共享未确认写入结果，请检查目标和临时文件「{}」", temp.as_str()))?;
+            .with_context(|| tr!("smb.write_unconfirmed", temp.as_str()))?;
         runtime().block_on(file.close())?;
         Ok(())
     }

@@ -1,4 +1,5 @@
 use super::{Backend, Listing, Reader, check_expected};
+use crate::tr;
 use crate::{
     config::{Profile, Protocol},
     model::{Kind, Stamp, combine, parent, validate_key},
@@ -45,7 +46,7 @@ pub(super) fn runtime() -> &'static Runtime {
             .thread_stack_size(8 * 1024 * 1024)
             .enable_all()
             .build()
-            .expect("无法创建网络线程")
+            .expect(tr!("cloud.no_thread"))
     })
 }
 
@@ -55,8 +56,11 @@ impl Cloud {
         let op = match p.protocol {
             Protocol::Sftp => {
                 let u = url::Url::parse(&p.address)?;
-                let endpoint =
-                    format!("ssh://{}:{}", u.host_str().context("缺少服务器名称")?, u.port().unwrap_or(22));
+                let endpoint = format!(
+                    "ssh://{}:{}",
+                    u.host_str().context(tr!("cloud.no_host"))?,
+                    u.port().unwrap_or(22)
+                );
                 let root = percent_encoding::percent_decode_str(u.path()).decode_utf8()?;
                 if !root.trim_matches('/').is_empty() {
                     validate_key(root.trim_matches('/'))?;
@@ -74,7 +78,7 @@ impl Cloud {
                 Operator::new(s)?
             }
             Protocol::S3 => {
-                ensure!(!p.user.is_empty() && !p.password().is_empty(), "请填写访问密钥和密钥密码");
+                ensure!(!p.user.is_empty() && !p.password().is_empty(), tr!("cloud.keys_required"));
                 let region = if p.region.is_empty() { "us-east-1" } else { &p.region };
                 let u = url::Url::parse(&p.address)?;
                 let root = percent_encoding::percent_decode_str(u.path()).decode_utf8()?;
@@ -90,7 +94,7 @@ impl Cloud {
                     .secret_access_key(p.password());
                 Operator::new(s)?
             }
-            _ => bail!("不支持的远端连接"),
+            _ => bail!(tr!("cloud.unsupported")),
         };
         let op = op.layer(
             TimeoutLayer::new()
@@ -105,7 +109,7 @@ impl Cloud {
         if size <= CHUNK {
             let mut v = Vec::with_capacity(size as usize);
             data.take(size + 1).read_to_end(&mut v)?;
-            ensure!(v.len() as u64 == size, "源文件长度已变化");
+            ensure!(v.len() as u64 == size, tr!("cloud.source_changed"));
             self.op.write_options(key, v, opts)?;
             return Ok(());
         }
@@ -118,7 +122,7 @@ impl Cloud {
                 left -= v.len() as u64;
                 writer.write(v)?;
             }
-            ensure!(data.read(&mut [0])? == 0, "源文件长度变化");
+            ensure!(data.read(&mut [0])? == 0, tr!("cloud.source_grew"));
             writer.close()?;
             Ok(())
         })();
@@ -142,13 +146,13 @@ impl Backend for Cloud {
             if full == key {
                 continue;
             }
-            let name = full.strip_prefix(&prefix).context("服务器返回了其他目录的文件")?;
-            ensure!(!name.contains('/'), "目录层级不符，请检查连接");
+            let name = full.strip_prefix(&prefix).context(tr!("cloud.foreign_file"))?;
+            ensure!(!name.contains('/'), tr!("cloud.depth_mismatch"));
             let s = stamp(entry.metadata());
             if let Some(before) = out.insert(name.to_owned(), s.clone())
                 && (!s.is_dir() || !before.is_dir())
             {
-                out.insert(name.to_owned(), Stamp::unavailable(false, "远端存在同名文件和文件夹"));
+                out.insert(name.to_owned(), Stamp::unavailable(false, tr!("cloud.name_clash")));
             }
         }
         Ok(out)
@@ -165,14 +169,14 @@ impl Backend for Cloud {
             if full == key {
                 continue;
             }
-            let name = full.strip_prefix(&prefix).context("存储桶返回了其他位置的内容")?;
+            let name = full.strip_prefix(&prefix).context(tr!("cloud.bucket_foreign"))?;
             if let Err(e) = validate_key(name) {
-                super::listing_issue(&mut out, format!("无法使用路径 {name:?} · {e}"));
+                super::listing_issue(&mut out, tr!("cloud.unusable_path", name, e));
                 continue;
             }
             let info = stamp(entry.metadata());
             if out.insert(name.into(), info).is_some() {
-                out.insert(name.into(), Stamp::unavailable(false, "存储桶中有同名文件和目录"));
+                out.insert(name.into(), Stamp::unavailable(false, tr!("cloud.bucket_name_clash")));
             }
         }
         Ok(out)
@@ -198,7 +202,7 @@ impl Backend for Cloud {
             let run = (|| -> Result<()> {
                 self.upload(&temp, data, source.size, opts)?;
                 check_expected(expected, self.stat(key)?.as_ref())?;
-                self.op.rename(&temp, key).context("服务器不支持直接替换，原文件已保留")?;
+                self.op.rename(&temp, key).context(tr!("cloud.no_replace"))?;
                 Ok(())
             })();
             if run.is_err() {
@@ -226,7 +230,7 @@ impl Backend for Cloud {
     }
     fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
         if old.is_dir() {
-            ensure!(self.list(key, None)?.is_empty(), "目录中仍有内容，取消删除");
+            ensure!(self.list(key, None)?.is_empty(), tr!("cloud.folder_not_empty"));
             if !self.virtual_dirs() {
                 self.op.delete(&directory(key))?;
             }
@@ -236,7 +240,7 @@ impl Backend for Cloud {
         Ok(())
     }
     fn rename(&self, key: &str, dest: &str, old: &Stamp) -> Result<()> {
-        ensure!(!old.is_dir(), "当前服务不支持直接更改目录名");
+        ensure!(!old.is_dir(), tr!("cloud.no_folder_rename"));
         self.op.rename(key, dest)?;
         Ok(())
     }

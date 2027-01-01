@@ -1,4 +1,5 @@
 use super::{Comparison, Status, canonical};
+use crate::tr;
 use crate::{
     job::{Job, Metered},
     model::{Side, leaf},
@@ -22,13 +23,13 @@ pub struct Query {
 
 impl Query {
     pub fn new(value: &str, regex: bool, case: bool, side: Option<Side>) -> Result<Self> {
-        ensure!(!value.is_empty() && value.len() <= 2048, "请输入要查找的内容，最长 2048 字节");
+        ensure!(!value.is_empty() && value.len() <= 2048, tr!("search.term_required"));
         let pattern = if regex { value.to_owned() } else { regex::escape(value) };
         let pattern = RegexBuilder::new(&pattern)
             .case_insensitive(!case)
             .size_limit(4 * 1024 * 1024)
             .build()
-            .context("请检查搜索表达式")?;
+            .context(tr!("search.bad_expression"))?;
         Ok(Self { pattern, side })
     }
 }
@@ -50,13 +51,7 @@ pub struct Found {
 }
 impl Found {
     pub fn summary(&self) -> String {
-        format!(
-            "检查 {} 份文件，匹配 {} 份，跳过 {} 份，读取失败 {} 份",
-            self.checked,
-            self.hits.len(),
-            self.skipped,
-            self.problems.len()
-        )
+        tr!("search.summary", self.checked, self.hits.len(), self.skipped, self.problems.len())
     }
 }
 
@@ -102,8 +97,8 @@ impl Comparison {
                 }
             }
         }
-        ensure!(!targets.is_empty(), "没有可以搜索的文件");
-        job.start(targets.len(), "正在文件内容中查找");
+        ensure!(!targets.is_empty(), tr!("search.no_files"));
+        job.start(targets.len(), tr!("search.searching_files"));
         let mut found = Found::default();
         for batch in targets.chunks(256) {
             job.check()?;
@@ -120,7 +115,7 @@ impl Comparison {
                         Metered::new(store.read(&item.path)?, job)
                             .take(MAX_BYTES + 1)
                             .read_to_end(&mut bytes)?;
-                        ensure!(bytes.len() as u64 == item.stamp.size, "长度已变化，请刷新");
+                        ensure!(bytes.len() as u64 == item.stamp.size, tr!("search.length_changed"));
                         let Ok(doc) = Document::parse(&bytes) else {
                             return Ok(Outcome::Skip);
                         };

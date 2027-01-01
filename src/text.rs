@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::{config::TextRules, model::Side};
 use anyhow::{Context, Result, bail, ensure};
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
@@ -45,7 +46,7 @@ impl Codec {
                 result.extend([0xef, 0xbb, 0xbf]);
             }
             let (encoded, _, errors) = self.encoding.encode(text);
-            ensure!(!errors, "原编码无法保存部分字符，请改为 UTF-8 后保存");
+            ensure!(!errors, tr!("text.codec_cannot_encode"));
             result.extend_from_slice(&encoded);
         }
         Ok(result)
@@ -62,7 +63,7 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Codec)> {
         ensure!(
             bytes.len().is_multiple_of(2)
                 && (even.max(odd) > sample.len() / 5 && even.min(odd) < even.max(odd) / 3 + 1),
-            "文件包含二进制内容，请使用十六进制比较"
+            tr!("text.binary_content")
         );
         (if odd > even { UTF_16LE } else { UTF_16BE }, 0)
     } else if std::str::from_utf8(bytes).is_ok() {
@@ -73,7 +74,7 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Codec)> {
         (d.guess(Some(b"cn"), true), 0)
     };
     let (text, bad) = encoding.decode_without_bom_handling(&bytes[start..]);
-    ensure!(!bad && !text.contains('\0'), "无法按 {} 读取，请用十六进制比较查看原始内容", encoding.name());
+    ensure!(!bad && !text.contains('\0'), tr!("text.cannot_decode", encoding.name()));
     Ok((text.into_owned(), Codec { encoding, bom: start != 0 }))
 }
 
@@ -234,7 +235,12 @@ impl Normalizer {
         let ignore = if rules.pattern.is_empty() {
             None
         } else {
-            Some(RegexBuilder::new(&rules.pattern).size_limit(2_000_000).build().context("忽略表达式无效")?)
+            Some(
+                RegexBuilder::new(&rules.pattern)
+                    .size_limit(2_000_000)
+                    .build()
+                    .context(tr!("text.bad_pattern"))?,
+            )
         };
         Ok(Self { rules: rules.clone(), ignore })
     }
@@ -307,7 +313,7 @@ pub struct Alignment {
 
 impl Alignment {
     pub fn diff(docs: &[Document; 2], rules: &TextRules) -> Result<Self> {
-        ensure!(docs.iter().all(|d| d.count() <= 1_000_000), "行数超过一百万，请改用文件夹逐字节核对");
+        ensure!(docs.iter().all(|d| d.count() <= 1_000_000), tr!("text.too_many_lines"));
         let normalizer = Normalizer::new(rules)?;
         let (a, ai) = normalizer.keys(&docs[0]);
         let (b, bi) = normalizer.keys(&docs[1]);
@@ -371,7 +377,7 @@ impl Alignment {
     pub fn take(&self, docs: &[Document; 2], hunk: usize, source: Side) -> Result<Document> {
         let s = source.index();
         let d = source.other().index();
-        let h = self.hunks.get(hunk).context("请先选中一处差异")?;
+        let h = self.hunks.get(hunk).context(tr!("text.pick_difference"))?;
         let mut text = docs[d].text.to_string();
         let range = docs[d].bytes(h.ranges[d].clone());
         let new = docs[s].lines(h.ranges[s].clone());
@@ -424,15 +430,19 @@ pub fn auto_merge(base: &str, left: &str, right: &str) -> (String, usize) {
         Err(text) => {
             let mut output = String::with_capacity(text.len());
             let mut count = 0;
+            let left = format!("<<<<<<< {}\n", Side::Left.label());
+            let base = format!("||||||| {}\n", tr!("text.base_marker"));
+            let right = format!(">>>>>>> {}\n", Side::Right.label());
             for line in text.split_inclusive('\n') {
-                match line {
-                    "<<<<<<< ours\n" => {
-                        output.push_str("<<<<<<< 左侧\n");
-                        count += 1;
-                    }
-                    "||||||| original\n" => output.push_str("||||||| 共同原稿\n"),
-                    ">>>>>>> theirs\n" => output.push_str(">>>>>>> 右侧\n"),
-                    _ => output.push_str(line),
+                if line == "<<<<<<< ours\n" {
+                    output.push_str(&left);
+                    count += 1;
+                } else if line == "||||||| original\n" {
+                    output.push_str(&base);
+                } else if line == ">>>>>>> theirs\n" {
+                    output.push_str(&right);
+                } else {
+                    output.push_str(line);
                 }
             }
             (output, count.max(1))
@@ -452,21 +462,26 @@ pub fn resolve_conflicts(value: &str, choice: Choice, limit: usize) -> Result<St
     let mut state = Region::Text;
     let mut resolved = 0;
     let mut output = String::with_capacity(value.len());
+    // 标记里的称呼与生成时保持一致。
+    let left = format!("<<<<<<< {}", Side::Left.label());
+    let base = format!("||||||| {}", tr!("text.base_marker"));
+    let right = format!(">>>>>>> {}", Side::Right.label());
     for line in value.split_inclusive('\n') {
         if resolved == limit {
             output.push_str(line);
             continue;
         }
-        match (state, line.trim_end_matches(['\n', '\r'])) {
-            (Region::Text, "<<<<<<< 左侧") => state = Region::Left,
-            (Region::Left, "||||||| 共同原稿") => state = Region::Base,
+        let text = line.trim_end_matches(['\n', '\r']);
+        match (state, text) {
+            (Region::Text, _) if text == left => state = Region::Left,
+            (Region::Left, _) if text == base => state = Region::Base,
             (Region::Base, "=======") => state = Region::Right,
-            (Region::Right, ">>>>>>> 右侧") => {
+            (Region::Right, _) if text == right => {
                 state = Region::Text;
                 resolved += 1;
             }
-            (_, "<<<<<<< 左侧" | "||||||| 共同原稿" | ">>>>>>> 右侧") => {
-                bail!("冲突标记不完整，请检查合并区的标记行")
+            (_, _) if text == left || text == base || text == right => {
+                bail!(tr!("text.conflict_marker_broken"))
             }
             (Region::Text, _) => output.push_str(line),
             (Region::Left, _) if matches!(choice, Choice::Left | Choice::Both) => output.push_str(line),
@@ -474,8 +489,8 @@ pub fn resolve_conflicts(value: &str, choice: Choice, limit: usize) -> Result<St
             _ => {}
         }
     }
-    ensure!(state == Region::Text, "冲突标记不完整，未替换任何文字");
-    ensure!(resolved == limit, "没有找到对应的冲突，请检查合并结果");
+    ensure!(state == Region::Text, tr!("text.incomplete_markers"));
+    ensure!(resolved == limit, tr!("text.conflict_not_found"));
     Ok(output)
 }
 
@@ -483,8 +498,8 @@ pub fn make_patch(left: &str, right: &str) -> String {
     diffy::create_patch(left, right).to_string()
 }
 pub fn apply_patch(original: &str, patch: &str) -> Result<String> {
-    let p = diffy::Patch::from_str(patch).context("无法识别补丁文件")?;
-    diffy::apply(original, &p).context("补丁与原文不匹配")
+    let p = diffy::Patch::from_str(patch).context(tr!("text.bad_patch"))?;
+    diffy::apply(original, &p).context(tr!("text.patch_mismatch"))
 }
 
 pub fn replace(
@@ -495,7 +510,7 @@ pub fn replace(
     case_sensitive: bool,
 ) -> Result<(String, usize)> {
     if query.is_empty() {
-        bail!("查找内容不能为空");
+        bail!(tr!("text.empty_find"));
     }
     let pattern = if regular { query.to_owned() } else { regex::escape(query) };
     let re = RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).size_limit(2_000_000).build()?;
@@ -510,7 +525,7 @@ pub fn replace(
         } else {
             result.push_str(replacement);
         }
-        ensure!(result.len() as u64 <= MAX_TEXT, "替换结果过大，原文未被修改");
+        ensure!(result.len() as u64 <= MAX_TEXT, tr!("text.replace_too_large"));
         end = m.end();
         count += 1;
     }

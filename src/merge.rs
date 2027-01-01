@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::{
     compare::{Comparison, Item, Row, Status, canonical, hash, single_tree},
     config::{Session, Settings},
@@ -28,12 +29,12 @@ pub enum Decision {
 impl Decision {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Use(Side::Left) => "取左侧",
-            Self::Use(Side::Right) => "取右侧",
-            Self::Merged(_) => "自动合并",
-            Self::Edited(_) => "手动合并",
-            Self::Skip => "忽略",
-            Self::Conflict(_) => "待处理",
+            Self::Use(Side::Left) => tr!("merge.take_left"),
+            Self::Use(Side::Right) => tr!("merge.take_right"),
+            Self::Merged(_) => tr!("merge.automatic"),
+            Self::Edited(_) => tr!("merge.manual"),
+            Self::Skip => tr!("common.ignore"),
+            Self::Conflict(_) => tr!("merge.pending"),
         }
     }
 }
@@ -57,12 +58,12 @@ impl FolderMerge {
             if session.base.trim().is_empty() { None } else { Some(hub.folder(&session.base, settings)?) };
         let pool = workers(settings.workers)?;
         let base_files = if let Some(store) = &base {
-            job.start(0, "正在读取共同原稿");
+            job.start(0, tr!("merge.reading_base"));
             pool.install(|| single_tree(store, &cmp.options, true, job))?
         } else {
             BTreeMap::new()
         };
-        job.start(cmp.rows.len(), "正在判断哪些修改可以合并");
+        job.start(cmp.rows.len(), tr!("merge.deciding"));
         let excluded: BTreeSet<_> = cmp
             .rows
             .iter()
@@ -111,13 +112,13 @@ impl FolderMerge {
     }
 
     pub fn plan(&self, cmp: &Comparison, target: Store, job: &Job) -> Result<MergePlan> {
-        ensure!(self.conflicts() == 0, "还有 {} 个冲突，请选择保留哪一侧或忽略", self.conflicts());
-        ensure!(target.writable(), "输出位置不支持写入");
+        ensure!(self.conflicts() == 0, tr!("merge.conflicts_left", self.conflicts()));
+        ensure!(target.writable(), tr!("merge.output_readonly"));
         ensure!(
             !cmp.stores.iter().chain(self.base.iter()).any(|s| s.overlaps(&target)),
-            "请指定独立的输出文件夹，保留原稿和两侧文件"
+            tr!("merge.separate_output")
         );
-        job.start(0, "正在检查输出目录");
+        job.start(0, tr!("merge.checking_output"));
         let existing = single_tree(
             &target,
             &crate::config::Options { match_case: cmp.options.match_case, ..Default::default() },
@@ -142,11 +143,11 @@ impl FolderMerge {
             let normalized = canonical(key, cmp.options.match_case);
             ensure!(
                 !normalized.match_indices('/').any(|(pos, _)| blocked.contains(&normalized[..pos])),
-                "「{key}」的上级目录存在冲突，请忽略整个冲突目录"
+                tr!("merge.parent_conflict", key)
             );
             ensure!(
                 output_names.insert(canonical(key, target.case_sensitive())),
-                "有多个项目会写入相同位置「{key}」"
+                tr!("merge.same_target", key)
             );
             let mut up = parent(key);
             while !up.is_empty() {
@@ -158,7 +159,7 @@ impl FolderMerge {
                 continue;
             }
             let old = existing.get(&canonical(key, cmp.options.match_case));
-            ensure!(old.is_none_or(|i| i.stamp.file()), "输出目录里已有同名文件夹或链接「{key}」");
+            ensure!(old.is_none_or(|i| i.stamp.file()), tr!("merge.output_has_folder", key));
             files.push(Output {
                 key: old.map_or_else(|| key.clone(), |v| v.path.clone()),
                 row: i,
@@ -169,7 +170,7 @@ impl FolderMerge {
         let mut make = vec![];
         for key in dirs {
             if let Some(old) = existing.get(&canonical(&key, cmp.options.match_case)) {
-                ensure!(old.stamp.is_dir(), "输出路径被文件或链接占用「{key}」");
+                ensure!(old.stamp.is_dir(), tr!("merge.output_path_taken", key));
             } else if !target.virtual_dirs() {
                 make.push(key);
             }
@@ -195,12 +196,12 @@ fn decide(row: &Row, stores: &[Store; 2], old: Option<(&Store, &Item)>, job: &Jo
             if same(&stores[side.index()], present, base, item, job)? {
                 return Ok(Decision::Skip);
             }
-            return Ok(Decision::Conflict("一侧删除，另一侧有修改".into()));
+            return Ok(Decision::Conflict(tr!("merge.deleted_vs_changed").into()));
         }
         return Ok(Decision::Use(side));
     }
-    let l = row.item(Side::Left).context("左侧文件缺失")?;
-    let r = row.item(Side::Right).context("右侧文件缺失")?;
+    let l = row.item(Side::Left).context(tr!("merge.left_missing"))?;
+    let r = row.item(Side::Right).context(tr!("merge.right_missing"))?;
     if row.basis == crate::compare::Basis::Bytes && row.status == Status::Same
         || same(&stores[0], l, &stores[1], r, job)?
     {
@@ -220,11 +221,11 @@ fn decide(row: &Row, stores: &[Store; 2], old: Option<(&Store, &Item)>, job: &Jo
                 if count == 0 {
                     return Ok(Decision::Merged(a.codec.encode(&merged)?.into()));
                 }
-                return Ok(Decision::Conflict(format!("有 {count} 处同时改动了相同行")));
+                return Ok(Decision::Conflict(tr!("merge.same_lines_changed", count)));
             }
         }
     }
-    Ok(Decision::Conflict("两边内容不同，请选择要保留的版本".into()))
+    Ok(Decision::Conflict(tr!("merge.both_differ").into()))
 }
 
 fn same(a: &Store, x: &Item, b: &Store, y: &Item, job: &Job) -> Result<bool> {
@@ -251,8 +252,8 @@ pub struct MergePlan {
 
 impl MergePlan {
     pub fn summary(&self) -> String {
-        format!(
-            "写入 {} 个文件，其中覆盖 {} 个，新建 {} 个文件夹",
+        tr!(
+            "merge.summary",
             self.files.len(),
             self.files.iter().filter(|v| v.old.is_some()).count(),
             self.dirs.len()
@@ -265,7 +266,7 @@ impl MergePlan {
         )?;
         let pool = workers(settings.workers)?;
         let backup = Backup::new(settings.backup)?;
-        job.start(self.dirs.len() + self.files.len(), "正在输出合并结果");
+        job.start(self.dirs.len() + self.files.len(), tr!("merge.writing"));
         for dir in &self.dirs {
             job.check()?;
             self.target.mkdir(dir)?;
@@ -289,14 +290,14 @@ impl MergePlan {
                         match &file.decision {
                             Decision::Merged(data) | Decision::Edited(data) => {
                                 for s in Side::BOTH {
-                                    let item = row.item(s).context("输入文件缺失")?;
+                                    let item = row.item(s).context(tr!("merge.input_missing"))?;
                                     cmp.stores[s.index()].checked(&item.path, Some(&item.stamp))?;
                                 }
                                 dest.put(data.to_vec(), file.old.as_ref(), job)?;
                             }
                             Decision::Use(side) => {
-                                let item = row.item(*side).context("所选版本已不存在")?;
-                                ensure!(item.stamp.kind == Kind::File, "跳过链接或目录");
+                                let item = row.item(*side).context(tr!("merge.version_gone"))?;
+                                ensure!(item.stamp.kind == Kind::File, tr!("merge.skip_links"));
                                 let src = &cmp.stores[side.index()];
                                 src.checked(&item.path, Some(&item.stamp))?;
                                 let data = crate::sync::checked_input(
@@ -306,12 +307,12 @@ impl MergePlan {
                                 )?;
                                 dest.store.write(&file.key, data, &item.stamp, file.old.as_ref())?;
                             }
-                            _ => bail!("尚未选择版本"),
+                            _ => bail!(tr!("merge.no_choice")),
                         }
                         Ok(())
                     })();
                     job.advance();
-                    result.err().map(|e| format!("{}，{e:#}", file.key))
+                    result.err().map(|e| tr!("merge.failed_file", file.key, e))
                 })
                 .collect()
         });

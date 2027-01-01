@@ -7,6 +7,7 @@ mod save;
 pub use save::{SaveAs, SaveRequest};
 pub mod table;
 
+use crate::tr;
 use crate::{
     config::{Session, Settings, TextRules},
     job::{Job, Metered},
@@ -96,14 +97,14 @@ fn usable<T>(results: [Result<T>; 2], issues: &mut [Option<String>; 2], blank: i
 impl Loaded {
     pub fn comparison_label(&self) -> &'static str {
         if self.sources.iter().any(|s| s.restored_language().is_some()) {
-            "还原代码比较（仅供参考）"
+            tr!("files.decompiled_comparison")
         } else if self.mode == Mode::Version
             && self
                 .sources
                 .iter()
                 .any(|s| crate::model::OBJECT_FILES.contains(&extension(&s.path()).as_str()))
         {
-            "库与目标文件比较"
+            tr!("files.library_comparison")
         } else {
             self.mode.label()
         }
@@ -113,10 +114,10 @@ impl Loaded {
         let (loaded, issues) = Self::preview(hub, session, settings, job)?;
         for (side, issue) in Side::BOTH.into_iter().zip(issues) {
             if let Some(issue) = issue {
-                bail!("无法读取{side} · {issue}");
+                bail!(tr!("files.cannot_read_side", side, issue));
             }
         }
-        loaded.context("请选择文件")
+        loaded.context(tr!("common.pick_file"))
     }
 
     pub fn preview(
@@ -129,7 +130,7 @@ impl Loaded {
         let mut current = session.clone();
         let mode = session.mode;
         let paths = &session.paths;
-        job.start(0, "正在读取文件");
+        job.start(0, tr!("files.reading"));
         let read = |side: Side| -> Result<_> {
             let path = &paths[side.index()];
             if mode == Mode::Edit && side == Side::Right
@@ -141,9 +142,9 @@ impl Loaded {
             job.check()?;
             let file = hub.file(path, settings)?;
             job.check()?;
-            let stamp = file.stat()?.with_context(|| format!("{path} 不存在"))?;
+            let stamp = file.stat()?.with_context(|| tr!("files.not_exist", path))?;
             job.check()?;
-            ensure!(stamp.file(), "请选择普通文件");
+            ensure!(stamp.file(), tr!("files.pick_regular"));
             if mode == Mode::Media && stamp.size > 64 * 1024 * 1024 && file.store.local_root.is_some() {
                 return Ok((Source { file: Some(file), stamp: Some(stamp), converted: false }, Vec::new()));
             }
@@ -152,20 +153,16 @@ impl Loaded {
                 Mode::Hex => binary::MAX_BINARY as u64,
                 _ => 384 * 1024 * 1024,
             };
-            ensure!(
-                stamp.size <= limit,
-                "文件超出当前查看器 {} 的限制，可使用文件夹逐字节核对",
-                format_size(limit)
-            );
+            ensure!(stamp.size <= limit, tr!("files.too_large_for_viewer", format_size(limit)));
             if session.single_side().is_some() {
-                job.start_bytes(stamp.size, "正在读取文件");
+                job.start_bytes(stamp.size, tr!("files.reading"));
             }
             let mut data = Vec::with_capacity(stamp.size as usize);
             Metered::new(file.store.read(&file.key)?, job).take(stamp.size + 1).read_to_end(&mut data)?;
             job.check()?;
-            ensure!(data.len() as u64 == stamp.size, "文件长度已变化，请刷新");
+            ensure!(data.len() as u64 == stamp.size, tr!("files.length_changed"));
             if session.single_side().is_some() {
-                job.start(0, "正在核对文件信息");
+                job.start(0, tr!("files.checking_info"));
             }
             file.store.checked(&file.key, Some(&stamp))?;
             Ok((Source { file: Some(file), stamp: Some(stamp), converted: false }, data))
@@ -183,7 +180,7 @@ impl Loaded {
         if paths.iter().all(String::is_empty) {
             return Ok((None, issues));
         }
-        job.start(0, "正在分析内容");
+        job.start(0, tr!("files.analyzing"));
         let single = current.single_side();
         let data = match mode {
             Mode::Text | Mode::Merge | Mode::Edit => {
@@ -287,14 +284,14 @@ impl Loaded {
                             mode,
                             &paths[s],
                             bytes,
-                            sources[s].stamp.as_ref().context("请先选择文件")?,
+                            sources[s].stamp.as_ref().context(tr!("files.pick_file_first"))?,
                         )
                     }
                 };
                 let (a, b) = rayon::join(|| props(0, &l), || props(1, &r));
                 Data::Properties(info::align(usable([a, b], &mut issues, Default::default)))
             }
-            _ => bail!("请先选择文件比较方式"),
+            _ => bail!(tr!("files.pick_mode")),
         };
         job.check()?;
         let opened = paths.iter().zip(&issues).any(|(p, issue)| !p.is_empty() && issue.is_none());
@@ -304,12 +301,12 @@ impl Loaded {
 
 pub fn check_archive(bytes: &[u8]) -> Result<()> {
     let archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-    ensure!(archive.len() <= 50_000, "文档内的文件数量过多");
+    ensure!(archive.len() <= 50_000, tr!("files.too_many_entries"));
     let mut size = 0u64;
     for i in 0..archive.len() {
         let item = archive.by_index_data(i)?;
         size = size.saturating_add(item.size());
-        ensure!(size <= 384 * 1024 * 1024, "文档解压后过大");
+        ensure!(size <= 384 * 1024 * 1024, tr!("files.too_large_expanded"));
     }
     Ok(())
 }
@@ -323,7 +320,7 @@ fn document(name: &str, bytes: &[u8], rules: &TextRules, job: &Job) -> Result<(D
     if !converted(&ext) {
         let doc = Document::parse(bytes)?.with_language(&ext);
         if rules.pretty && ext == "json" {
-            let json: serde_json::Value = serde_json::from_str(&doc.text).context("JSON 格式不正确")?;
+            let json: serde_json::Value = serde_json::from_str(&doc.text).context(tr!("files.bad_json"))?;
             return Ok((doc.with_text(serde_json::to_string_pretty(&json)?), true));
         }
         return Ok((doc, false));
@@ -331,25 +328,24 @@ fn document(name: &str, bytes: &[u8], rules: &TextRules, job: &Job) -> Result<(D
     let text = match ext.as_str() {
         "class" | "dll" | "exe" => {
             let language = if ext == "class" {
-                ensure!(bytes.starts_with(b"\xca\xfe\xba\xbe"), "不是有效的 Java 类文件");
+                ensure!(bytes.starts_with(b"\xca\xfe\xba\xbe"), tr!("files.bad_class"));
                 "java"
             } else {
-                ensure!(info::managed(bytes), "只有 .NET 程序可以还原为 C#，其他程序请用版本比较");
+                ensure!(info::managed(bytes), tr!("files.dotnet_only"));
                 "cs"
             };
-            job.start(0, "正在还原可读代码");
+            job.start(0, tr!("files.decompiling"));
             return Ok((Document::new(code::source(bytes, job)?).with_language(language), true));
         }
-        "pdf" => {
-            pdf_extract::extract_text_from_mem(bytes).map_err(|e| anyhow::anyhow!("PDF 文字读取失败，{e}"))?
-        }
+        "pdf" => pdf_extract::extract_text_from_mem(bytes)
+            .map_err(|e| anyhow::anyhow!(tr!("files.pdf_failed", e)))?,
         "rtf" => rtf_parser::RtfDocument::try_from(std::str::from_utf8(bytes)?)
-            .map_err(|_| anyhow::anyhow!("无法提取 RTF 文字"))?
+            .map_err(|_| anyhow::anyhow!(tr!("files.rtf_failed")))?
             .get_text(),
         _ => office_text(bytes, &ext)?,
     };
-    ensure!(!text.trim().is_empty(), "没有找到可比较的文字，扫描件请先识别文字");
-    ensure!(text.len() as u64 <= MAX_TEXT, "文档文字过多");
+    ensure!(!text.trim().is_empty(), tr!("files.no_text"));
+    ensure!(text.len() as u64 <= MAX_TEXT, tr!("files.too_much_text"));
     Ok((Document::new(text), true))
 }
 
@@ -373,7 +369,7 @@ fn office_text(bytes: &[u8], ext: &str) -> Result<String> {
     let mut result = String::new();
     for file in files {
         let xml = zip.by_name(&file)?;
-        ensure!(xml.size() <= MAX_TEXT, "单页文档过大");
+        ensure!(xml.size() <= MAX_TEXT, tr!("files.page_too_large"));
         let mut src = String::new();
         xml.take(MAX_TEXT + 1).read_to_string(&mut src)?;
         let mut r = Reader::from_str(&src);

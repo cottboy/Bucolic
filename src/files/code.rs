@@ -1,5 +1,6 @@
 //! 只把已读取的内容交给本程序的独立进程。还原代码时不打开用户路径，也不加载被比较的程序。
 use crate::job::Job;
+use crate::tr;
 use anyhow::{Context, Result, ensure};
 use backtrip::{decompile, metadata, pe};
 use std::{
@@ -59,7 +60,7 @@ fn read_code() -> Result<()> {
     limit_memory()?;
     let mut data = Vec::new();
     io::stdin().lock().take(MAX_INPUT + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 <= MAX_INPUT, "输入过大");
+    ensure!(data.len() as u64 <= MAX_INPUT, tr!("code.input_too_large"));
     let mut types = if data.starts_with(b"\xca\xfe\xba\xbe") {
         vec![decompile::java::decompile_class_file(&data)?]
     } else {
@@ -68,13 +69,13 @@ fn read_code() -> Result<()> {
         let reader = metadata::Reader::new(&image, &root, &tables)?;
         decompile::decompile_assembly(&reader)?
     };
-    ensure!(!types.is_empty(), "没有找到代码");
+    ensure!(!types.is_empty(), tr!("code.no_code"));
     types.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     let mut output = io::stdout().lock();
     let mut size = 0;
     for item in types {
         size += item.source.len() as u64 + 1;
-        ensure!(size <= MAX_SOURCE, "还原后的代码过大");
+        ensure!(size <= MAX_SOURCE, tr!("code.output_too_large"));
         writeln!(output, "{}", item.source)?;
     }
     output.flush()?;
@@ -82,7 +83,7 @@ fn read_code() -> Result<()> {
 }
 
 pub(super) fn source(bytes: &[u8], job: &Job) -> Result<String> {
-    ensure!(bytes.len() as u64 <= MAX_INPUT, "只支持还原 32 MiB 以内的单个程序文件");
+    ensure!(bytes.len() as u64 <= MAX_INPUT, tr!("code.input_limit"));
     job.check()?;
     let mut cmd = Command::new(std::env::current_exe()?);
     #[cfg(windows)]
@@ -96,7 +97,7 @@ pub(super) fn source(bytes: &[u8], job: &Job) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("无法启动代码读取任务")?;
+        .context(tr!("code.reader_failed"))?;
     let mut input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     thread::scope(|scope| {
@@ -123,21 +124,18 @@ pub(super) fn source(bytes: &[u8], job: &Job) -> Result<String> {
                     let _ = child.wait();
                     job.check()?;
                     result?;
-                    anyhow::bail!("还原代码超时，可用十六进制比较原文件");
+                    anyhow::bail!(tr!("code.timeout"));
                 }
             }
         };
-        ensure!(
-            status.success(),
-            "无法还原代码，文件可能不完整、格式不支持或内容过大，可用十六进制比较原文件"
-        );
-        let code = pipe.join().map_err(|_| anyhow::anyhow!("读取代码中断"))??;
+        ensure!(status.success(), tr!("code.failed"));
+        let code = pipe.join().map_err(|_| anyhow::anyhow!(tr!("code.read_interrupted")))??;
         ensure!(
             code.len() as u64 <= MAX_SOURCE
                 && !code.trim().is_empty()
                 && !code.contains('\0')
                 && code.lines().count() <= 1_000_000,
-            "还原结果异常"
+            tr!("code.bad_result")
         );
         Ok(code)
     })

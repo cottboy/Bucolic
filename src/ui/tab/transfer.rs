@@ -1,4 +1,5 @@
 use super::*;
+use bucolic::tr;
 use bucolic::{model::format_time, sync::Transfer};
 
 impl Tab {
@@ -9,11 +10,11 @@ impl Tab {
             return;
         }
         if self.dirty(cx) {
-            self.fail("有未保存的修改，请先保存再复制整份文件", cx);
+            self.fail(tr!("transfer.save_first"), cx);
             return;
         }
         if self.loaded.as_ref().is_none_or(|s| s.paths != self.session(cx).paths) {
-            self.fail("文件位置已改变，请先重新比较", cx);
+            self.fail(tr!("transfer.location_changed"), cx);
             return;
         }
         let Some(pair) = &self.file.loaded else { return };
@@ -21,15 +22,15 @@ impl Tab {
         let dst = &pair.sources[side.other().index()];
         let (Some(from), Some(source), Some(to), Some(old)) = (&src.file, &src.stamp, &dst.file, &dst.stamp)
         else {
-            self.fail("请先在两侧打开文件", cx);
+            self.fail(tr!("transfer.open_both"), cx);
             return;
         };
         if from.same_as(to) {
-            self.fail("两侧指向同一份文件，无需复制", cx);
+            self.fail(tr!("transfer.same_file"), cx);
             return;
         }
         if !to.store.writable() {
-            self.fail("目标位置只支持读取", cx);
+            self.fail(tr!("transfer.target_readonly"), cx);
             return;
         }
         let transfer =
@@ -44,7 +45,7 @@ impl Tab {
     pub(super) fn prepare_transfer(&mut self, session: Session, w: &mut Window, cx: &mut Context<Self>) {
         self.run_task(
             Work::Load,
-            "只检查来源和目标文件",
+            tr!("transfer.checking"),
             w,
             cx,
             move |hub, cfg, _| {
@@ -54,7 +55,7 @@ impl Tab {
             },
             |s, (session, transfer), _, cx| {
                 s.loaded = Some(session);
-                s.info(format!("已找到来源文件，大小 {}", format_size(transfer.source.size)), cx);
+                s.info(tr!("transfer.source_found", format_size(transfer.source.size)), cx);
                 s.show(Dialog::Transfer(Arc::new(transfer)), cx);
             },
         );
@@ -68,18 +69,18 @@ impl Tab {
         let current = self.session(cx);
         if self.loaded.as_ref().is_none_or(|s| if copying { s.paths != current.paths } else { *s != current })
         {
-            self.fail("传输位置已改变，请重新预览", cx);
+            self.fail(tr!("transfer.preview_stale"), cx);
             return;
         }
         if copying && self.dirty(cx) {
-            self.fail("有未保存的修改，请先保存再复制整份文件", cx);
+            self.fail(tr!("transfer.save_first"), cx);
             return;
         }
         let dest = transfer.to.path();
         let written = Arc::new(transfer.to.clone());
         self.run_task(
             Work::Save,
-            "正在传输文件",
+            tr!("sync.transferring"),
             w,
             cx,
             move |_, cfg, job| {
@@ -93,15 +94,7 @@ impl Tab {
                     s.load(false, w, cx);
                     return;
                 }
-                s.info(
-                    format!(
-                        "传输完成    {}    {:.2} 秒    {}",
-                        format_size(stamp.size),
-                        time.as_secs_f64(),
-                        dest
-                    ),
-                    cx,
-                );
+                s.info(tr!("transfer.done", format_size(stamp.size), time.as_secs_f64(), dest), cx);
                 if let Some(session) = &s.loaded {
                     cx.emit(TabEvent::Recent(session.clone()));
                 }
@@ -113,7 +106,7 @@ impl Tab {
         let mut panels = h().flex_1().items_stretch().min_h_0();
         for side in Side::BOTH {
             let left = side == Side::Left;
-            let name = if left { "来源文件" } else { "目标文件夹" };
+            let name = if left { tr!("transfer.source_file") } else { tr!("transfer.target_folder") };
             let path = value(&self.paths[side.index()], cx);
             let color = if left { p.blue } else { p.green };
             if !left {
@@ -134,7 +127,7 @@ impl Tab {
                     .child(strong(name, 18., p.text))
                     .child(cut(
                         if path.is_empty() {
-                            format!("拖入{name}，或从下方选择")
+                            tr!("transfer.drop_hint", name)
                         } else {
                             compact_path(&path, 48)
                         },
@@ -148,17 +141,21 @@ impl Tab {
                                 btn(
                                     ("pick-fast", side.index()),
                                     "folder-open",
-                                    if left { "选择文件" } else { "选择文件夹" },
+                                    if left { tr!("browser.pick_file") } else { tr!("common.choose_folder") },
                                     Tone::Border,
                                     p,
                                 )
                                 .on_click(cx.listener(move |s, _, w, cx| s.pick(Slot::Path(side), w, cx))),
                             )
                             .child(
-                                btn(("fast-remote", side.index()), "cloud", "远端连接", Tone::Border, p)
-                                    .on_click(
-                                        cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx)),
-                                    ),
+                                btn(
+                                    ("fast-remote", side.index()),
+                                    "cloud",
+                                    tr!("nav.remote"),
+                                    Tone::Border,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |s, _, w, cx| s.remote(Slot::Path(side), w, cx))),
                             ),
                     )
                     .on_drop(cx.listener(move |s, files: &ExternalPaths, w, cx| {
@@ -174,15 +171,17 @@ impl Tab {
                 .bg(p.bg)
                 .border_t_1()
                 .border_color(p.line)
-                .child(v().flex_1().gap(px(5.)).child(strong("直接传输一个文件", 14., p.text)).child(text(
-                    "只检查这两个位置，不扫描整个目录。",
-                    13.,
-                    p.muted,
-                )))
-                .child(text("目标文件名", 13., p.muted))
+                .child(
+                    v().flex_1().gap(px(5.)).child(strong(tr!("transfer.title"), 14., p.text)).child(text(
+                        tr!("transfer.hint"),
+                        13.,
+                        p.muted,
+                    )),
+                )
+                .child(text(tr!("transfer.target_name"), 13., p.muted))
                 .child(div().w(px(235.)).child(self.location_input(&self.output, p)))
                 .child(
-                    btn("check-transfer", "send", "传输预览", Tone::Primary, p)
+                    btn("check-transfer", "send", tr!("transfer.preview"), Tone::Primary, p)
                         .on_click(cx.listener(|s, _, w, cx| s.load(false, w, cx))),
                 ),
         )
@@ -190,13 +189,13 @@ impl Tab {
 
     pub(super) fn transfer_preview(&self, t: &Transfer, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let target = if let Some(old) = &t.old {
-            format!("将覆盖 {}，原修改时间 {}", format_size(old.size), format_time(old.modified))
+            tr!("transfer.overwrite_info", format_size(old.size), format_time(old.modified))
         } else {
-            "目标中没有同名文件，将新建一份。".into()
+            tr!("transfer.new_file").into()
         };
         let mut body = v()
             .gap(px(10.))
-            .child(strong("来源", 13., p.blue))
+            .child(strong(tr!("common.source"), 13., p.blue))
             .child(text(t.from.path(), 14., p.text))
             .child(text(
                 format!("{}    {}", format_size(t.source.size), format_time(t.source.modified)),
@@ -204,15 +203,15 @@ impl Tab {
                 p.muted,
             ))
             .child(rule(p))
-            .child(strong("目标", 13., p.green))
+            .child(strong(tr!("common.target"), 13., p.green))
             .child(text(t.to.path(), 14., p.text))
             .child(text(target, 13., if t.old.is_some() { p.amber } else { p.muted }));
         if t.old.is_some() {
             body = body.child(text(
                 if self.shared.settings.borrow().backup {
-                    "原文件会先备份到本机。"
+                    tr!("transfer.backup_on")
                 } else {
-                    "未启用备份，覆盖后可能无法恢复。"
+                    tr!("transfer.backup_off")
                 },
                 13.,
                 p.amber,
@@ -220,19 +219,23 @@ impl Tab {
         }
         modal(
             645.,
-            if self.mode == Mode::Transfer { "快速传输预览" } else { "整份文件复制预览" },
+            if self.mode == Mode::Transfer {
+                tr!("transfer.preview_title")
+            } else {
+                tr!("transfer.copy_preview_title")
+            },
             p,
             body,
-            h().gap(px(10.)).child(self.cancel("取消", p, cx)).child(
+            h().gap(px(10.)).child(self.cancel(tr!("common.cancel"), p, cx)).child(
                 btn(
                     "run-transfer",
                     "send",
                     if self.mode != Mode::Transfer {
-                        "确认覆盖并复制"
+                        tr!("transfer.confirm_copy")
                     } else if t.old.is_some() {
-                        "确认覆盖并传输"
+                        tr!("transfer.confirm_send")
                     } else {
-                        "确认传输"
+                        tr!("transfer.confirm")
                     },
                     Tone::Primary,
                     p,

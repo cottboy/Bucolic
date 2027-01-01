@@ -3,6 +3,7 @@ use super::{
     Book, Data, Document, FileRef, Hub, Job, Loaded, Mode, Pictures, Settings, Source, Stamp, extension,
 };
 use crate::text::{self, Codec};
+use crate::tr;
 use anyhow::{Result, bail, ensure};
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ impl<T: ToString> SaveContent<T> {
                 if merge {
                     ensure!(
                         !value.lines().any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ")),
-                        "合并区仍有未解决的冲突，请先处理标记行"
+                        tr!("save.conflicts_remain")
                     );
                 }
                 let normalized = text::normalize_eol(&value, eol);
@@ -39,13 +40,13 @@ impl<T: ToString> SaveContent<T> {
             }
             Self::Binary(bytes) => Arc::unwrap_or_clone(bytes),
             Self::Picture(pic) => {
-                ensure!(ext == "png", "图片请使用 .png 文件名");
+                ensure!(ext == "png", tr!("save.png_only"));
                 pic.png()?
             }
             Self::Table(book, sheet) => match ext {
                 "xlsx" => book.xlsx()?,
                 "csv" | "tsv" => {
-                    ensure!(book.sheets.len() == 1, "这份工作簿有多张表，请另存为 .xlsx 以保留所有表格");
+                    ensure!(book.sheets.len() == 1, tr!("save.multi_sheet"));
                     let delimiter = if ext == "tsv" {
                         b'\t'
                     } else if extension(original) == "csv" {
@@ -55,7 +56,7 @@ impl<T: ToString> SaveContent<T> {
                     };
                     book.export(sheet, delimiter)?
                 }
-                _ => bail!("表格请另存为 .xlsx、.csv 或 .tsv"),
+                _ => bail!(tr!("save.table_formats")),
             },
         };
         Ok((bytes, document))
@@ -85,7 +86,7 @@ impl Source {
         if self.restored_language().is_some() {
             ensure!(
                 Mode::for_path(&target.key) == Mode::Text && extension(&target.key) != "class",
-                "还原的是文字，请另存为 .java、.cs 或 .txt 等文本文件"
+                tr!("save.code_formats")
             );
         }
         Ok(())
@@ -96,7 +97,7 @@ impl Loaded {
     pub fn save_request<T>(&self, index: usize, edit: Option<T>) -> Result<SaveRequest<T>> {
         ensure!(
             index < 2 || index == 2 && self.mode == Mode::Merge && matches!(self.data, Data::Text(_)),
-            "保存的文件位置无效"
+            tr!("save.bad_location")
         );
         let content = match &self.data {
             Data::Text(t) => {
@@ -106,13 +107,13 @@ impl Loaded {
                         SaveContent::Text { text, codec: doc.codec, eol: doc.eol, merge: index == 2 }
                     }
                     None if index < 2 => SaveContent::Original(doc.text.clone(), doc.codec),
-                    None => bail!("请先检查合并结果"),
+                    None => bail!(tr!("save.review_first")),
                 }
             }
             Data::Hex(h) => SaveContent::Binary(h.bytes[index].clone()),
             Data::Table(t) => SaveContent::Table(t.books[index].clone(), t.sheets[index]),
             Data::Image(p) => SaveContent::Picture(p.clone()),
-            Data::Properties(_) => bail!("这里可以导出报告"),
+            Data::Properties(_) => bail!(tr!("save.export_report")),
         };
         Ok(SaveRequest { content, inputs: self.sources.clone(), index })
     }
@@ -120,7 +121,7 @@ impl Loaded {
 
 impl<T: ToString> SaveRequest<T> {
     pub fn merge_bytes(self) -> Result<Vec<u8>> {
-        ensure!(self.index == 2, "请先选择合并结果");
+        ensure!(self.index == 2, tr!("save.pick_result"));
         Ok(self.content.encode("", "")?.0)
     }
 
@@ -143,7 +144,7 @@ impl<T: ToString> SaveRequest<T> {
         job.check()?;
         let (bytes, document) = content.encode(&ext, &original)?;
         job.check()?;
-        job.start(0, "正在检查保存位置");
+        job.start(0, tr!("save.checking_target"));
         let target = hub.file(path, settings)?;
         job.check()?;
         for (i, input) in inputs.iter().enumerate() {
@@ -152,18 +153,18 @@ impl<T: ToString> SaveRequest<T> {
             }
         }
         if index == 2 && !base.is_empty() {
-            ensure!(!hub.file(base, settings)?.same_as(&target), "合并结果不能覆盖共同原稿");
+            ensure!(!hub.file(base, settings)?.same_as(&target), tr!("save.not_over_base"));
         }
         ensure!(
             !(protected && inputs.iter().filter_map(|s| s.file.as_ref()).any(|f| f.same_as(&target))),
-            "请另选保存位置，避免覆盖原始文件"
+            tr!("save.pick_other")
         );
         // 原地保存使用打开时的版本，不能用刚查到的新版本替代。
         let old = match source {
             Some(s) if s.file.as_ref().is_some_and(|f| f.same_as(&target)) => s.stamp.clone(),
             _ => target.stat()?,
         };
-        ensure!(old.as_ref().is_none_or(|s| s.file()), "不能覆盖目录或链接");
+        ensure!(old.as_ref().is_none_or(|s| s.file()), tr!("save.not_folder"));
         Ok(SaveAs { target, old, bytes, document, index })
     }
 }

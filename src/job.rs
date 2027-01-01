@@ -1,3 +1,4 @@
+use crate::tr;
 use anyhow::{Result, anyhow, ensure};
 use std::{
     io::{self, Read},
@@ -33,14 +34,14 @@ pub type Job = Arc<Progress>;
 /// 即使系统调用迟迟不返回，也不占用界面和定时刷新用的线程。
 pub async fn background<T: Send + 'static>(task: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     let (tx, rx) = async_channel::bounded(1);
-    std::thread::Builder::new().name("Bucolic 文件任务".into()).stack_size(12 * 1024 * 1024).spawn(
+    std::thread::Builder::new().name(tr!("job.thread").into()).stack_size(12 * 1024 * 1024).spawn(
         move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
-                .unwrap_or_else(|_| Err(anyhow!("任务意外中断，请检查文件状态")));
+                .unwrap_or_else(|_| Err(anyhow!(tr!("job.interrupted"))));
             let _ = tx.try_send(result);
         },
     )?;
-    rx.recv().await.unwrap_or_else(|_| Err(anyhow!("文件任务意外停止")))
+    rx.recv().await.unwrap_or_else(|_| Err(anyhow!(tr!("job.stopped"))))
 }
 
 impl Progress {
@@ -96,7 +97,7 @@ impl Progress {
                 lock = self.gate.wait(lock).unwrap();
             }
         }
-        ensure!(!self.cancelled.load(Relaxed), "已取消，完成的操作已保留");
+        ensure!(!self.cancelled.load(Relaxed), tr!("job.cancelled"));
         Ok(())
     }
 
@@ -112,7 +113,7 @@ impl Progress {
 
     pub fn description(&self, started: Instant) -> String {
         if self.cancelled.load(Relaxed) {
-            return "正在停止，请等待当前请求结束…".into();
+            return tr!("job.stopping").into();
         }
         let done = self.done.load(Relaxed);
         let total = self.total.load(Relaxed);
@@ -120,9 +121,9 @@ impl Progress {
         let scanned = self.scanned.load(Relaxed);
         let inspected = self.inspected.load(Relaxed);
         let mut parts = vec![if self.paused.load(Relaxed) {
-            "已暂停".to_owned()
+            tr!("job.paused").to_owned()
         } else {
-            self.detail.try_lock().map(|s| s.clone()).unwrap_or_else(|_| "正在处理".into())
+            self.detail.try_lock().map(|s| s.clone()).unwrap_or_else(|_| tr!("job.working").into())
         }];
         let size = crate::model::format_size;
         let byte_progress = self.byte_progress();
@@ -132,22 +133,22 @@ impl Progress {
             parts.push(format!("{done} / {total}"));
         } else {
             if inspected > scanned {
-                parts.push(format!("已检查 {inspected} 项"));
+                parts.push(tr!("job.inspected", inspected));
             }
             if scanned > 0 {
-                parts.push(format!("已找到 {scanned} 项"));
+                parts.push(tr!("job.found", scanned));
             }
         }
         let resumed = self.resumed.load(Relaxed);
         if resumed > 0 {
-            parts.push(format!("已续传 {}", crate::model::format_size(resumed)));
+            parts.push(tr!("job.resumed", crate::model::format_size(resumed)));
         }
         if n > 0 {
             let rate = size((n as f64 / started.elapsed().as_secs_f64().max(0.1)) as u64);
             if byte_progress.is_some() {
-                parts.push(format!("{rate}/秒"));
+                parts.push(tr!("job.rate", rate));
             } else {
-                parts.push(format!("{} · {rate}/秒", size(n)));
+                parts.push(tr!("job.amount_rate", size(n), rate));
             }
         }
         parts.join("    ")

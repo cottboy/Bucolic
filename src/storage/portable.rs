@@ -3,6 +3,7 @@ mod write;
 use super::{Backend, Listing, Reader, listing_issue};
 use crate::job::Job;
 use crate::model::{Kind, Stamp, combine, digest, leaf, parent, validate_name};
+use crate::tr;
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -28,8 +29,12 @@ use windows::{
     core::{HSTRING, Interface, PWSTR, w},
 };
 
-const UNLOCK: &str = "请解锁设备并允许这台电脑访问文件";
-const DISCONNECTED: &str = "设备连接已断开，请重新连接后刷新";
+fn unlock() -> &'static str {
+    tr!("portable.unlock")
+}
+fn disconnected() -> &'static str {
+    tr!("portable.disconnected")
+}
 
 // 设备管理器、目录枚举和属性读取返回的字符串均由调用方释放，出错时也要释放整批。
 fn take_strings(values: &[PWSTR]) -> Result<Vec<String>> {
@@ -42,12 +47,12 @@ fn take_strings(values: &[PWSTR]) -> Result<Vec<String>> {
             }
         }
     }
-    strings.into_iter().collect::<std::result::Result<_, _>>().context("设备返回了无法识别的名称")
+    strings.into_iter().collect::<std::result::Result<_, _>>().context(tr!("portable.bad_name"))
 }
 
 fn shell_name(item: &IShellItem, kind: SIGDN) -> Result<String> {
     let raw = unsafe { item.GetDisplayName(kind)? };
-    take_strings(&[raw])?.pop().filter(|name| !name.is_empty()).context("没有找到文件名")
+    take_strings(&[raw])?.pop().filter(|name| !name.is_empty()).context(tr!("portable.no_name"))
 }
 
 fn object_name(item: &IShellItem, filename: &PROPERTYKEY) -> Result<String> {
@@ -67,7 +72,7 @@ fn object_name(item: &IShellItem, filename: &PROPERTYKEY) -> Result<String> {
 /// 将同一个系统选择框返回的磁盘路径或便携设备项目转换为应用地址。
 pub fn shell_location(mut item: IShellItem) -> Result<String> {
     if let Ok(path) = shell_name(&item, SIGDN_FILESYSPATH) {
-        ensure!(std::path::Path::new(&path).is_absolute(), "请选择完整的磁盘路径");
+        ensure!(std::path::Path::new(&path).is_absolute(), tr!("storage.full_disk_path"));
         return Ok(path);
     }
 
@@ -79,18 +84,18 @@ pub fn shell_location(mut item: IShellItem) -> Result<String> {
     let mut parts = Vec::new();
     let mut length = 0;
     loop {
-        let parent = unsafe { item.GetParent() }.context("请选择磁盘或已连接设备中的文件或文件夹")?;
+        let parent = unsafe { item.GetParent() }.context(tr!("portable.pick_item"))?;
         if unsafe { parent.Compare(&computer, SICHINT_CANONICAL.0 as u32)? } == 0 {
             break;
         }
         let name = object_name(&item, &filename)?;
         validate_name(&name)?;
         length += name.len() + 1;
-        ensure!(length <= 32768 && parts.len() < 256, "所选目录层级过多或路径过长");
+        ensure!(length <= 32768 && parts.len() < 256, tr!("portable.path_too_long"));
         parts.push(name);
         item = parent;
     }
-    ensure!(!parts.is_empty(), "请打开设备并选择其中的存储空间、文件夹或文件");
+    ensure!(!parts.is_empty(), tr!("portable.open_device"));
     let names = devices()?;
     let parsing = shell_name(&item, SIGDN_DESKTOPABSOLUTEPARSING).unwrap_or_default().to_ascii_lowercase();
     let label = names
@@ -98,7 +103,7 @@ pub fn shell_location(mut item: IShellItem) -> Result<String> {
         .find(|(_, id)| parsing.ends_with(&id.to_ascii_lowercase()))
         .map(|(name, _)| name.clone())
         .or_else(|| shell_name(&item, SIGDN_NORMALDISPLAY).ok().filter(|name| names.contains_key(name)))
-        .with_context(|| format!("无法识别所选设备。{UNLOCK}"))?;
+        .with_context(|| tr!("portable.unknown_device", unlock()))?;
     parts.push(label);
     parts.reverse();
     let key = parts.join("/");
@@ -111,11 +116,12 @@ pub fn save_location(dialog: &IFileDialog) -> Result<String> {
     if let Ok(item) = unsafe { dialog.GetResult() }
         && let Ok(path) = shell_name(&item, SIGDN_FILESYSPATH)
     {
-        ensure!(std::path::Path::new(&path).is_absolute(), "请选择完整的磁盘路径");
+        ensure!(std::path::Path::new(&path).is_absolute(), tr!("storage.full_disk_path"));
         return Ok(path);
     }
     let folder = shell_location(unsafe { dialog.GetFolder()? })?;
-    let name = take_strings(&[unsafe { dialog.GetFileName()? }])?.pop().context("请填写文件名")?;
+    let name =
+        take_strings(&[unsafe { dialog.GetFileName()? }])?.pop().context(tr!("portable.enter_name"))?;
     validate_name(&name)?;
     let key = super::device_key(&folder)?;
     Ok(super::device_address(&combine(&key, &name)))
@@ -133,7 +139,7 @@ fn devices() -> Result<BTreeMap<String, String>> {
     let mut ids = vec![PWSTR::null(); count as usize];
     let status = unsafe { manager.GetDevices(ids.as_mut_ptr(), &mut count) };
     let ids = take_strings(&ids)?;
-    status.context("设备列表发生变化，请刷新")?;
+    status.context(tr!("portable.list_changed"))?;
     for id in ids {
         let key = HSTRING::from(&id);
         let mut size = 0;
@@ -149,7 +155,7 @@ fn devices() -> Result<BTreeMap<String, String>> {
             }
         }
         if validate_name(&label).is_err() {
-            label = format!("便携设备-{}", &digest(&id)[..8]);
+            label = tr!("portable.default_name", &digest(&id)[..8]);
         }
         result.entry(label).or_insert_with(Vec::new).push(id);
     }
@@ -159,7 +165,7 @@ fn devices() -> Result<BTreeMap<String, String>> {
         let duplicate = ids.len() > 1;
         for id in ids {
             let name = if duplicate { format!("{label}-{}", &digest(&id)[..8]) } else { label.clone() };
-            ensure!(named.insert(name, id).is_none(), "设备名称重复，请更改设备名称后刷新");
+            ensure!(named.insert(name, id).is_none(), tr!("portable.duplicate_name"));
         }
     }
     Ok(named)
@@ -191,12 +197,11 @@ struct Device {
 impl Device {
     fn connect(prefix: &str) -> Result<(Self, String, bool)> {
         let (label, path) = prefix.split_once('/').unwrap_or((prefix, ""));
-        let id = devices()?.remove(label).with_context(|| format!("找不到设备「{label}」。{UNLOCK}"))?;
+        let id = devices()?.remove(label).with_context(|| tr!("portable.device_missing", label, unlock()))?;
         let (mut device, mut writable) = Self::open(&id)?;
         if writable && !path.is_empty() {
             let volume = path.split('/').next().unwrap();
-            let object =
-                device.resolve(volume, true, None)?.context("设备中的存储空间已不可用，请重新选择")?;
+            let object = device.resolve(volume, true, None)?.context(tr!("portable.storage_gone"))?;
             let values = unsafe { device.properties.GetValues(&HSTRING::from(object), &device.keys)? };
             if let Ok(access) = unsafe { values.GetUnsignedIntegerValue(&WPD_STORAGE_ACCESS_CAPABILITY) } {
                 writable = access == WPD_STORAGE_ACCESS_CAPABILITY_READWRITE.0 as u32;
@@ -217,7 +222,7 @@ impl Device {
             if !writable {
                 // 部分设备只允许导出文件，不能因写入权限不足而失去读取能力。
                 client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ.0)?;
-                device.Open(&id, &client).context(UNLOCK)?;
+                device.Open(&id, &client).context(unlock())?;
             }
             let content = device.Content()?;
             let properties = content.Properties()?;
@@ -254,7 +259,7 @@ impl Device {
     fn entry(&self, id: &str, parent_id: &str) -> Result<Option<(String, Stamp)>> {
         let values = unsafe { self.properties.GetValues(&HSTRING::from(id), &self.keys)? };
         if let Some(actual) = string(&values, &WPD_OBJECT_PARENT_ID) {
-            ensure!(actual == parent_id, "设备上的项目已移动，请刷新");
+            ensure!(actual == parent_id, tr!("portable.item_moved"));
         }
         let kind = unsafe { values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE)? };
         let functional = kind == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
@@ -266,7 +271,7 @@ impl Device {
         }
         let name = string(&values, &WPD_OBJECT_ORIGINAL_FILE_NAME)
             .or_else(|| string(&values, &WPD_OBJECT_NAME))
-            .context("设备未提供文件名")?;
+            .context(tr!("portable.no_name_from_device"))?;
         validate_name(&name)?;
         let stamp = if functional || kind == WPD_CONTENT_TYPE_FOLDER {
             Stamp::dir()
@@ -277,7 +282,7 @@ impl Device {
             }
             stamp
         } else {
-            Stamp::unavailable(false, "设备未提供文件大小，请检查设备授权")
+            Stamp::unavailable(false, tr!("portable.no_size"))
         };
         Ok(Some((name, stamp)))
     }
@@ -286,7 +291,7 @@ impl Device {
         if let Some(job) = job {
             job.check()?;
         }
-        let objects = unsafe { self.content.EnumObjects(0, &HSTRING::from(id), None) }.context(UNLOCK)?;
+        let objects = unsafe { self.content.EnumObjects(0, &HSTRING::from(id), None) }.context(unlock())?;
         let mut out = Listing::new();
         loop {
             if let Some(job) = job {
@@ -296,8 +301,8 @@ impl Device {
             let mut count = 0;
             let status = unsafe { objects.Next(&mut batch, &mut count) };
             let ids = take_strings(&batch)?;
-            status.ok().context(DISCONNECTED)?;
-            ensure!(ids.len() == count as usize, "设备返回的目录不完整，请重新连接");
+            status.ok().context(disconnected())?;
+            ensure!(ids.len() == count as usize, tr!("portable.incomplete_listing"));
             if count == 0 {
                 break;
             }
@@ -311,7 +316,7 @@ impl Device {
                         match out.entry(name) {
                             std::collections::btree_map::Entry::Occupied(mut entry) => {
                                 self.ids.remove(&key);
-                                entry.insert(Stamp::unavailable(false, "设备中有同名项目，无法区分"));
+                                entry.insert(Stamp::unavailable(false, tr!("portable.same_name")));
                             }
                             std::collections::btree_map::Entry::Vacant(entry) => {
                                 self.ids.insert(key, (child, stamp.kind));
@@ -320,11 +325,11 @@ impl Device {
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => listing_issue(&mut out, format!("无法读取设备项目 · {e:#}")),
+                    Err(e) => listing_issue(&mut out, tr!("portable.read_failed", e)),
                 }
             }
         }
-        ensure!(!path.is_empty() || !out.is_empty(), "设备未开放存储空间。{UNLOCK}");
+        ensure!(!path.is_empty() || !out.is_empty(), tr!("portable.no_storage", unlock()));
         Ok(out)
     }
 
@@ -336,19 +341,16 @@ impl Device {
             if !self.ids.contains_key(&key) {
                 let list = self.children(&dir, &id, job)?;
                 let Some(item) = list.get(name) else {
-                    ensure!(
-                        list.values().all(|v| v.issue.is_none()),
-                        "未能完整读取目录，无法确认文件是否存在"
-                    );
+                    ensure!(list.values().all(|v| v.issue.is_none()), tr!("portable.incomplete_folder"));
                     return Ok(None);
                 };
                 if let Some(issue) = &item.issue {
                     anyhow::bail!("{issue}");
                 }
             }
-            let (child, kind) = self.ids.get(&key).context("设备项目不可用")?;
+            let (child, kind) = self.ids.get(&key).context(tr!("portable.item_unavailable"))?;
             if directory || key != path {
-                ensure!(*kind == Kind::Folder, "「{name}」是文件，请选择文件夹");
+                ensure!(*kind == Kind::Folder, tr!("portable.is_file", name));
             }
             id = child.clone();
             dir = key;
@@ -357,14 +359,14 @@ impl Device {
     }
 
     fn directory(&mut self, path: &str) -> Result<String> {
-        self.resolve(path, true, None)?.context("设备上找不到该目录，请刷新后重新选择")
+        self.resolve(path, true, None)?.context(tr!("portable.folder_missing"))
     }
 
     fn stat(&mut self, path: &str) -> Result<Option<(String, Stamp)>> {
         let Some(id) = self.resolve(path, false, None)? else { return Ok(None) };
         let parent_id = self.directory(parent(path))?;
-        let (name, stamp) = self.entry(&id, &parent_id)?.context("设备项目不可用")?;
-        ensure!(name == leaf(path), "设备上的文件已改名，请刷新");
+        let (name, stamp) = self.entry(&id, &parent_id)?.context(tr!("portable.item_unavailable"))?;
+        ensure!(name == leaf(path), tr!("portable.renamed"));
         Ok(Some((id, stamp)))
     }
 
@@ -375,17 +377,17 @@ impl Device {
     }
 
     fn stream(&mut self, path: &str) -> Result<IStream> {
-        let (id, stamp) = self.stat(path)?.context("设备上的文件不存在")?;
-        ensure!(stamp.file(), "请选择可读取的设备文件");
+        let (id, stamp) = self.stat(path)?.context(tr!("mtp.file_missing"))?;
+        ensure!(stamp.file(), tr!("portable.pick_readable"));
         let mut stream = None;
         let mut size = 0;
         unsafe {
             self.content
                 .Transfer()?
                 .GetStream(&HSTRING::from(id), &WPD_RESOURCE_DEFAULT, STGM_READ.0, &mut size, &mut stream)
-                .context(UNLOCK)?;
+                .context(unlock())?;
         }
-        stream.context("设备未提供文件内容")
+        stream.context(tr!("portable.no_content"))
     }
 }
 
@@ -406,7 +408,7 @@ impl Portable {
         let (queue, rx) = mpsc::channel::<Request>();
         let (ready, init) = mpsc::channel();
         let prefix = prefix.to_owned();
-        thread::Builder::new().name("Bucolic 便携设备".into()).spawn(move || {
+        thread::Builder::new().name(tr!("portable.thread").into()).spawn(move || {
             if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() } {
                 let _ = ready.send(Err(e.into()));
                 return;
@@ -437,14 +439,14 @@ impl Portable {
             .send(Box::new(move |device| {
                 let _ = tx.send(f(device));
             }))
-            .map_err(|_| anyhow!(DISCONNECTED))?;
-        rx.recv().context(DISCONNECTED)?
+            .map_err(|_| anyhow!(disconnected()))?;
+        rx.recv().context(disconnected())?
     }
 
     fn target(&self, key: &str) -> Result<String> {
-        ensure!(self.writable, "设备只允许读取，请检查设备授权或选择其他位置");
+        ensure!(self.writable, tr!("portable.readonly"));
         let path = relative(key);
-        ensure!(path.contains('/'), "只能修改存储空间内的文件或文件夹");
+        ensure!(path.contains('/'), tr!("portable.inside_storage"));
         Ok(path.to_owned())
     }
 }
@@ -458,8 +460,7 @@ impl Backend for Portable {
         let path = relative(key).to_owned();
         let job = job.cloned();
         self.call(move |device| {
-            let id =
-                device.resolve(&path, true, job.as_ref())?.context("设备上找不到该目录，请刷新后重新选择")?;
+            let id = device.resolve(&path, true, job.as_ref())?.context(tr!("portable.folder_missing"))?;
             device.children(&path, &id, job.as_ref())
         })
     }
@@ -519,16 +520,16 @@ impl Read for DeviceStream {
         let data = self
             .connection
             .call(move |session| {
-                let stream = session.streams.get(&id).context(DISCONNECTED)?;
+                let stream = session.streams.get(&id).context(disconnected())?;
                 let mut data = vec![0u8; length];
                 let mut read = 0;
                 unsafe {
                     stream
                         .Read(data.as_mut_ptr().cast(), length as u32, Some(&mut read))
                         .ok()
-                        .context(DISCONNECTED)?;
+                        .context(disconnected())?;
                 }
-                ensure!(read as usize <= length, "设备返回的文件长度异常");
+                ensure!(read as usize <= length, tr!("portable.bad_length"));
                 data.truncate(read as usize);
                 Ok(data)
             })

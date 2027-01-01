@@ -1,5 +1,6 @@
 use super::*;
 use bucolic::compare::search::{Found, Query};
+use bucolic::tr;
 
 pub(in crate::ui::tab) struct FindForm {
     term: Field,
@@ -16,10 +17,10 @@ impl Tab {
             return;
         }
         if self.stale(cx) || self.folders.cmp.is_none() {
-            self.fail("请先比较两个文件夹", cx);
+            self.fail(tr!("search.compare_first"), cx);
             return;
         }
-        let term = field("", "输入要查找的文字", w, cx);
+        let term = field("", tr!("search.term_hint"), w, cx);
         cx.subscribe_in(&term, w, |s, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 s.search_content(w, cx);
@@ -50,14 +51,14 @@ impl Tab {
         let scope = self.folders.scope();
         let expand = !self.folders.filtered();
         if scope.is_empty() && !expand {
-            f.warning = "当前筛选下没有可搜索的项目".into();
+            f.warning = tr!("search.nothing_searchable").into();
             cx.notify();
             return;
         }
         self.dismiss(w, cx);
         self.run_task(
             Work::Read,
-            "正在查找文件内容",
+            tr!("search.searching"),
             w,
             cx,
             move |_, cfg, job| workers(cfg.workers)?.install(|| cmp.search(&scope, expand, &query, &job)),
@@ -75,23 +76,22 @@ impl Tab {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let scope = if !self.folders.selected.is_empty() {
-            "搜索所选项目"
+            tr!("search.scope_selected")
         } else if self.folders.filtered() {
-            "搜索当前筛选结果"
+            tr!("search.scope_filtered")
         } else {
-            "搜索全部文件"
+            tr!("search.scope_all")
         };
         let mut sides = h().gap(px(9.));
         for (i, side) in [None, Some(Side::Left), Some(Side::Right)].into_iter().enumerate() {
             sides = sides.child(
-                chip(("find-side", i), side.map_or("两侧", Side::label), side == f.side, p).on_click(
-                    cx.listener(move |s, _, _, cx| {
+                chip(("find-side", i), side.map_or(tr!("search.both_sides"), Side::label), side == f.side, p)
+                    .on_click(cx.listener(move |s, _, _, cx| {
                         if let Some(Dialog::Find(f)) = &mut s.modal {
                             f.side = side;
                             cx.notify();
                         }
-                    }),
-                ),
+                    })),
             );
         }
         let body = v()
@@ -100,7 +100,7 @@ impl Tab {
             .child(sides)
             .child(
                 h().gap(px(14.))
-                    .child(check("find-case", "区分大小写", f.case, p).on_click(cx.listener(
+                    .child(check("find-case", tr!("actions.match_case"), f.case, p).on_click(cx.listener(
                         |s, _, _, cx| {
                             if let Some(Dialog::Find(f)) = &mut s.modal {
                                 f.case = !f.case;
@@ -108,7 +108,7 @@ impl Tab {
                             }
                         },
                     )))
-                    .child(check("find-expr", "使用正则表达式", f.regex, p).on_click(cx.listener(
+                    .child(check("find-expr", tr!("search.use_regex"), f.regex, p).on_click(cx.listener(
                         |s, _, _, cx| {
                             if let Some(Dialog::Find(f)) = &mut s.modal {
                                 f.regex = !f.regex;
@@ -117,15 +117,15 @@ impl Tab {
                         },
                     ))),
             )
-            .child(text("只查找 16 MB 以内的文本文件。搜索远端会读取文件内容并产生流量。", 12.5, p.muted))
+            .child(text(tr!("search.hint"), 12.5, p.muted))
             .when(!f.warning.is_empty(), |b| b.child(text(f.warning.clone(), 13., p.red)));
         modal(
             540.,
-            "查找文件内容",
+            tr!("search.find_in_files"),
             p,
             body,
-            h().gap(px(8.)).child(self.cancel("取消", p, cx)).child(
-                btn("do-find", "search", "查找", Tone::Primary, p)
+            h().gap(px(8.)).child(self.cancel(tr!("common.cancel"), p, cx)).child(
+                btn("do-find", "search", tr!("common.find"), Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.search_content(w, cx))),
             ),
         )
@@ -190,11 +190,7 @@ impl Tab {
                                 .map_or("", |it| &it.path);
                             line.cursor_pointer()
                                 .hover(move |b| b.bg(p.hover))
-                                .child(cut(
-                                    format!("{}  ·  第 {} 行    {}", hit.side, hit.line + 1, path),
-                                    13.,
-                                    p.accent,
-                                ))
+                                .child(cut(tr!("search.hit", hit.side, hit.line + 1, path), 13., p.accent))
                                 .child(cut(hit.preview.clone(), 12.5, p.text).font_family(mono()))
                                 .on_click(cx.listener(move |s, _, w, cx| s.open_hit(i, w, cx)))
                         } else {
@@ -210,11 +206,7 @@ impl Tab {
             .gap(px(11.))
             .flex_shrink_0()
             .child(strong(data.summary(), 14., p.text))
-            .child(text(
-                "点击结果跳到首次匹配的位置。选择全部匹配项后，可在比较窗口批量操作。",
-                12.5,
-                p.muted,
-            ))
+            .child(text(tr!("search.results_hint"), 12.5, p.muted))
             .child(
                 v().relative()
                     .h(px(315.))
@@ -225,11 +217,11 @@ impl Tab {
                     .child(self.preview_motion.list(&self.preview_scroll, cx))
                     .child(Scrollbar::vertical(&self.preview_scroll)),
             );
-        let mut footer = h().gap(px(8.)).child(self.cancel("关闭", p, cx));
+        let mut footer = h().gap(px(8.)).child(self.cancel(tr!("common.close"), p, cx));
         if !data.hits.is_empty() {
             footer = footer.child(
-                btn("select-found", "list-checks", "选中全部匹配项", Tone::Primary, p).on_click(cx.listener(
-                    |s, _, w, cx| {
+                btn("select-found", "list-checks", tr!("search.select_matches"), Tone::Primary, p).on_click(
+                    cx.listener(|s, _, w, cx| {
                         if let Some(Dialog::Found(results)) = &s.modal {
                             let matches: BTreeSet<_> = results.hits.iter().map(|hit| hit.row).collect();
                             s.folders.reveal(matches.iter().copied());
@@ -243,11 +235,11 @@ impl Tab {
                         }
                         s.dismiss(w, cx);
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             );
         }
-        modal(760., "内容搜索结果", p, body, footer)
+        modal(760., tr!("search.results_title"), p, body, footer)
     }
 
     pub(super) fn pair_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -264,7 +256,7 @@ impl Tab {
             };
             self.open_names([i, j], w, cx);
         } else {
-            self.fail("请按住 Ctrl 选中两行，一行取左侧，另一行取右侧", cx);
+            self.fail(tr!("search.pick_two_rows"), cx);
         }
     }
 
@@ -274,12 +266,12 @@ impl Tab {
         };
         let [Some(l), Some(r)] = [0, 1].map(|i| cmp.rows.get(indices[i])?.items[i].as_ref()) else {
             self.dismiss(w, cx);
-            self.fail("需要左右两侧各有一个可打开的项目", cx);
+            self.fail(tr!("search.need_both_sides"), cx);
             return;
         };
         if l.stamp.kind != r.stamp.kind || l.stamp.kind == Kind::Link {
             self.dismiss(w, cx);
-            self.fail("请选择两个文件或两个文件夹", cx);
+            self.fail(tr!("search.pick_pair"), cx);
             return;
         }
         let mode = if l.stamp.is_dir() { Mode::Folders } else { Mode::for_path(&l.path) };
@@ -339,16 +331,8 @@ impl Tab {
         let body = v()
             .gap(px(10.))
             .flex_shrink_0()
-            .child(strong(
-                format!("发现 {} 对同名文件，{} 组有多个候选项", pairs.len(), multiple),
-                14.,
-                p.text,
-            ))
-            .child(text(
-                "只检查两侧独有的文件。点击一对路径打开比较，有多份时可按 Ctrl 选中两行后手动比较。",
-                12.5,
-                p.muted,
-            ))
+            .child(strong(tr!("search.same_names_found", pairs.len(), multiple), 14., p.text))
+            .child(text(tr!("search.same_names_hint"), 12.5, p.muted))
             .when(!pairs.is_empty(), |b| {
                 b.child(
                     v().relative()
@@ -358,6 +342,6 @@ impl Tab {
                         .child(Scrollbar::vertical(&self.preview_scroll)),
                 )
             });
-        modal(754., "跨目录查找同名文件", p, body, self.cancel("关闭", p, cx))
+        modal(754., tr!("search.same_names_title"), p, body, self.cancel(tr!("common.close"), p, cx))
     }
 }

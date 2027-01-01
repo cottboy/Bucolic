@@ -16,6 +16,7 @@ use bucolic::{
     storage::Hub,
     sync::{Plan, Review, Strategy},
     text::Document,
+    tr,
 };
 use files::FileUi;
 use folders::FolderUi;
@@ -53,7 +54,7 @@ pub(super) enum TabEvent {
     Refresh,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Slot {
     Path(Side),
     Base,
@@ -142,37 +143,49 @@ impl Confirmable for Tab {
 }
 
 impl Tab {
-    pub fn new(session: Session, shared: Shared, w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let hint = if session.mode.folder() {
-            r"选择文件夹、压缩包或 @连接名/目录"
-        } else if session.mode == Mode::Registry && cfg!(windows) {
-            r"选择 .reg 或输入 HKCU\Software\子项"
-        } else if session.mode == Mode::Registry {
-            r"选择 .reg 或输入 Wine 的 HKCU\Software\子项"
+    fn path_hint(mode: Mode, side: Side) -> &'static str {
+        if mode == Mode::Transfer && side == Side::Right {
+            tr!("tab.hint_transfer_target")
+        } else if mode.folder() {
+            tr!("tab.hint_folder")
+        } else if mode == Mode::Registry && cfg!(windows) {
+            tr!("tab.hint_registry")
+        } else if mode == Mode::Registry {
+            tr!("tab.hint_registry_wine")
         } else {
-            "选择文件，或输入 @连接名/文件"
-        };
-        let paths = Side::BOTH.map(|s| {
-            field(
-                &session.paths[s.index()],
-                if session.mode == Mode::Transfer && s == Side::Right {
-                    "选择目标文件夹或输入 @连接名/目录"
-                } else {
-                    hint
-                },
-                w,
-                cx,
-            )
-        });
-        let search = field("", if session.mode.folder() { "筛选文件名" } else { "查找内容" }, w, cx);
-        let base = field(&session.base, "选填，修改前的共同原稿", w, cx);
+            tr!("tab.hint_file")
+        }
+    }
+
+    /// 切换界面语言后，重新填入各输入框的灰色提示。
+    pub(super) fn refresh_hints(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.mode;
+        for side in Side::BOTH {
+            let hint = Self::path_hint(mode, side);
+            self.paths[side.index()].update(cx, |s, cx| s.set_placeholder(hint, w, cx));
+        }
+        let search = if mode.folder() { tr!("tab.hint_filter") } else { tr!("actions.find_what") };
+        self.search.update(cx, |s, cx| s.set_placeholder(search, w, cx));
+        let base = tr!("tab.hint_base");
+        self.base.update(cx, |s, cx| s.set_placeholder(base, w, cx));
+        let output =
+            if mode == Mode::Transfer { tr!("tab.hint_output_name") } else { tr!("tab.hint_output") };
+        self.output.update(cx, |s, cx| s.set_placeholder(output, w, cx));
+    }
+
+    pub fn new(session: Session, shared: Shared, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let paths =
+            Side::BOTH.map(|s| field(&session.paths[s.index()], Self::path_hint(session.mode, s), w, cx));
+        let search = field(
+            "",
+            if session.mode.folder() { tr!("tab.hint_filter") } else { tr!("actions.find_what") },
+            w,
+            cx,
+        );
+        let base = field(&session.base, tr!("tab.hint_base"), w, cx);
         let output = field(
             &session.output,
-            if session.mode == Mode::Transfer {
-                "留空使用原文件名"
-            } else {
-                "选择合并结果的保存位置"
-            },
+            if session.mode == Mode::Transfer { tr!("tab.hint_output_name") } else { tr!("tab.hint_output") },
             w,
             cx,
         );
@@ -215,7 +228,7 @@ impl Tab {
             title: session.title,
             busy: None,
             loaded: None,
-            status: "就绪".into(),
+            status: tr!("common.ready").into(),
             error: false,
             folders: FolderUi::default(),
             file,
@@ -273,8 +286,8 @@ impl Tab {
         if let Some(active) = &self.busy {
             self.fail(
                 match active.work {
-                    Work::Save | Work::Prepare => "正在保存或传输，完成后再试",
-                    _ => "请先停止当前任务或等它完成",
+                    Work::Save | Work::Prepare => tr!("tab.wait_save"),
+                    _ => tr!("tab.wait_task"),
                 },
                 cx,
             );
@@ -290,7 +303,7 @@ impl Tab {
     fn keep_edit(&mut self, cx: &mut Context<Self>) {
         if self.busy.as_ref().is_some_and(|active| active.work == Work::Load) {
             self.stop(cx);
-            self.info("已保留当前修改，停止载入其他内容", cx);
+            self.info(tr!("tab.kept_edits"), cx);
         }
     }
     // 重新选择位置可以直接替换读取请求，已开始的写入仍要等设备确认。
@@ -307,7 +320,7 @@ impl Tab {
         // 读取可以立即放弃结果。写入必须等设备确认完成或撤销，避免再次覆盖同一文件。
         if active.work.replaceable() || active.work == Work::Prepare {
             self.busy = None;
-            self.info("已停止等待，未完成的读取结果将被忽略", cx);
+            self.info(tr!("tab.stopped_waiting"), cx);
             cx.emit(TabEvent::Refresh);
         }
         cx.notify();
@@ -482,20 +495,16 @@ impl Tab {
                 return;
             }
             self.fail(
-                if self.mode == Mode::Transfer {
-                    "请选择来源文件和目标文件夹"
-                } else {
-                    "请先选择要打开的位置"
-                },
+                if self.mode == Mode::Transfer { tr!("tab.pick_transfer") } else { tr!("tab.pick_location") },
                 cx,
             );
             return;
         }
         if self.dirty(cx) {
             self.confirm(
-                "重新载入",
-                "重新载入会放弃尚未保存的修改。仍要继续吗？",
-                "重新载入",
+                tr!("tab.reload"),
+                tr!("tab.reload_detail"),
+                tr!("tab.reload"),
                 w,
                 cx,
                 move |s, w, cx| s.begin_load(session, refresh, w, cx),
@@ -515,7 +524,7 @@ impl Tab {
             let query = value(&self.search, cx);
             self.run_task(
                 Work::Load,
-                "正在比较文件夹",
+                tr!("tab.comparing_folders"),
                 w,
                 cx,
                 move |hub, settings, job| {
@@ -529,7 +538,7 @@ impl Tab {
                         None
                     };
                     job.check()?;
-                    job.start(0, "正在整理文件列表");
+                    job.start(0, tr!("tab.sorting_list"));
                     folders.set(cmp, merge, &query);
                     Ok((folders, issues))
                 },
@@ -537,7 +546,7 @@ impl Tab {
                     s.install_folders(folders, Work::Load, w, cx, move |s, cx| {
                         s.select_loaded(&current, issues);
                         if s.single.is_none() && s.issues.iter().any(Option::is_some) {
-                            s.fail("未能打开文件夹，请查看地址栏下方的原因", cx);
+                            s.fail(tr!("tab.folder_open_failed"), cx);
                         } else {
                             s.info(s.folders.summary(), cx);
                             cx.emit(TabEvent::Recent(current));
@@ -553,13 +562,13 @@ impl Tab {
                 .and_then(|link| link.previous.clone());
             self.run_task(
                 Work::Load,
-                "正在打开文件",
+                tr!("tab.opening_file"),
                 w,
                 cx,
                 move |hub, settings, job| {
                     let (loaded, issues) = Loaded::preview(&hub, &session, &settings, &job)?;
                     job.check()?;
-                    job.start(0, "正在准备显示内容");
+                    job.start(0, tr!("tab.preparing"));
                     let paired = session.single_side().is_none() && issues.iter().all(Option::is_none);
                     Ok((loaded.map(|file| files::Prepared::new(file, paired, previous)), issues))
                 },
@@ -575,7 +584,7 @@ impl Tab {
                         cx.emit(TabEvent::Recent(current));
                     } else {
                         s.file = FileUi::new(w, cx);
-                        s.fail("未能打开文件，请查看地址栏下方的原因", cx);
+                        s.fail(tr!("tab.file_open_failed"), cx);
                     }
                 },
             );
@@ -654,7 +663,7 @@ impl Tab {
     fn swap(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let [a, b] = self.session(cx).paths;
         if self.dirty(cx) || !self.change_location(cx) {
-            self.fail("请先完成当前操作并保存修改", cx);
+            self.fail(tr!("tab.finish_first"), cx);
             return;
         }
         self.options.pairing.swap(0, 1);
@@ -666,9 +675,9 @@ impl Tab {
     fn select_input(&self, side: Side, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let index = side.index();
         let name = if self.mode == Mode::Transfer {
-            if side == Side::Left { "来源" } else { "目标" }
+            if side == Side::Left { tr!("common.source") } else { tr!("common.target") }
         } else if self.mode == Mode::Edit {
-            "文件"
+            tr!("tab.file")
         } else {
             side.label()
         };
@@ -727,7 +736,7 @@ impl Tab {
                 cx.listener(|s, _, _, cx| {
                     let session = s.session(cx);
                     if session.paths.iter().all(String::is_empty) {
-                        s.fail("请先选择要收藏的位置", cx);
+                        s.fail(tr!("tab.pick_favorite"), cx);
                         return;
                     }
                     cx.emit(TabEvent::Favorite(session));
@@ -739,7 +748,7 @@ impl Tab {
                 btn(
                     "rules",
                     "sliders-horizontal",
-                    if self.mode.folder() { self.options.compare.label() } else { "比较规则" },
+                    if self.mode.folder() { self.options.compare.label() } else { tr!("tab.rules") },
                     Tone::Ghost,
                     p,
                 )
@@ -747,15 +756,15 @@ impl Tab {
             );
         }
         if self.mode.folder() {
-            bar = bar.child(btn("archive", "archive", "压缩包 / 程序包 / 快照", Tone::Ghost, p).on_click(
+            bar = bar.child(btn("archive", "archive", tr!("tab.archive_button"), Tone::Ghost, p).on_click(
                 cx.listener(|s, _, w, cx| {
                     if !s.change_location(cx) {
                         return;
                     }
                     let side = if value(&s.paths[0], cx).is_empty() { Side::Left } else { Side::Right };
                     picker(
-                        rfd::AsyncFileDialog::new().set_title("打开压缩包、程序包或快照").add_filter(
-                            "压缩包、程序包与快照",
+                        rfd::AsyncFileDialog::new().set_title(tr!("tab.open_archive")).add_filter(
+                            tr!("tab.archive_filter"),
                             &[ZIP_PACKAGES, OTHER_ARCHIVES, &["bcsnap"]].concat(),
                         ),
                         Picker::File,
@@ -775,7 +784,7 @@ impl Tab {
             bar = bar.child(flex());
         }
         bar = bar.child(
-            btn("reload", "refresh-cw", "强制刷新", Tone::Ghost, p)
+            btn("reload", "refresh-cw", tr!("browser.force_refresh"), Tone::Ghost, p)
                 .on_click(cx.listener(|s, _, w, cx| s.load(true, w, cx))),
         );
         root = root.child(bar).child(paths);
@@ -783,7 +792,7 @@ impl Tab {
             && (loaded.paths != s.paths || loaded.base != s.base)
             && (self.file.loaded.is_some() || self.folders.cmp.is_some())
         {
-            root = root.child(cut(format!("下方仍显示上次打开的内容 · {}", loaded.label()), 12., p.amber));
+            root = root.child(cut(tr!("tab.showing_previous", loaded.label()), 12., p.amber));
         }
         if self.issues.iter().any(Option::is_some) {
             let mut errors = h().gap(px(16.));
@@ -797,9 +806,12 @@ impl Tab {
                             .gap(px(6.))
                             .cursor_pointer()
                             .child(icon("circle-alert", 15., p.red))
-                            .child(cut(format!("{side}无法打开 · {issue}"), 12.5, p.red))
+                            .child(cut(tr!("tab.side_failed", side, issue), 12.5, p.red))
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                s.show(Dialog::Details(format!("{side}无法打开"), vec![detail.clone()]), cx)
+                                s.show(
+                                    Dialog::Details(tr!("tab.side_failed_title", side), vec![detail.clone()]),
+                                    cx,
+                                )
                             })),
                     );
                 }
@@ -813,7 +825,7 @@ impl Tab {
         if self.mode.merge() {
             root = root.child(
                 h().gap(px(6.))
-                    .child(strong("原稿", 12.5, p.muted))
+                    .child(strong(tr!("common.base"), 12.5, p.muted))
                     .child(flex().child(self.location_input(&self.base, p)))
                     .child(
                         btn("base", "folder-open", "", Tone::Ghost, p)
@@ -823,7 +835,7 @@ impl Tab {
                         btn("base-cloud", "cloud", "", Tone::Ghost, p)
                             .on_click(cx.listener(|s, _, w, cx| s.remote(Slot::Base, w, cx))),
                     )
-                    .child(strong("输出", 12.5, p.muted).ml(px(16.)))
+                    .child(strong(tr!("common.output"), 12.5, p.muted).ml(px(16.)))
                     .child(flex().child(self.location_input(&self.output, p)))
                     .child(
                         btn("out", "folder-open", "", Tone::Ghost, p)
@@ -850,13 +862,13 @@ impl Tab {
         if let Some(active) = &self.busy {
             #[cfg(windows)]
             if active.work == Work::Choose {
-                return base.child(text("请在系统窗口中选择位置或取消", 12.5, p.text));
+                return base.child(text(tr!("tab.system_dialog"), 12.5, p.text));
             }
             let paused = active.job.paused.load(Relaxed);
             base.child(icon("loader-circle", 15., p.accent))
                 .child(cut(active.job.description(active.started), 12.5, p.text).flex_1())
                 .when(self.error, |b| b.child(cut(self.status.clone(), 12., p.red).max_w(px(270.))))
-                .child(text(format!("已用 {} 秒", active.started.elapsed().as_secs()), 12., p.muted))
+                .child(text(tr!("tab.elapsed", active.started.elapsed().as_secs()), 12., p.muted))
                 .when_some(active.job.fraction(), |b, fraction| {
                     b.child(
                         div()
@@ -872,7 +884,7 @@ impl Tab {
                     btn(
                         "pause",
                         if paused { "play" } else { "pause" },
-                        if paused { "继续" } else { "暂停" },
+                        if paused { tr!("common.resume") } else { tr!("common.pause") },
                         Tone::Ghost,
                         p,
                     )
@@ -885,7 +897,7 @@ impl Tab {
                     })),
                 )
                 .child(
-                    btn("cancel", "square", "停止", Tone::Danger, p)
+                    btn("cancel", "square", tr!("common.stop"), Tone::Danger, p)
                         .h(px(26.))
                         .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
                 )
@@ -901,17 +913,19 @@ impl Tab {
                     .cursor_pointer()
                     .child(cut(self.status.clone(), 12.5, if self.error { p.red } else { p.muted }))
                     .on_click(cx.listener(|s, _, _, cx| {
-                        s.show(Dialog::Details("任务详情".into(), vec![s.status.clone()]), cx)
+                        s.show(Dialog::Details(tr!("tab.task_details").into(), vec![s.status.clone()]), cx)
                     })),
             )
             .when(self.folders.receipt.is_some(), |b| {
-                b.child(btn("receipt", "list-checks", "同步记录", Tone::Ghost, p).h(px(26.)).on_click(
-                    cx.listener(|s, _, _, cx| {
-                        if let Some(r) = &s.folders.receipt {
-                            s.show(Dialog::Receipt(r.clone()), cx);
-                        }
-                    }),
-                ))
+                b.child(
+                    btn("receipt", "list-checks", tr!("tab.sync_log"), Tone::Ghost, p).h(px(26.)).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            if let Some(r) = &s.folders.receipt {
+                                s.show(Dialog::Receipt(r.clone()), cx);
+                            }
+                        }),
+                    ),
+                )
             })
             .when(self.mode.folder(), |b| b.child(text(self.folders.selection_label(), 12., p.muted)))
         }
@@ -999,7 +1013,7 @@ impl Tab {
             body = body.child(text(line.clone(), 13., p.text).flex_shrink_0());
         }
         if lines.len() > 500 {
-            body = body.child(text("仅预览前 500 项，可复制全部内容。", 12., p.muted));
+            body = body.child(text(tr!("tab.preview_limit"), 12., p.muted));
         }
         modal(
             700.,
@@ -1008,11 +1022,11 @@ impl Tab {
             body,
             h().gap(px(8.))
                 .child(
-                    btn("copy", "copy", "复制全部", Tone::Border, p).on_click(move |_, _, cx| {
+                    btn("copy", "copy", tr!("common.copy_all"), Tone::Border, p).on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(data.clone()))
                     }),
                 )
-                .child(self.cancel("关闭", p, cx)),
+                .child(self.cancel(tr!("common.close"), p, cx)),
         )
     }
     fn cancel(&self, label: &'static str, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {

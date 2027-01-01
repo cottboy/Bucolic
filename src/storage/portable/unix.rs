@@ -5,6 +5,7 @@ mod apple;
 mod mtp;
 
 use super::{Backend, Hub, Listing, Reader, check_expected, cloud::runtime, listing_issue};
+use crate::tr;
 use crate::{
     job::Job,
     model::{Kind, Stamp, combine, digest, leaf, parent, validate_name},
@@ -33,18 +34,18 @@ fn attached() -> Result<BTreeMap<String, Attached>> {
                 continue;
             }
             let label = format!("Apple-{}", &digest(&item.udid)[..12]);
-            ensure!(devices.insert(label, Attached::Apple(item)).is_none(), "苹果设备标识重复");
+            ensure!(devices.insert(label, Attached::Apple(item)).is_none(), tr!("unix.apple_duplicate"));
         }
     }
     if usb.is_err() && !devices.is_empty() {
         return Ok(devices);
     }
-    for item in usb.context("无法读取已连接的设备")? {
+    for item in usb.context(tr!("unix.cannot_list_devices"))? {
         // 苹果的相机接口只显示部分照片，统一使用其已授权的文件共享。
         if item.vendor_id == 0x05ac {
             continue;
         }
-        let name = item.product.as_deref().filter(|s| validate_name(s).is_ok()).unwrap_or("设备");
+        let name = item.product.as_deref().filter(|s| validate_name(s).is_ok()).unwrap_or(tr!("unix.device"));
         let serial = item
             .serial_number
             .as_deref()
@@ -53,12 +54,9 @@ fn attached() -> Result<BTreeMap<String, Attached>> {
             .unwrap_or_else(|| item.location_id.to_string());
         let id = digest(format!("{}:{}:{serial}", item.vendor_id, item.product_id));
         let label = format!("{name}-{}", &id[..12]);
-        ensure!(devices.insert(label, Attached::Mtp(item)).is_none(), "设备标识重复，请只连接其中一台");
+        ensure!(devices.insert(label, Attached::Mtp(item)).is_none(), tr!("unix.duplicate_device"));
     }
-    ensure!(
-        !devices.is_empty(),
-        "没有找到可用设备。请解锁并允许文件传输，苹果设备还需信任电脑并启用系统的苹果设备服务。已挂载的设备可以直接选择文件夹"
-    );
+    ensure!(!devices.is_empty(), tr!("unix.no_devices"));
     Ok(devices)
 }
 
@@ -75,8 +73,7 @@ pub(super) fn open(hub: &Hub, path: &str) -> Result<(Arc<dyn Backend>, String, S
     if let Some(saved) = hub.connections.lock().unwrap().get(&id).cloned() {
         return Ok((saved, id, prefix.into()));
     }
-    let backend: Arc<dyn Backend> = match attached()?.remove(label).context("设备已断开，请重新选择")?
-    {
+    let backend: Arc<dyn Backend> = match attached()?.remove(label).context(tr!("unix.disconnected"))? {
         Attached::Mtp(info) => Arc::new(mtp::Mtp::connect(info)?),
         Attached::Apple(info) => Arc::new(apple::Apple::connect(info)?),
     };
@@ -105,28 +102,26 @@ fn replace(
     check_expected(old, device.stat(key)?.as_ref())?;
     let temp = temporary(key);
     check_expected(None, device.stat(&temp)?.as_ref())?;
-    upload(&temp).with_context(|| format!("写入失败，原件未替换，请检查临时文件「{temp}」"))?;
-    let new = device.stat(&temp)?.context("设备上找不到刚写入的文件")?;
-    ensure!(new.file() && new.size == size, "设备返回的文件大小不符，请检查「{temp}」");
+    upload(&temp).with_context(|| tr!("unix.write_failed", temp))?;
+    let new = device.stat(&temp)?.context(tr!("unix.written_missing"))?;
+    ensure!(new.file() && new.size == size, tr!("unix.size_mismatch", temp));
     let backup = temporary(key);
     if let Some(old) = old {
-        device
-            .rename(key, &backup, old)
-            .with_context(|| format!("保留原件失败，请检查「{backup}」和「{temp}」"))?;
+        device.rename(key, &backup, old).with_context(|| tr!("unix.keep_failed", backup, temp))?;
     }
     if let Err(error) = device.rename(&temp, key, &new) {
         if let Some(old) = old {
             device
                 .rename(&backup, key, old)
-                .with_context(|| format!("替换失败，请检查原件「{backup}」和新文件「{temp}」 · {error:#}"))?;
+                .with_context(|| tr!("unix.replace_failed", backup, temp, error))?;
         }
-        device.delete(&temp, &new).with_context(|| format!("请检查临时文件「{temp}」 · {error:#}"))?;
-        return Err(error).context("未能替换，原件已保留");
+        device.delete(&temp, &new).with_context(|| tr!("unix.check_temp", temp, error))?;
+        return Err(error).context(tr!("unix.not_replaced"));
     }
-    let saved = device.stat(key)?.context("设备未确认新文件")?;
-    ensure!(saved.file() && saved.size == size, "请检查写入结果和备份「{backup}」");
+    let saved = device.stat(key)?.context(tr!("unix.new_unconfirmed"))?;
+    ensure!(saved.file() && saved.size == size, tr!("unix.check_result", backup));
     if let Some(old) = old {
-        device.delete(&backup, old).with_context(|| format!("新文件已写入，请检查临时备份「{backup}」"))?;
+        device.delete(&backup, old).with_context(|| tr!("unix.new_written", backup))?;
     }
     Ok(())
 }

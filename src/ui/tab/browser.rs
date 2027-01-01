@@ -1,4 +1,5 @@
 use super::*;
+use bucolic::tr;
 use bucolic::{
     model::{Kind, Stamp, combine, format_time, parent, validate_key, validate_name},
     storage::{CacheStats, DEVICE_ROOT, device_address, device_key},
@@ -8,8 +9,8 @@ impl std::fmt::Display for Slot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Path(side) => side.label(),
-            Self::Base => "原稿",
-            Self::Output => "输出",
+            Self::Base => tr!("common.base"),
+            Self::Output => tr!("common.output"),
         })
     }
 }
@@ -92,9 +93,9 @@ impl Tab {
         let path = path.trim_matches('/');
         let folder = self.wants_folder(slot);
         let (dir, name) = if folder || path.is_empty() { (path, "") } else { (parent(path), leaf(path)) };
-        let address = field(dir, "输入子目录后按回车，可留空", w, cx);
-        let filter = field("", "在当前目录查找", w, cx);
-        let name = field(name, "输入名称", w, cx);
+        let address = field(dir, tr!("browser.address_hint"), w, cx);
+        let filter = field("", tr!("browser.filter_hint"), w, cx);
+        let name = field(name, tr!("browser.name_hint"), w, cx);
         cx.subscribe_in(&filter, w, |s, _, ev: &InputEvent, w, cx| {
             if let Some(Dialog::Browser(b)) = &mut s.modal {
                 match ev {
@@ -166,7 +167,7 @@ impl Tab {
         let root = b.root.clone();
         self.run_task(
             Work::Read,
-            "正在读取目录",
+            tr!("browser.reading"),
             w,
             cx,
             move |hub, cfg, job| {
@@ -208,14 +209,14 @@ impl Tab {
                                 stamp.issue = Some(reason.clone());
                                 b.selected = None;
                             }
-                            s.fail(format!("无法打开目录 · {reason}"), cx);
+                            s.fail(tr!("browser.open_failed", reason), cx);
                             return;
                         }
                     };
-                    b.note = format!(
-                        "{} 项    ·    {}",
+                    b.note = tr!(
+                        "browser.count",
                         entries.len(),
-                        if hits > 0 { "使用已读取的列表" } else { "已读取目录" }
+                        if hits > 0 { tr!("browser.use_list") } else { tr!("browser.loaded") }
                     );
                     b.dir = dir;
                     b.entries = entries;
@@ -227,7 +228,7 @@ impl Tab {
                     s.preview_scroll = UniformListScrollHandle::new();
                     s.status = b.note.clone();
                 } else {
-                    s.info("已停止浏览", cx);
+                    s.info(tr!("browser.stopped"), cx);
                 }
             },
         );
@@ -247,7 +248,7 @@ impl Tab {
             return;
         }
         if stamp.kind == Kind::Link {
-            self.fail("已跳过链接", cx);
+            self.fail(tr!("browser.link_skipped"), cx);
             return;
         }
         self.error = false;
@@ -276,7 +277,7 @@ impl Tab {
         let path = if b.folder {
             if let Some((name, stamp)) = picked {
                 if !stamp.is_dir() {
-                    self.fail("请选择一个文件夹，或双击文件夹进入", cx);
+                    self.fail(tr!("browser.pick_folder"), cx);
                     return;
                 }
                 b.location(name)
@@ -286,13 +287,13 @@ impl Tab {
         } else if slot == Slot::Output {
             let name = value(&b.name, cx);
             if let Err(e) = validate_name(&name) {
-                self.fail(format!("请填写文件名，{e}"), cx);
+                self.fail(tr!("browser.file_name_invalid", e), cx);
                 return;
             }
             b.location(&name)
         } else {
             let Some((name, stamp)) = picked else {
-                self.fail("请先在列表里选择文件", cx);
+                self.fail(tr!("browser.pick_from_list"), cx);
                 return;
             };
             if stamp.is_dir() {
@@ -303,7 +304,7 @@ impl Tab {
             b.location(name)
         };
         if path == DEVICE_ROOT {
-            self.fail("请选择一个设备里的目录", cx);
+            self.fail(tr!("browser.pick_device_folder"), cx);
             return;
         }
         self.dismiss(w, cx);
@@ -312,7 +313,7 @@ impl Tab {
             Slot::Base => set_input(&self.base, &path, w, cx),
             Slot::Output => set_input(&self.output, &path, w, cx),
         }
-        self.info(format!("已选择 {path}"), cx);
+        self.info(tr!("browser.selected", path), cx);
         if slot != Slot::Output {
             self.load_if_ready(w, cx);
         }
@@ -332,14 +333,14 @@ impl Tab {
         }
         let name = value(&b.name, cx);
         if let Err(e) = validate_name(&name) {
-            self.fail(format!("请检查文件夹名，{e}"), cx);
+            self.fail(tr!("browser.folder_name_invalid", e), cx);
             return;
         }
         let parent = b.dir.clone();
         let root = b.root.clone();
         let path = combine(&parent, &name);
         self.run(
-            "正在创建目录",
+            tr!("browser.creating_folder"),
             w,
             cx,
             move |hub, cfg, _| {
@@ -359,19 +360,20 @@ impl Tab {
     pub(super) fn browser_dialog(&self, b: &Browser, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let bar = h()
             .gap(px(7.))
-            .child(btn("switch-remote", "cloud-cog", "更换连接", Tone::Border, p).on_click(cx.listener(
-                |s, _, w, cx| {
-                    if !s.change_location(cx) {
-                        return;
-                    }
-                    if let Some(Dialog::Browser(b)) = &s.modal {
-                        let slot = b.slot;
-                        s.dismiss(w, cx);
-                        cx.emit(TabEvent::Connect(slot));
-                    }
-                },
-            )))
-            .child(btn("browse-up", "arrow-up", "上一级", Tone::Ghost, p).on_click(cx.listener(
+            .child(
+                btn("switch-remote", "cloud-cog", tr!("browser.switch_connection"), Tone::Border, p)
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        if !s.change_location(cx) {
+                            return;
+                        }
+                        if let Some(Dialog::Browser(b)) = &s.modal {
+                            let slot = b.slot;
+                            s.dismiss(w, cx);
+                            cx.emit(TabEvent::Connect(slot));
+                        }
+                    })),
+            )
+            .child(btn("browse-up", "arrow-up", tr!("browser.up"), Tone::Ghost, p).on_click(cx.listener(
                 |s, _, w, cx| {
                     if let Some(Dialog::Browser(b)) = &s.modal {
                         s.fetch_dir(parent(&b.dir).to_owned(), false, w, cx);
@@ -384,7 +386,7 @@ impl Tab {
                 p.accent,
             ))))
             .child(
-                btn("browse-refresh", "refresh-cw", "强制刷新", Tone::Border, p)
+                btn("browse-refresh", "refresh-cw", tr!("browser.force_refresh"), Tone::Border, p)
                     .on_click(cx.listener(|s, _, w, cx| s.refresh_browser(w, cx))),
             );
         let list = uniform_list(
@@ -454,7 +456,11 @@ impl Tab {
                             btn(
                                 "new-remote-dir",
                                 "folder-plus",
-                                if b.new_dir { "确认新建" } else { "新建文件夹" },
+                                if b.new_dir {
+                                    tr!("browser.confirm_new")
+                                } else {
+                                    tr!("browser.new_folder")
+                                },
                                 Tone::Ghost,
                                 p,
                             )
@@ -473,7 +479,11 @@ impl Tab {
                     .when(b.visible.is_empty(), |s| {
                         s.child(empty(
                             "folder-open",
-                            if self.working() { "正在读取…" } else { "没有匹配的项目" },
+                            if self.working() {
+                                tr!("browser.reading_ellipsis")
+                            } else {
+                                tr!("browser.no_matches")
+                            },
                             "",
                             p,
                         ))
@@ -485,19 +495,23 @@ impl Tab {
                     }),
             );
         if b.new_dir || b.slot == Slot::Output && !b.folder {
-            body = body.child(input(if b.new_dir { "文件夹名称" } else { "输出文件名" }, &b.name, p));
+            body = body.child(input(
+                if b.new_dir { tr!("browser.folder_name") } else { tr!("browser.output_name") },
+                &b.name,
+                p,
+            ));
         }
         if self.error {
             body = body.child(text(self.status.clone(), 13., p.red));
         }
         let note = self.busy.as_ref().map_or_else(
             || b.note.clone(),
-            |a| format!("{} · {} 秒", a.job.description(a.started), a.started.elapsed().as_secs()),
+            |a| tr!("browser.elapsed", a.job.description(a.started), a.started.elapsed().as_secs()),
         );
         let action = if b.folder {
-            if b.selected.is_some() { "选择此文件夹" } else { "使用当前目录" }
+            if b.selected.is_some() { tr!("browser.use_selected") } else { tr!("browser.use_current") }
         } else {
-            "选择文件"
+            tr!("browser.pick_file")
         };
         let footer = h()
             .w_full()
@@ -505,15 +519,15 @@ impl Tab {
             .child(cut(note, 12., p.muted).flex_1())
             .when(self.busy.as_ref().is_some_and(|a| a.work == Work::Read), |b| {
                 b.child(
-                    btn("stop-list", "square", "停止", Tone::Danger, p)
+                    btn("stop-list", "square", tr!("common.stop"), Tone::Danger, p)
                         .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
                 )
             })
-            .child(self.cancel("取消", p, cx))
+            .child(self.cancel(tr!("common.cancel"), p, cx))
             .child(
                 btn("browse-choose", "check", action, Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.use_selection(w, cx))),
             );
-        modal(795., &format!("选择{}位置    ·    {}", b.slot, b.location("")), p, body, footer)
+        modal(795., &tr!("browser.pick_slot", b.slot, b.location("")), p, body, footer)
     }
 }

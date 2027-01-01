@@ -1,3 +1,4 @@
+use crate::tr;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -45,19 +46,19 @@ impl Mode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Folders => "文件夹比较",
-            Self::FolderMerge => "文件夹合并",
-            Self::Sync => "文件夹同步",
-            Self::Text => "文本比较",
-            Self::Merge => "文本合并",
-            Self::Edit => "文本编辑",
-            Self::Hex => "十六进制比较",
-            Self::Media => "媒体比较",
-            Self::Image => "图片比较",
-            Self::Registry => "注册表比较",
-            Self::Table => "表格比较",
-            Self::Version => "版本比较",
-            Self::Transfer => "快速传文件",
+            Self::Folders => tr!("mode.folders"),
+            Self::FolderMerge => tr!("mode.folder_merge"),
+            Self::Sync => tr!("mode.sync"),
+            Self::Text => tr!("mode.text"),
+            Self::Merge => tr!("mode.merge"),
+            Self::Edit => tr!("mode.edit"),
+            Self::Hex => tr!("mode.hex"),
+            Self::Media => tr!("mode.media"),
+            Self::Image => tr!("mode.image"),
+            Self::Registry => tr!("mode.registry"),
+            Self::Table => tr!("mode.table"),
+            Self::Version => tr!("mode.version"),
+            Self::Transfer => tr!("mode.transfer"),
         }
     }
 
@@ -142,12 +143,12 @@ impl Stamp {
 
     pub fn size_label(&self) -> String {
         if self.issue.is_some() {
-            return "读取失败".into();
+            return tr!("status.read_failed").into();
         }
         match self.kind {
             Kind::File => format_size(self.size),
-            Kind::Folder => "文件夹".into(),
-            Kind::Link => "链接或特殊项".into(),
+            Kind::Folder => tr!("common.folder").into(),
+            Kind::Link => tr!("model.link").into(),
         }
     }
 
@@ -215,7 +216,7 @@ impl Side {
         self as usize
     }
     pub fn label(self) -> &'static str {
-        if self == Self::Left { "左侧" } else { "右侧" }
+        if self == Self::Left { tr!("side.left") } else { tr!("side.right") }
     }
 }
 
@@ -250,7 +251,7 @@ pub fn validate_name(name: &str) -> Result<()> {
             && name != ".."
             && !name.contains(['/', '\\', ':'])
             && !name.chars().any(char::is_control),
-        "文件名不安全，已停止处理 {name:?}"
+        tr!("model.unsafe_name", name)
     );
     #[cfg(windows)]
     {
@@ -262,14 +263,14 @@ pub fn validate_name(name: &str) -> Result<()> {
                 && stem.chars().count() == 4
                 && stem.ends_with(|c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
         {
-            anyhow::bail!("Windows 不支持这个文件名 {name:?}");
+            anyhow::bail!(tr!("model.windows_name", name));
         }
     }
     Ok(())
 }
 
 pub fn validate_key(key: &str) -> Result<()> {
-    ensure!(key.len() <= 32768, "路径过长");
+    ensure!(key.len() <= 32768, tr!("model.path_too_long"));
     for name in key.split('/') {
         validate_name(name)?;
     }

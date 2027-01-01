@@ -1,4 +1,5 @@
 use super::*;
+use crate::tr;
 use mtp_rs::{ByteRange, ListingItem, NewObjectInfo, ObjectHandle, ObjectInfo, Storage, UtcOffset};
 use std::{
     collections::HashMap,
@@ -21,7 +22,7 @@ fn stamp(info: &ObjectInfo) -> Stamp {
 impl Mtp {
     pub(super) fn connect(info: MtpDeviceInfo) -> Result<Self> {
         let device = futures::executor::block_on(MtpDevice::open_by_location(info.location_id))
-            .context("无法打开设备，请解锁并选择传输文件。如果系统已打开设备，可以直接选择挂载目录")?;
+            .context(tr!("mtp.cannot_open"))?;
         Self::new(device)
     }
 
@@ -30,11 +31,11 @@ impl Mtp {
         for storage in futures::executor::block_on(device.storages())? {
             let mut name = storage.info().description.clone();
             if validate_name(&name).is_err() {
-                name = format!("存储空间-{}", storage.id().0);
+                name = tr!("mtp.storage_name", storage.id().0);
             }
-            ensure!(volumes.insert(name, Arc::new(storage)).is_none(), "设备返回了同名存储空间");
+            ensure!(volumes.insert(name, Arc::new(storage)).is_none(), tr!("mtp.duplicate_storage"));
         }
-        ensure!(!volumes.is_empty(), "设备未开放存储空间，请确认授权");
+        ensure!(!volumes.is_empty(), tr!("mtp.no_storage"));
         Ok(Self {
             volumes,
             handles: Mutex::default(),
@@ -44,7 +45,7 @@ impl Mtp {
     }
 
     fn volume(&self, key: &str) -> Result<&Arc<Storage>> {
-        self.volumes.get(key.split('/').next().unwrap()).context("存储空间已不可用，请重新选择")
+        self.volumes.get(key.split('/').next().unwrap()).context(tr!("mtp.storage_gone"))
     }
 
     fn children(&self, key: &str, id: Option<ObjectHandle>, job: Option<&Job>) -> Result<Listing> {
@@ -58,16 +59,16 @@ impl Mtp {
             }
             let object = match item? {
                 ListingItem::Object(item) => item,
-                ListingItem::Skipped(item) => bail!("设备未能返回完整目录，已停止操作 · {}", item.error),
+                ListingItem::Skipped(item) => bail!(tr!("mtp.incomplete_folder", item.error)),
             };
             ensure!(
                 object.storage_id == volume.id() && object.parent == id.unwrap_or(ObjectHandle::ROOT),
-                "设备返回了其他位置的文件"
+                tr!("mtp.foreign_file")
             );
             validate_name(&object.filename)?;
             handles.insert(combine(key, &object.filename), object.handle);
             let info = stamp(&object);
-            ensure!(list.insert(object.filename, info).is_none(), "设备上有同名项目，无法确定位置");
+            ensure!(list.insert(object.filename, info).is_none(), tr!("mtp.same_name"));
         }
         self.handles.lock().unwrap().extend(handles);
         Ok(list)
@@ -90,13 +91,13 @@ impl Mtp {
                 (id, stamp(&item))
             } else {
                 let Some(info) = self.children(&path, dir, None)?.remove(name) else { return Ok(None) };
-                let id = *self.handles.lock().unwrap().get(&child).context("设备目录已变化，请刷新")?;
+                let id = *self.handles.lock().unwrap().get(&child).context(tr!("mtp.folder_changed"))?;
                 (id, info)
             };
             if child == key {
                 return Ok(Some((handle, info)));
             }
-            ensure!(info.is_dir(), "设备路径包含非目录项");
+            ensure!(info.is_dir(), tr!("mtp.not_folder"));
             dir = Some(handle);
             path = child;
         }
@@ -108,24 +109,24 @@ impl Mtp {
             self.volume(key)?;
             return Ok(None);
         }
-        let (id, stamp) = self.find(key)?.context("设备目录不存在")?;
-        ensure!(stamp.is_dir(), "请选择设备里的目录");
+        let (id, stamp) = self.find(key)?.context(tr!("mtp.folder_missing"))?;
+        ensure!(stamp.is_dir(), tr!("storage.pick_device_folder"));
         Ok(Some(id))
     }
 
     fn vacant(&self, key: &str) -> Result<Option<ObjectHandle>> {
-        ensure!(key.contains('/') && self.volume(key)?.info().is_writable, "请选择可写存储空间内的位置");
+        ensure!(key.contains('/') && self.volume(key)?.info().is_writable, tr!("mtp.pick_writable"));
         let dir = self.directory(parent(key))?;
         let name = leaf(key).to_lowercase();
         ensure!(
             !self.children(parent(key), dir, None)?.keys().any(|s| s.to_lowercase() == name),
-            "设备已有同名项目"
+            tr!("mtp.name_exists")
         );
         Ok(dir)
     }
 
     fn checked(&self, key: &str, old: &Stamp) -> Result<ObjectHandle> {
-        let (handle, actual) = self.find(key)?.context("设备项目已不存在")?;
+        let (handle, actual) = self.find(key)?.context(tr!("mtp.item_gone"))?;
         check_expected(Some(old), Some(&actual))?;
         Ok(handle)
     }
@@ -156,7 +157,7 @@ impl Mtp {
                 && item.is_file()
                 && item.storage_id == volume.id()
                 && item.parent == dir.unwrap_or(ObjectHandle::ROOT),
-            "设备写入的位置或大小不符，请重新核对"
+            tr!("mtp.write_mismatch")
         );
         self.handles.lock().unwrap().insert(key.into(), id);
         Ok(())
@@ -179,7 +180,7 @@ impl Read for Stream {
         let chunk = futures::executor::block_on(self.volume.read_range(self.id, self.offset, n as u32))
             .map_err(io::Error::other)?;
         if chunk.is_empty() || chunk.len() > n as usize {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "设备返回的文件长度不符"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, tr!("mtp.length_mismatch")));
         }
         buf[..chunk.len()].copy_from_slice(&chunk);
         self.offset += chunk.len() as u64;
@@ -203,8 +204,8 @@ impl Backend for Mtp {
     }
 
     fn read(&self, key: &str) -> Result<Reader> {
-        let (id, info) = self.find(key)?.context("设备上的文件不存在")?;
-        ensure!(info.file(), "请选择设备上的文件");
+        let (id, info) = self.find(key)?.context(tr!("mtp.file_missing"))?;
+        ensure!(info.file(), tr!("mtp.pick_file"));
         let volume = self.volume(key)?.clone();
         if self.partial && info.size <= u32::MAX as u64 {
             let stream = Stream { volume, id, offset: 0, len: info.size };
@@ -216,7 +217,7 @@ impl Backend for Mtp {
         while let Some(chunk) = futures::executor::block_on(download.next_chunk()) {
             file.write_all(&chunk?)?;
         }
-        ensure!(file.stream_position()? == info.size, "设备文件长度发生变化");
+        ensure!(file.stream_position()? == info.size, tr!("mtp.length_changed"));
         file.rewind()?;
         Ok(Box::new(file))
     }
@@ -225,35 +226,35 @@ impl Backend for Mtp {
         // 先读出来源，再启动占用整个设备会话的写入，临时文件随操作自动释放。
         let mut file = tempfile::tempfile()?;
         let size = io::copy(&mut data.by_ref().take(source.size.saturating_add(1)), &mut file)?;
-        ensure!(size == source.size, "来源文件长度已变化");
+        ensure!(size == source.size, tr!("apple.source_changed"));
         file.rewind()?;
         if !self.rename && expected.is_none() {
             return self.upload(key, file, source);
         }
-        ensure!(self.rename, "设备不支持安全替换，请另存为新文件");
+        ensure!(self.rename, tr!("mtp.no_replace"));
         replace(self, key, size, expected, |temp| self.upload(temp, file, source))
     }
 
     fn mkdir(&self, key: &str) -> Result<()> {
         let parent = self.vacant(key)?;
         futures::executor::block_on(self.volume(key)?.create_folder(parent, leaf(key)))?;
-        ensure!(self.stat(key)?.is_some_and(|s| s.is_dir()), "设备未确认新目录");
+        ensure!(self.stat(key)?.is_some_and(|s| s.is_dir()), tr!("mtp.folder_unconfirmed"));
         Ok(())
     }
 
     fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
         let id = self.checked(key, old)?;
         if old.is_dir() {
-            ensure!(self.children(key, Some(id), None)?.is_empty(), "目录中仍有内容");
+            ensure!(self.children(key, Some(id), None)?.is_empty(), tr!("mtp.folder_not_empty"));
         }
         futures::executor::block_on(self.volume(key)?.delete(id))?;
         self.handles.lock().unwrap().remove(key);
-        ensure!(self.stat(key)?.is_none(), "设备未确认删除");
+        ensure!(self.stat(key)?.is_none(), tr!("mtp.delete_unconfirmed"));
         Ok(())
     }
 
     fn rename(&self, key: &str, dest: &str, old: &Stamp) -> Result<()> {
-        ensure!(parent(key) == parent(dest), "只能在原目录内改名");
+        ensure!(parent(key) == parent(dest), tr!("apple.rename_same_folder"));
         self.vacant(dest)?;
         let id = self.checked(key, old)?;
         futures::executor::block_on(self.volume(key)?.rename(id, leaf(dest)))?;

@@ -1,4 +1,5 @@
 use super::*;
+use bucolic::tr;
 
 #[derive(Clone, Copy)]
 enum Drag {
@@ -206,9 +207,9 @@ impl Tab {
             let name = if i < 2 {
                 Side::BOTH[i].label()
             } else if pic.mode == View::Difference {
-                "红色表示不同的像素"
+                tr!("viewer.red_hint")
             } else {
-                "合成预览"
+                tr!("viewer.composite")
             };
             let frame = v()
                 .id(("pic-frame", i))
@@ -317,14 +318,15 @@ impl Tab {
         let mut bar =
             h().h(px(30.)).flex_shrink_0().gap(px(14.)).px(px(12.)).border_t_1().border_color(p.line);
         if self.single.is_none() && pic.mode == View::Pair {
-            bar = bar.child(check("link-pic", "联动平移", self.file.viewer.linked, p).on_click(cx.listener(
-                |s, _, _, cx| {
-                    s.file.viewer.linked = !s.file.viewer.linked;
-                    let i = s.side.index();
-                    s.file.pan(i, s.file.viewer.handles[i].offset());
-                    cx.notify();
-                },
-            )));
+            bar =
+                bar.child(check("link-pic", tr!("viewer.linked_pan"), self.file.viewer.linked, p).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        s.file.viewer.linked = !s.file.viewer.linked;
+                        let i = s.side.index();
+                        s.file.pan(i, s.file.viewer.handles[i].offset());
+                        cx.notify();
+                    }),
+                ));
         }
         if let Some((x, y)) = self.file.viewer.sample {
             bar = bar.child(text(format!("X {x}   Y {y}"), 12.5, p.text).font_family(mono()));
@@ -349,7 +351,7 @@ impl Tab {
                             text(format!("#{r:02X}{g:02X}{b:02X}  A {a}"), 12.5, p.text).font_family(mono()),
                         );
                 } else {
-                    group = group.child(text("范围外", 12., p.faint));
+                    group = group.child(text(tr!("viewer.outside"), 12., p.faint));
                 }
                 bar = bar.child(group);
             }
@@ -358,27 +360,19 @@ impl Tab {
             {
                 let delta = (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap_or_default();
                 bar = bar.child(text(
-                    format!("最大差值 {delta}"),
+                    tr!("viewer.max_delta", delta),
                     12.5,
                     if delta > pic.tolerance { p.red } else { p.green },
                 ));
             }
         } else {
             bar = bar.child(text(
-                if self.single.is_some() {
-                    "移动鼠标查看颜色"
-                } else {
-                    "移动鼠标查看两侧同一位置的颜色"
-                },
+                if self.single.is_some() { tr!("viewer.hover_hint") } else { tr!("viewer.hover_pair_hint") },
                 12.5,
                 p.muted,
             ));
         }
-        let hint = if pic.mode == View::Wipe {
-            "拖动分界线  ·  双击分界线居中  ·  Ctrl + 滚轮缩放  ·  放大后拖图平移"
-        } else {
-            "Ctrl + 滚轮缩放  ·  放大后拖图平移  ·  双击适应"
-        };
+        let hint = if pic.mode == View::Wipe { tr!("viewer.wipe_hint") } else { tr!("viewer.zoom_hint") };
         bar = bar.child(flex()).child(cut(hint, 12., p.faint));
         v().flex_1().min_h_0().child(panes).child(bar)
     }

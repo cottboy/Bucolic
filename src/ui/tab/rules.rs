@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::{Context as _, ensure};
 use bucolic::config::CompareBy;
+use bucolic::tr;
 
 pub(super) struct Form {
     opts: Options,
@@ -20,17 +21,17 @@ impl Form {
     fn new(opts: Options, w: &mut Window, cx: &mut App) -> Self {
         Self {
             pairing: [
-                field(&opts.pairing[0], "例如 *_旧版.txt", w, cx),
-                field(&opts.pairing[1], "例如 *_新版.txt", w, cx),
+                field(&opts.pairing[0], tr!("rules.pair_left_hint"), w, cx),
+                field(&opts.pairing[1], tr!("rules.pair_right_hint"), w, cx),
             ],
-            include: field(&opts.include, "例如 *.rs;*.toml，留空表示全部", w, cx),
-            exclude: field(&opts.exclude, "例如 .git;target;*.tmp;*.bak", w, cx),
-            pattern: field(&opts.text.pattern, r"例如 \d{4}-\d{2}-\d{2}", w, cx),
-            slop: field(&opts.time_slop.to_string(), "秒", w, cx),
-            min: field(&opts.min_size.to_string(), "字节", w, cx),
-            max: field(&opts.max_size.to_string(), "0 表示不限", w, cx),
-            since: field(&opts.since, "年-月-日", w, cx),
-            until: field(&opts.until, "年-月-日", w, cx),
+            include: field(&opts.include, tr!("rules.include_hint"), w, cx),
+            exclude: field(&opts.exclude, tr!("rules.exclude_hint"), w, cx),
+            pattern: field(&opts.text.pattern, tr!("rules.pattern_hint"), w, cx),
+            slop: field(&opts.time_slop.to_string(), tr!("rules.seconds"), w, cx),
+            min: field(&opts.min_size.to_string(), tr!("rules.bytes"), w, cx),
+            max: field(&opts.max_size.to_string(), tr!("rules.max_hint"), w, cx),
+            since: field(&opts.since, tr!("rules.date_hint"), w, cx),
+            until: field(&opts.until, tr!("rules.date_hint"), w, cx),
             warning: String::new(),
             opts,
         }
@@ -43,11 +44,11 @@ impl Form {
         bucolic::compare::Pairing::new(&opts)?;
         opts.text.pattern = value(&self.pattern, cx);
         bucolic::text::Normalizer::new(&opts.text)?;
-        let number = |f: &Field| value(f, cx).trim().parse::<u64>().context("大小和时间误差请填写非负整数");
+        let number = |f: &Field| value(f, cx).trim().parse::<u64>().context(tr!("rules.tolerance_integer"));
         opts.time_slop = number(&self.slop)?;
         opts.min_size = number(&self.min)?;
         opts.max_size = number(&self.max)?;
-        ensure!(opts.max_size == 0 || opts.min_size <= opts.max_size, "最大文件大小应大于最小文件大小");
+        ensure!(opts.max_size == 0 || opts.min_size <= opts.max_size, tr!("rules.size_order"));
         opts.since = value(&self.since, cx).trim().to_owned();
         opts.until = value(&self.until, cx).trim().to_owned();
         Ok(opts)
@@ -62,7 +63,7 @@ impl Tab {
     fn save_rules(&mut self, default: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.location_locked() {
             if let Some(Dialog::Rules(f)) = &mut self.modal {
-                f.warning = "请等当前任务完成后再应用规则".into();
+                f.warning = tr!("rules.wait_task").into();
                 cx.notify();
             }
             return;
@@ -128,83 +129,83 @@ impl Tab {
                     ));
             }
             let summary = match o.compare {
-                CompareBy::Smart => "本机小文件核对内容，远端和大文件优先看大小、时间及上次同步记录。",
-                CompareBy::Size => "只比较文件大小。字数相近的不同内容可能被判为相同。",
-                CompareBy::Quick => "快速检查大小和修改时间，不读取文件内容。",
-                CompareBy::Content => "逐字节核对，速度取决于文件大小和网络。",
-                CompareBy::Text => "按下方规则对比文本，非文本文件逐字节核对。",
+                CompareBy::Smart => tr!("rules.smart_desc"),
+                CompareBy::Size => tr!("rules.size_desc"),
+                CompareBy::Quick => tr!("rules.quick_desc"),
+                CompareBy::Content => tr!("rules.content_desc"),
+                CompareBy::Text => tr!("rules.text_desc"),
             };
             body = body
                 .child(methods)
                 .child(text(summary, 13., p.muted))
                 .child(
                     h().gap(px(16.))
-                        .child(toggle("recursive", "包含子目录", o.recursive, |o| {
+                        .child(toggle("recursive", tr!("rules.include_subfolders"), o.recursive, |o| {
                             o.recursive = !o.recursive
                         }))
-                        .child(toggle("case", "文件名区分大小写", o.match_case, |o| {
+                        .child(toggle("case", tr!("rules.match_case"), o.match_case, |o| {
                             o.match_case = !o.match_case
                         }))
-                        .child(toggle("hidden", "忽略隐藏项", o.skip_hidden, |o| {
+                        .child(toggle("hidden", tr!("rules.skip_hidden"), o.skip_hidden, |o| {
                             o.skip_hidden = !o.skip_hidden
                         }))
-                        .child(toggle("attr", "核对属性", o.attributes, |o| {
+                        .child(toggle("attr", tr!("rules.check_attributes"), o.attributes, |o| {
                             o.attributes = !o.attributes
                         })),
                 )
                 .child(rule(p))
-                .child(h().gap(px(14.)).child(input("只包含", &f.include, p)).child(input(
-                    "排除文件或目录",
+                .child(h().gap(px(14.)).child(input(tr!("rules.include_only"), &f.include, p)).child(input(
+                    tr!("rules.exclude"),
                     &f.exclude,
                     p,
                 )))
                 .child(
                     h().gap(px(14.))
-                        .child(input("最小字节数", &f.min, p))
-                        .child(input("最大字节数（0 不限）", &f.max, p))
-                        .child(input("允许时间误差（秒）", &f.slop, p)),
+                        .child(input(tr!("rules.min_bytes"), &f.min, p))
+                        .child(input(tr!("rules.max_bytes"), &f.max, p))
+                        .child(input(tr!("rules.time_tolerance"), &f.slop, p)),
                 )
-                .child(h().gap(px(14.)).child(input("修改日期从", &f.since, p)).child(input(
-                    "到（包含当天）",
+                .child(h().gap(px(14.)).child(input(tr!("rules.modified_from"), &f.since, p)).child(input(
+                    tr!("rules.modified_to"),
                     &f.until,
                     p,
                 )))
-                .child(h().gap(px(14.)).child(input("左侧配对名（可留空）", &f.pairing[0], p)).child(input(
-                    "右侧配对名",
+                .child(h().gap(px(14.)).child(input(tr!("rules.pair_left"), &f.pairing[0], p)).child(input(
+                    tr!("rules.pair_right"),
                     &f.pairing[1],
                     p,
                 )))
-                .child(text("同名文件优先。两个星号表示同一段文字，复制时保留已有文件名。", 12., p.muted));
+                .child(text(tr!("rules.pair_hint"), 12., p.muted));
         }
         if !self.mode.folder() || o.compare == CompareBy::Text {
             body = body
                 .child(
                     h().gap(px(9.))
-                        .child(toggle("space", "忽略空白字符", o.text.whitespace, |o| {
+                        .child(toggle("space", tr!("rules.ignore_whitespace"), o.text.whitespace, |o| {
                             o.text.whitespace = !o.text.whitespace
                         }))
-                        .child(toggle("empty", "忽略空行", o.text.blank, |o| {
+                        .child(toggle("empty", tr!("rules.ignore_blank"), o.text.blank, |o| {
                             o.text.blank = !o.text.blank
                         }))
-                        .child(toggle("letter", "忽略大小写", o.text.case, |o| {
+                        .child(toggle("letter", tr!("rules.ignore_case"), o.text.case, |o| {
                             o.text.case = !o.text.case
                         })),
                 )
                 .child(
                     h().gap(px(9.))
-                        .child(toggle("comments", "按语言忽略注释", o.text.comments, |o| {
+                        .child(toggle("comments", tr!("rules.ignore_comments"), o.text.comments, |o| {
                             o.text.comments = !o.text.comments
                         }))
-                        .child(toggle("end", "忽略换行格式", o.text.line_endings, |o| {
+                        .child(toggle("end", tr!("rules.ignore_eol"), o.text.line_endings, |o| {
                             o.text.line_endings = !o.text.line_endings
                         }))
                         .when(!self.mode.folder(), |b| {
-                            b.child(toggle("pretty", "整理 JSON 后比较", o.text.pretty, |o| {
+                            b.child(toggle("pretty", tr!("rules.pretty_json"), o.text.pretty, |o| {
                                 o.text.pretty = !o.text.pretty
                             }))
                         }),
                 )
-                .child(input("忽略匹配的内容（正则表达式，可留空）", &f.pattern, p));
+                .child(input(tr!("rules.ignore_pattern"), &f.pattern, p));
         }
         if !f.warning.is_empty() {
             body = body.child(text(f.warning.clone(), 13., p.red));
@@ -212,20 +213,22 @@ impl Tab {
         let footer = h()
             .w_full()
             .gap(px(8.))
-            .child(btn("reset", "rotate-ccw", "重置", Tone::Ghost, p).on_click(cx.listener(|s, _, w, cx| {
-                let f = Form::new(Options::default(), w, cx);
-                s.show(Dialog::Rules(Box::new(f)), cx);
-            })))
+            .child(btn("reset", "rotate-ccw", tr!("common.reset"), Tone::Ghost, p).on_click(cx.listener(
+                |s, _, w, cx| {
+                    let f = Form::new(Options::default(), w, cx);
+                    s.show(Dialog::Rules(Box::new(f)), cx);
+                },
+            )))
             .child(flex())
-            .child(self.cancel("取消", p, cx))
+            .child(self.cancel(tr!("common.cancel"), p, cx))
             .child(
-                btn("as-default", "", "设为默认并应用", Tone::Border, p)
+                btn("as-default", "", tr!("rules.set_default"), Tone::Border, p)
                     .on_click(cx.listener(|s, _, w, cx| s.save_rules(true, w, cx))),
             )
             .child(
-                btn("apply", "check", "应用规则", Tone::Primary, p)
+                btn("apply", "check", tr!("rules.apply"), Tone::Primary, p)
                     .on_click(cx.listener(|s, _, w, cx| s.save_rules(false, w, cx))),
             );
-        modal(685., "比较规则", p, body, footer)
+        modal(685., tr!("tab.rules"), p, body, footer)
     }
 }

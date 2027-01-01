@@ -1,4 +1,5 @@
 use super::*;
+use bucolic::tr;
 use gpui::component::input::{
     LineDecoration, LineDecorationCollection, LineDecorationProvider, OverviewRulerDecoration,
     OverviewRulerDecorationCollection, Position, Spacer, SpacerProvider, TextDecoration,
@@ -151,7 +152,7 @@ impl Tab {
         live.pending = true;
         live.master = index;
         let revision = live.revision;
-        self.status = "正在核对修改…".into();
+        self.status = tr!("live.checking").into();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(210)).await;
             let Ok(Some((docs, rules))) = this.read_with(cx, |s, cx| {

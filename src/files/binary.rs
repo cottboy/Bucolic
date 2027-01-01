@@ -1,4 +1,5 @@
 use crate::model::Side;
+use crate::tr;
 use anyhow::{Context, Result, ensure};
 use memchr::memmem;
 use std::{collections::VecDeque, ops::Range, sync::Arc};
@@ -87,20 +88,20 @@ impl HexPair {
     }
 
     pub fn edit(&mut self, side: Side, row: usize, data: &[u8]) -> Result<()> {
-        let start = row.checked_mul(16).context("位置超出范围")?;
+        let start = row.checked_mul(16).context(tr!("hex.position_out_of_range"))?;
         let end = start.saturating_add(16).min(self.bytes[side.index()].len());
         self.replace(side, start..end, data)?;
         Ok(())
     }
 
     pub fn replace(&mut self, side: Side, range: Range<usize>, data: &[u8]) -> Result<bool> {
-        ensure!(self.single.is_none_or(|s| s == side), "请先打开这一侧的文件");
+        ensure!(self.single.is_none_or(|s| s == side), tr!("hex.open_side_first"));
         let i = side.index();
         let bytes = &mut self.bytes[i];
-        let old = bytes.get(range.clone()).context("所选位置超出文件范围")?;
+        let old = bytes.get(range.clone()).context(tr!("hex.selection_out_of_range"))?;
         ensure!(
             data.len() <= MAX_BINARY && bytes.len() - old.len() + data.len() <= MAX_BINARY,
-            "修改后将超出 256 MB 的限制"
+            tr!("hex.too_large_after_edit")
         );
         if old == data {
             return Ok(false);
@@ -136,8 +137,8 @@ impl HexPair {
     }
 
     pub fn history(&mut self, redo: bool) -> Result<(Side, usize)> {
-        let mut delta =
-            if redo { self.redo.pop() } else { self.undo.pop_back() }.context("没有可恢复的修改")?;
+        let mut delta = if redo { self.redo.pop() } else { self.undo.pop_back() }
+            .context(tr!("common.nothing_to_restore"))?;
         let (side, at) = (delta.side, delta.at);
         let bytes = Arc::make_mut(&mut self.bytes[side.index()]);
         let new = delta.previous.len();
@@ -169,7 +170,7 @@ impl HexPair {
     }
 
     pub fn replace_all(&mut self, side: Side, needle: &[u8], replacement: &[u8]) -> Result<(usize, usize)> {
-        ensure!(!needle.is_empty(), "请填写要查找的内容");
+        ensure!(!needle.is_empty(), tr!("hex.enter_needle_form"));
         let data = &self.bytes[side.index()];
         let mut hits = memmem::find_iter(data, needle);
         let Some(first) = hits.next() else {
@@ -185,7 +186,7 @@ impl HexPair {
             count += 1;
             ensure!(
                 data.len() - count * needle.len() + count * replacement.len() <= MAX_BINARY,
-                "全部替换后将超出 256 MB，未修改文件"
+                tr!("hex.replace_too_large")
             );
             out.extend_from_slice(&data[offset..pos]);
             out.extend_from_slice(replacement);
@@ -211,7 +212,7 @@ pub fn parse_hex(s: &str) -> Result<Vec<u8>> {
     let digits = s.split_whitespace().collect::<String>();
     ensure!(
         digits.len().is_multiple_of(2) && digits.bytes().all(|b| b.is_ascii_hexdigit()),
-        "请每两位填写一个字节，例如 48 65 6C 6C 6F"
+        tr!("hex.bytes_hint")
     );
     (0..digits.len()).step_by(2).map(|i| Ok(u8::from_str_radix(&digits[i..i + 2], 16)?)).collect()
 }

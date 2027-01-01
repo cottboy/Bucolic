@@ -11,6 +11,7 @@ use bucolic::{
     launcher::{Startup, startup},
     model::{Mode, Side},
     storage::Hub,
+    tr,
 };
 use gpui::{prelude::*, *};
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
@@ -116,10 +117,12 @@ impl<T: Confirmable> Confirm<T> {
     fn render(&self, p: Palette, cx: &mut Context<T>) -> Stateful<Div> {
         let footer = h()
             .gap(px(10.))
-            .child(btn("keep-working", "", "取消", Tone::Border, p).on_click(cx.listener(|s, _, _, cx| {
-                s.pending().take();
-                cx.notify();
-            })))
+            .child(btn("keep-working", "", tr!("common.cancel"), Tone::Border, p).on_click(cx.listener(
+                |s, _, _, cx| {
+                    s.pending().take();
+                    cx.notify();
+                },
+            )))
             .child(btn("confirm-action", "check", self.accept.clone(), Tone::Destructive, p).on_click(
                 cx.listener(|s, _, w, cx| {
                     if let Some(pending) = s.pending().take() {
@@ -247,20 +250,20 @@ impl Shell {
             return false;
         }
         if self.prefs.deleting_backups() {
-            self.message = Some("正在删除备份，请稍后再退出".into());
+            self.message = Some(tr!("shell.deleting_backups").into());
             cx.notify();
             return false;
         }
         if self.prefs.restoring.is_some() || self.tabs.iter().any(|t| t.read(cx).working()) {
-            self.message = Some("仍有任务正在运行，请先停止或等它完成".into());
+            self.message = Some(tr!("shell.tasks_running").into());
             cx.notify();
             return false;
         }
         if self.tabs.iter().any(|t| t.read(cx).dirty(cx)) {
             self.confirm(
-                "仍有未保存的更改",
-                "关闭后将丢失未保存的修改。要放弃这些修改并退出吗？",
-                "放弃修改并退出",
+                tr!("shell.unsaved_title"),
+                tr!("shell.unsaved_detail"),
+                tr!("shell.discard_quit"),
                 w,
                 cx,
                 |s, w, cx| {
@@ -284,9 +287,9 @@ impl Shell {
         if let Err(e) = cfg.save() {
             drop(cfg);
             self.confirm(
-                "设置保存失败",
-                format!("{e:#}\n仍要退出吗？"),
-                "退出",
+                tr!("shell.save_failed_title"),
+                tr!("shell.save_failed_detail", e),
+                tr!("shell.quit"),
                 w,
                 cx,
                 |_, w, _| w.remove_window(),
@@ -302,7 +305,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             if let Err(e) = background(save).await {
                 let _ = this.update(cx, |s, cx| {
-                    s.message = Some(format!("未能保存设置，{e:#}"));
+                    s.message = Some(tr!("shell.settings_save_failed", e));
                     cx.notify();
                 });
             }
@@ -351,15 +354,15 @@ impl Shell {
     fn close(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(index) {
             if tab.read(cx).working() {
-                self.message = Some("请先停止这个标签里的任务".into());
+                self.message = Some(tr!("shell.stop_tab_task").into());
                 cx.notify();
                 return;
             }
             if tab.read(cx).dirty(cx) {
                 self.confirm(
-                    "放弃未保存的更改",
-                    "确认关闭这个标签并放弃修改吗？",
-                    "放弃并关闭",
+                    tr!("shell.discard_title"),
+                    tr!("shell.discard_detail"),
+                    tr!("shell.discard_close"),
                     w,
                     cx,
                     move |s, w, cx| s.close_now(index, w, cx),
@@ -445,7 +448,7 @@ impl Shell {
             }
             TabEvent::Favorite(session) => {
                 if !session.safe_to_save() {
-                    this.message = Some("请先移除地址中的密码和查询参数".to_string());
+                    this.message = Some(tr!("shell.unsafe_address").to_string());
                     cx.notify();
                     return;
                 }
@@ -539,7 +542,7 @@ impl Shell {
                             tab.update(cx, |tab, cx| tab.load_if_ready(w, cx));
                         }
                         Ok(None) => {}
-                        Err(error) => s.message = Some(format!("无法打开位置，{error:#}")),
+                        Err(error) => s.message = Some(tr!("shell.open_failed", error)),
                     }
                     cx.notify();
                 });
@@ -627,7 +630,7 @@ impl Render for Shell {
             root = root.child(self.tabs_bar(p, cx));
         }
         if let Some((_, started)) = self.opening.first() {
-            let note = format!("正在识别文件或文件夹　·　已用 {} 秒", started.elapsed().as_secs());
+            let note = tr!("shell.identifying", started.elapsed().as_secs());
             root = root.child(
                 h().px(px(12.))
                     .gap(px(8.))
@@ -639,7 +642,7 @@ impl Render for Shell {
                         btn(
                             "stop-opening",
                             "square",
-                            if self.opening.len() == 1 { "停止" } else { "全部停止" },
+                            if self.opening.len() == 1 { tr!("common.stop") } else { tr!("shell.stop_all") },
                             Tone::Danger,
                             p,
                         )

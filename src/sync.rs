@@ -1,4 +1,5 @@
 mod download;
+use crate::tr;
 use crate::{
     compare::{Basis, Comparison, Item, Since, Status, canonical, hash},
     config::{Settings, app_dir, atomic_file},
@@ -35,20 +36,20 @@ impl Strategy {
     pub fn label(self) -> &'static str {
         use Side::{Left, Right};
         match self {
-            Self::Copy(Left) => "左侧复制到右侧",
-            Self::Copy(Right) => "右侧复制到左侧",
-            Self::Force(Left) => "强制向右复制",
-            Self::Force(Right) => "强制向左复制",
-            Self::Missing(Left) => "向右补齐缺失",
-            Self::Missing(Right) => "向左补齐缺失",
-            Self::Mirror(Left) => "以左侧为准镜像到右侧",
-            Self::Mirror(Right) => "以右侧为准镜像到左侧",
-            Self::Newer => "双向更新较新文件",
-            Self::FillBoth => "双向补齐缺失",
-            Self::Remove(Left) => "删除左侧所选",
-            Self::Remove(Right) => "删除右侧所选",
-            Self::Move(Left) => "移动到右侧",
-            Self::Move(Right) => "移动到左侧",
+            Self::Copy(Left) => tr!("strategy.copy_right"),
+            Self::Copy(Right) => tr!("strategy.copy_left"),
+            Self::Force(Left) => tr!("strategy.force_right"),
+            Self::Force(Right) => tr!("strategy.force_left"),
+            Self::Missing(Left) => tr!("strategy.fill_right"),
+            Self::Missing(Right) => tr!("strategy.fill_left"),
+            Self::Mirror(Left) => tr!("strategy.mirror_right"),
+            Self::Mirror(Right) => tr!("strategy.mirror_left"),
+            Self::Newer => tr!("strategy.newer"),
+            Self::FillBoth => tr!("strategy.fill_both"),
+            Self::Remove(Left) => tr!("strategy.remove_left"),
+            Self::Remove(Right) => tr!("strategy.remove_right"),
+            Self::Move(Left) => tr!("strategy.move_right"),
+            Self::Move(Right) => tr!("strategy.move_left"),
         }
     }
 }
@@ -70,14 +71,14 @@ impl Action {
     pub fn label(self) -> &'static str {
         use Side::{Left, Right};
         match self {
-            Self::Copy(Left) => "左 → 右",
-            Self::Copy(Right) => "右 → 左",
-            Self::Move(Left) => "移到右侧",
-            Self::Move(Right) => "移到左侧",
-            Self::Mkdir(Left) => "左侧建目录",
-            Self::Mkdir(Right) => "右侧建目录",
-            Self::Delete(Left) => "删除左侧",
-            Self::Delete(Right) => "删除右侧",
+            Self::Copy(Left) => tr!("strategy.short_copy_right"),
+            Self::Copy(Right) => tr!("strategy.short_copy_left"),
+            Self::Move(Left) => tr!("strategy.short_move_right"),
+            Self::Move(Right) => tr!("strategy.short_move_left"),
+            Self::Mkdir(Left) => tr!("strategy.short_mkdir_left"),
+            Self::Mkdir(Right) => tr!("strategy.short_mkdir_right"),
+            Self::Delete(Left) => tr!("strategy.short_delete_left"),
+            Self::Delete(Right) => tr!("strategy.short_delete_right"),
         }
     }
 }
@@ -103,9 +104,9 @@ impl Operation {
     }
     pub fn description(&self) -> String {
         let reason = if self.overwrite() {
-            "覆盖"
+            tr!("common.overwrite")
         } else if matches!(self.action, Action::Copy(_)) {
-            "新增"
+            tr!("common.add_new")
         } else {
             ""
         };
@@ -125,7 +126,7 @@ impl Plan {
         Self::scope(cmp, strategy, selection, true)
     }
     pub fn filtered(cmp: &Comparison, strategy: Strategy, selection: &BTreeSet<usize>) -> Result<Self> {
-        ensure!(!selection.is_empty(), "筛选范围内没有要处理的文件");
+        ensure!(!selection.is_empty(), tr!("sync.nothing_in_filter"));
         Self::scope(cmp, strategy, selection, false)
     }
     fn scope(
@@ -134,20 +135,14 @@ impl Plan {
         selection: &BTreeSet<usize>,
         expand: bool,
     ) -> Result<Self> {
-        ensure!(cmp.stores.iter().all(Store::readable), "目录快照仅供比较，不含可传输的内容");
-        ensure!(
-            !cmp.stores[0].overlaps(&cmp.stores[1]),
-            "两边是同一个文件夹或互相包含，为避免循环复制，请更换位置"
-        );
+        ensure!(cmp.stores.iter().all(Store::readable), tr!("sync.snapshot_readonly"));
+        ensure!(!cmp.stores[0].overlaps(&cmp.stores[1]), tr!("sync.same_folder"));
         if matches!(strategy, Strategy::Remove(_) | Strategy::Move(_) | Strategy::Force(_)) {
-            ensure!(!selection.is_empty(), "请先选择要操作的项目");
+            ensure!(!selection.is_empty(), tr!("sync.pick_first"));
         }
         if matches!(strategy, Strategy::Mirror(_)) {
-            ensure!(
-                cmp.summary.errors == 0 && cmp.summary.conflicts == 0,
-                "请先处理读取失败或冲突，再执行镜像"
-            );
-            ensure!(cmp.options.recursive, "镜像前需要比较所有子文件夹");
+            ensure!(cmp.summary.errors == 0 && cmp.summary.conflicts == 0, tr!("sync.resolve_first"));
+            ensure!(cmp.options.recursive, tr!("sync.mirror_recursive"));
         }
         let case = cmp.options.match_case;
         let mut plan = Self { strategy, operations: vec![], skipped: vec![] };
@@ -197,7 +192,7 @@ impl Plan {
                 Strategy::FillBoth => row.status.single().map(Action::Copy),
                 Strategy::Newer => {
                     if row.since == Since::Both {
-                        plan.skipped.push((index, "上次同步后两边都改过，请选择方向或合并".into()));
+                        plan.skipped.push((index, tr!("sync.changed_both").into()));
                         continue;
                     }
                     let from = row.status.single().or_else(|| match row.since {
@@ -205,14 +200,14 @@ impl Plan {
                         _ => row.newer(),
                     });
                     if from.is_none() && !row.is_dir() {
-                        plan.skipped.push((index, "无法确定哪一侧较新，请选择方向".into()));
+                        plan.skipped.push((index, tr!("sync.newer_unknown").into()));
                     }
                     from.map(Action::Copy)
                 }
             };
             let Some(action) = action else { continue };
             let dest = action.destination();
-            ensure!(cmp.stores[dest.index()].writable(), "{}不支持写入，请将文件复制到其他位置", dest);
+            ensure!(cmp.stores[dest.index()].writable(), tr!("sync.dest_readonly", dest));
             let old = row.stamp(dest).cloned();
             let mut key = row.item(dest).map_or_else(|| row.path.clone(), |i| i.path.clone());
             let mut source = None;
@@ -237,14 +232,14 @@ impl Plan {
                 upper = parent(upper);
             }
             if blocked {
-                plan.skipped.push((index, "上级目录冲突或被过滤".into()));
+                plan.skipped.push((index, tr!("sync.parent_conflict").into()));
                 continue;
             }
             if let Action::Copy(from) | Action::Move(from) = action {
                 if matches!(action, Action::Move(_)) {
-                    ensure!(cmp.stores[from.index()].writable(), "来源只支持读取，不能移动");
+                    ensure!(cmp.stores[from.index()].writable(), tr!("sync.source_readonly"));
                 }
-                let item = row.item(from).context("找不到来源文件")?;
+                let item = row.item(from).context(tr!("sync.source_missing"))?;
                 if old.is_none() {
                     // 目标上级目录可能与来源大小写不同，沿用目标一侧的实际名称。
                     let mut upper = parent(&item.path);
@@ -303,11 +298,11 @@ impl Plan {
                     }
                 }
             } else if row.is_dir() && (!cmp.options.recursive || cmp.stores[dest.index()].virtual_dirs()) {
-                plan.skipped.push((index, "未展开的目录或虚拟目录不会删除".into()));
+                plan.skipped.push((index, tr!("sync.folder_not_deleted").into()));
                 continue;
             }
             let guard = canonical(&key, cmp.stores[dest.index()].case_sensitive());
-            ensure!(targets.insert((dest, guard)), "有多个项目会写入同一路径，已取消计划");
+            ensure!(targets.insert((dest, guard)), tr!("sync.duplicate_target"));
             plan.operations.push(Operation { row: index, action: actual, key, source, old });
         }
         plan.operations.sort_by_key(|op| {
@@ -352,10 +347,7 @@ impl Plan {
                 size = size.saturating_add(op.size());
             }
         }
-        format!(
-            "传输 {copied} 项（{}）  ·  覆盖 {overwritten} 项  ·  删除 {removed} 项  ·  建目录 {dirs} 个  ·  跳过 {omitted} 项",
-            format_size(size)
-        )
+        tr!("sync.summary", copied, format_size(size), overwritten, removed, dirs, omitted)
     }
 
     pub fn run(&self, cmp: &Comparison, settings: &Settings, job: &Job) -> Result<Outcome> {
@@ -401,7 +393,7 @@ impl Plan {
             };
             let group = category(first);
             if group.0 >= 2 && blocked_deletes {
-                out.errors.push((first.row, "前面的操作失败，剩余删除已停止".into()));
+                out.errors.push((first.row, tr!("sync.deletions_stopped").into()));
                 break;
             }
             let end = index + self.operations[index..].iter().take_while(|o| category(o) == group).count();
@@ -434,7 +426,7 @@ impl Plan {
                     }
                     Err(e) => {
                         blocked_deletes = true;
-                        out.errors.push((op.row, format!("{}，{e:#}", op.key)));
+                        out.errors.push((op.row, tr!("merge.failed_file", op.key, e)));
                     }
                 }
             }
@@ -444,13 +436,13 @@ impl Plan {
         for side in Side::BOTH {
             if let Some(draft) = &drafts[side.index()] {
                 let result = if out.cancelled || !out.errors.is_empty() {
-                    Err(anyhow::anyhow!("有操作未完成，原压缩包已保留"))
+                    Err(anyhow::anyhow!(tr!("sync.archive_kept")))
                 } else {
                     draft.commit()
                 };
                 if let Err(e) = result {
                     out.updates.retain(|u| u.dest != side);
-                    out.errors.push((0, format!("{}压缩包，{e:#}", side)));
+                    out.errors.push((0, tr!("sync.archive_failed", side, e)));
                 } else {
                     for update in out.updates.iter_mut().filter(|u| u.dest == side && u.stamp.is_some()) {
                         update.stamp = draft.stat(&update.path)?;
@@ -481,14 +473,14 @@ fn execute(
     match op.action {
         Action::Mkdir(_) => {
             if let Some(found) = target.stat(&op.key)? {
-                ensure!(found.is_dir(), "目标已被文件占用");
+                ensure!(found.is_dir(), tr!("sync.dest_is_file"));
                 return Ok(Some(found));
             }
             target.mkdir(&op.key)?;
             Ok(Some(Stamp::dir()))
         }
         Action::Delete(_) => {
-            let old = old.context("文件已不存在")?;
+            let old = old.context(tr!("sync.file_gone"))?;
             target.checked(&op.key, Some(old))?;
             backup.preserve(target, &op.key, old, job)?;
             job.check()?;
@@ -506,7 +498,7 @@ fn execute(
         }
         Action::Copy(s) | Action::Move(s) => {
             let source = stores[s.index()];
-            let item = op.source.as_ref().context("没有源文件")?;
+            let item = op.source.as_ref().context(tr!("sync.no_source"))?;
             let transfer = Transfer {
                 from: FileRef { store: source.clone(), key: item.path.clone() },
                 to: FileRef { store: target.clone(), key: op.key.clone() },
@@ -554,14 +546,14 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn summary(&self) -> String {
-        format!(
-            "{}，完成 {} 项（{}），失败 {} 项，用时 {:.2} 秒",
+        tr!(
+            "sync.result_summary",
             if self.cancelled {
-                "已停止"
+                tr!("sync.stopped")
             } else if self.errors.is_empty() {
-                "操作完成"
+                tr!("sync.finished")
             } else {
-                "部分操作未完成"
+                tr!("sync.partially_finished")
             },
             self.updates.len(),
             format_size(self.bytes),
@@ -608,7 +600,7 @@ impl Outcome {
                 [Some(_), None] => Status::LeftOnly,
                 _ => continue,
             };
-            row.detail = "已同步".into();
+            row.detail = tr!("status.synced").into();
             row.basis = Basis::Synced;
             row.since = Since::Unchanged;
             if row.status == Status::Same {
@@ -635,7 +627,7 @@ impl Outcome {
                     if let Some(path) = added.remove(&canonical(&row.path, cmp.options.match_case)) {
                         row.items[side.index()] = Some(Item { path, stamp: Stamp::dir() });
                         row.status = Status::Same;
-                        row.detail = "文件夹".into();
+                        row.detail = tr!("common.folder").into();
                     }
                 }
             }
@@ -713,11 +705,11 @@ impl Backup {
                 break;
             }
             bytes += n as u64;
-            ensure!(bytes <= old.size, "备份过程中来源已变化");
+            ensure!(bytes <= old.size, tr!("sync.source_changed_backup"));
             hasher.update(&buffer[..n]);
             tmp.write_all(&buffer[..n])?;
         }
-        ensure!(bytes == old.size, "备份时文件已变化，取消本次操作");
+        ensure!(bytes == old.size, tr!("sync.source_changed_cancel"));
         tmp.flush()?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(&path)?;
@@ -740,7 +732,7 @@ impl Backup {
         if !dir.try_exists()? {
             return Ok(entries);
         }
-        ensure!(is_backup_directory(&dir)?, "备份目录不能是链接");
+        ensure!(is_backup_directory(&dir)?, tr!("sync.backup_not_link"));
         for group in fs::read_dir(dir)? {
             let group = group?;
             if !is_backup_directory(&group.path())? {
@@ -782,11 +774,11 @@ pub fn save_file(
     if let Some(old) = old
         && settings.backup
     {
-        job.start_bytes(old.size, "正在备份原文件");
+        job.start_bytes(old.size, tr!("sync.backing_up"));
         Backup::new(settings.backup)?.preserve(&file.store, &file.key, old, job)?;
     }
     job.check()?;
-    job.start_bytes(data.len() as u64, "正在写入文件");
+    job.start_bytes(data.len() as u64, tr!("sync.writing"));
     let stamp = file.put(data, old, job)?;
     file.store.flush();
     Ok(stamp)
@@ -821,21 +813,18 @@ impl Transfer {
         let key = if name.is_empty() { from.key.clone() } else { name.to_owned() };
         crate::model::validate_name(&key)?;
         let to = FileRef { store, key };
-        ensure!(!from.same_as(&to), "来源和目标指向同一个文件，请更换目标位置或文件名");
-        ensure!(to.store.writable(), "目标不支持写入");
+        ensure!(!from.same_as(&to), tr!("sync.same_file"));
+        ensure!(to.store.writable(), tr!("sync.target_readonly"));
         let (source, old) = rayon::join(|| from.stat(), || to.stat());
-        let source = source?.context("来源文件不存在")?;
+        let source = source?.context(tr!("sync.source_not_exist"))?;
         let old = old?;
-        ensure!(
-            source.file() && old.as_ref().is_none_or(Stamp::file),
-            "只支持传输普通文件，不能替换文件夹或链接"
-        );
+        ensure!(source.file() && old.as_ref().is_none_or(Stamp::file), tr!("sync.regular_only"));
         Ok(Self { from, to, source, old })
     }
 
     fn copy(&self, backup: &Backup, verify: bool, resume: bool, single: bool, job: &Job) -> Result<Stamp> {
         job.check()?;
-        ensure!(!self.from.same_as(&self.to), "来源和目标是同一个文件");
+        ensure!(!self.from.same_as(&self.to), tr!("sync.same_file_short"));
         let (source, target) = (&self.from.store, &self.to.store);
         let (src, dst) = (self.from.key.as_str(), self.to.key.as_str());
         source.checked(src, Some(&self.source))?;
@@ -853,7 +842,7 @@ impl Transfer {
         };
         let ready = if let Some(part) = &mut partial {
             if single {
-                job.start(0, "正在下载文件");
+                job.start(0, tr!("sync.downloading"));
             }
             Some(part.finish(&self.from, &self.source, job)?)
         } else {
@@ -861,7 +850,7 @@ impl Transfer {
         };
         if let Some(old) = &self.old {
             if single && backup.folder.is_some() {
-                job.start_bytes(old.size, "正在备份原文件");
+                job.start_bytes(old.size, tr!("sync.backing_up"));
             }
             backup.preserve(target, dst, old, job)?;
         }
@@ -869,9 +858,9 @@ impl Transfer {
         // 批量同步沿用整批文件的进度，单个文件按各阶段的实际工作量显示。
         if single {
             if ready.is_some() {
-                job.start(0, "正在写入已下载的文件");
+                job.start(0, tr!("sync.writing_downloaded"));
             } else {
-                job.start_bytes(self.source.size, "正在传输文件");
+                job.start_bytes(self.source.size, tr!("sync.transferring"));
             }
         }
         let data = if let Some(data) = ready { data } else { checked_input(&self.from, &self.source, job)? };
@@ -881,16 +870,16 @@ impl Transfer {
         }
         if verify {
             if single {
-                job.start_bytes(self.source.size.saturating_mul(2), "正在核对两侧内容");
+                job.start_bytes(self.source.size.saturating_mul(2), tr!("sync.verifying_sides"));
             }
             let (a, b) = rayon::join(|| hash(source, src, job), || hash(target, dst, job));
-            ensure!(a? == b?, "写入后的内容核对未通过，源文件已保留");
+            ensure!(a? == b?, tr!("sync.verify_failed"));
         }
         Ok(stamp)
     }
 
     pub fn run(&self, settings: &Settings, job: &Job) -> Result<Stamp> {
-        job.start(0, "正在检查来源和目标");
+        job.start(0, tr!("sync.checking_pair"));
         let _reservation = Reservation::take([(&self.to.store, self.to.key.as_str())])?;
         let stamp = self.copy(&Backup::new(settings.backup)?, settings.verify, settings.resume, true, job)?;
         self.to.store.flush();
@@ -962,7 +951,7 @@ impl Review {
         }
     }
     pub fn finish(self) -> Result<Plan> {
-        ensure!(self.any(), "请至少选择一项操作");
+        ensure!(self.any(), tr!("sync.pick_operation"));
         let mut plan = std::sync::Arc::unwrap_or_clone(self.plan);
         let mut index = 0;
         plan.operations.retain(|_| {
@@ -978,7 +967,7 @@ impl BackupRecord {
     pub fn remove(&self) -> Result<()> {
         // 只删除本机备份列表里的副本和说明文件，不使用记录中保存的原文件地址。
         let root = backups_dir()?;
-        let group = self.file.parent().context("备份路径不完整")?;
+        let group = self.file.parent().context(tr!("sync.backup_path_invalid"))?;
         let info = self.file.with_extension("json");
         ensure!(
             group.parent() == Some(root.as_path())
@@ -988,7 +977,7 @@ impl BackupRecord {
                 && is_backup_directory(group)?
                 && fs::symlink_metadata(&self.file)?.is_file()
                 && fs::symlink_metadata(&info)?.is_file(),
-            "备份位置已改变，请刷新后重试"
+            tr!("sync.backup_moved")
         );
         fs::remove_file(&self.file)?;
         fs::remove_file(info)?;
@@ -998,12 +987,12 @@ impl BackupRecord {
     }
 
     fn verified(&self, job: &Job) -> Result<File> {
-        ensure!(fs::symlink_metadata(&self.file)?.is_file(), "备份文件已被替换");
+        ensure!(fs::symlink_metadata(&self.file)?.is_file(), tr!("sync.backup_replaced"));
         let mut file = File::open(&self.file)?;
-        ensure!(file.metadata()?.len() == self.stamp.size, "备份长度发生变化，已取消恢复");
+        ensure!(file.metadata()?.len() == self.stamp.size, tr!("sync.backup_length_changed"));
         let mut hash = blake3::Hasher::new();
         hash.update_reader(&mut Metered::new(&mut file, job))?;
-        ensure!(hash.finalize().to_hex().as_str() == self.checksum, "备份内容已损坏，原文件未被修改");
+        ensure!(hash.finalize().to_hex().as_str() == self.checksum, tr!("sync.backup_corrupt"));
         file.rewind()?;
         Ok(file)
     }
@@ -1015,27 +1004,27 @@ impl BackupRecord {
 
 /// 只在用户指定的新目录中还原整批文件，保留相对层级，不覆盖现有版本。
 pub fn restore_group(records: &[BackupRecord], dest: &std::path::Path, job: &Job) -> Result<PathBuf> {
-    let first = records.first().context("没有选择任何备份")?;
-    ensure!(records.iter().all(|r| first.same_group(r)), "请一次恢复同一批备份");
+    let first = records.first().context(tr!("sync.no_backup_selected"))?;
+    ensure!(records.iter().all(|r| first.same_group(r)), tr!("sync.same_batch"));
     let root = fs::canonicalize(dest)?;
-    ensure!(root.is_dir(), "请先选择恢复文件夹");
+    ensure!(root.is_dir(), tr!("sync.pick_restore_folder"));
     let temporary = tempfile::Builder::new().prefix(".bucolic-restore-").tempdir_in(&root)?;
     let locations: BTreeSet<_> = records.iter().map(|r| &r.location).collect();
-    job.start(records.len(), "正在恢复这批文件");
+    job.start(records.len(), tr!("sync.restoring_batch"));
     for record in records {
         job.check()?;
         crate::model::validate_key(&record.relative)?;
         let mut base = temporary.path().to_owned();
         if locations.len() > 1 {
             let pos = locations.iter().position(|v| **v == record.location).unwrap();
-            base.push(format!("位置 {}", pos + 1));
+            base.push(tr!("sync.position", pos + 1));
         }
         let path = base.join(&record.relative);
         let mut input = record.verified(job).with_context(|| record.original.clone())?;
-        fs::create_dir_all(path.parent().context("备份路径不完整")?)?;
+        fs::create_dir_all(path.parent().context(tr!("sync.backup_path_invalid"))?)?;
         let mut out = File::create_new(&path)?;
         let n = io::copy(&mut Metered::new(&mut input, job), &mut out)?;
-        ensure!(n == record.stamp.size, "备份长度不一致");
+        ensure!(n == record.stamp.size, tr!("sync.backup_length_mismatch"));
         if record.stamp.modified != 0
             && let Some(time) = chrono::DateTime::from_timestamp_millis(record.stamp.modified)
         {
@@ -1045,8 +1034,8 @@ pub fn restore_group(records: &[BackupRecord], dest: &std::path::Path, job: &Job
         job.advance();
     }
     job.check()?;
-    let name = format!(
-        "Bucolic 恢复 {}-{}",
+    let name = tr!(
+        "sync.restore_folder_name",
         chrono::Local::now().format("%Y%m%d-%H%M%S"),
         &uuid::Uuid::new_v4().to_string()[..6]
     );
@@ -1081,17 +1070,17 @@ impl Read for CheckedInput {
         }
         let n = self.reader.read(buf)?;
         if n as u64 > self.left || (n == 0 && self.left != 0) {
-            return Err(io::Error::other("传输中来源长度已变化或读取中断"));
+            return Err(io::Error::other(tr!("sync.source_changed_transfer")));
         }
         self.left -= n as u64;
         if self.left == 0 {
             if n > 0 && self.reader.read(&mut [0])? != 0 {
-                return Err(io::Error::other("传输中来源变长"));
+                return Err(io::Error::other(tr!("sync.source_grew")));
             }
             self.from
                 .store
                 .checked(&self.from.key, Some(&self.expected))
-                .context("传输过程中来源已改变，请重新比较")
+                .context(tr!("sync.source_changed"))
                 .map_err(io::Error::other)?;
             self.finished = true;
         }

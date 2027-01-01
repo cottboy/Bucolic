@@ -18,6 +18,7 @@ mod smb;
 #[cfg(windows)]
 pub use portable::{save_location, shell_location};
 
+use crate::tr;
 use crate::{
     config::{Profile, Protocol, Settings},
     model::{Kind, Stamp, combine, digest, extension, leaf, parent, validate_key, validate_name},
@@ -38,11 +39,11 @@ use std::{
 pub const DEVICE_ROOT: &str = "mtp://";
 
 pub fn device_key(location: &str) -> Result<String> {
-    let raw = location.strip_prefix(DEVICE_ROOT).context("设备地址应以 mtp:// 开头")?.trim_end_matches('/');
+    let raw = location.strip_prefix(DEVICE_ROOT).context(tr!("storage.device_prefix"))?.trim_end_matches('/');
     if raw.is_empty() {
         return Ok(String::new());
     }
-    ensure!(raw.len() <= 3 * 32768 && !raw.contains(['?', '#']), "设备地址不正确，请从系统窗口选择");
+    ensure!(raw.len() <= 3 * 32768 && !raw.contains(['?', '#']), tr!("storage.bad_device_address"));
     let mut parts = Vec::new();
     for segment in raw.split('/') {
         let name = percent_encoding::percent_decode_str(segment).decode_utf8()?;
@@ -66,10 +67,10 @@ pub(crate) fn file_url(input: &str) -> Result<PathBuf> {
     let url = url::Url::parse(input)?;
     ensure!(
         url.scheme() == "file" && url.query().is_none() && url.fragment().is_none(),
-        "文件地址不正确，请从磁盘重新选择"
+        tr!("storage.bad_file_address")
     );
-    let path = url.to_file_path().map_err(|_| anyhow::anyhow!("无法识别磁盘地址"))?;
-    ensure!(path.is_absolute(), "请选择完整的磁盘路径");
+    let path = url.to_file_path().map_err(|_| anyhow::anyhow!(tr!("storage.bad_disk_address")))?;
+    ensure!(path.is_absolute(), tr!("storage.full_disk_path"));
     Ok(path)
 }
 
@@ -78,7 +79,7 @@ pub type Listing = BTreeMap<String, Stamp>;
 
 /// 对无法安全作为路径使用的名称，仅生成一条错误说明，绝不将原名称交给文件操作。
 fn listing_issue(out: &mut Listing, reason: String) {
-    let label = format!("无法读取的项目 [{}]", &digest(&reason)[..12]);
+    let label = tr!("storage.unreadable_item", &digest(&reason)[..12]);
     out.insert(label, Stamp::unavailable(false, reason));
 }
 
@@ -86,7 +87,7 @@ fn listing_issue(out: &mut Listing, reason: String) {
 trait Backend: Send + Sync {
     fn list(&self, key: &str, job: Option<&crate::job::Job>) -> Result<Listing>;
     fn list_tree(&self, _key: &str, _job: &crate::job::Job) -> Result<Listing> {
-        bail!("该服务不能批量列出所有子目录")
+        bail!(tr!("storage.no_bulk_list"))
     }
     fn stat(&self, key: &str) -> Result<Option<Stamp>>;
     fn read(&self, key: &str) -> Result<Reader>;
@@ -94,16 +95,16 @@ trait Backend: Send + Sync {
         Ok((self.read(key)?, 0))
     }
     fn write(&self, _key: &str, _data: Reader, _source: &Stamp, _expected: Option<&Stamp>) -> Result<()> {
-        bail!("此位置只支持读取")
+        bail!(tr!("storage.readonly"))
     }
     fn mkdir(&self, _key: &str) -> Result<()> {
-        bail!("此位置只支持读取")
+        bail!(tr!("storage.readonly"))
     }
     fn delete(&self, _key: &str, _old: &Stamp) -> Result<()> {
-        bail!("此位置只支持读取")
+        bail!(tr!("storage.readonly"))
     }
     fn rename(&self, _key: &str, _dest: &str, _old: &Stamp) -> Result<()> {
-        bail!("此位置不支持重命名")
+        bail!(tr!("storage.no_rename"))
     }
     fn staged(&self) -> Option<Arc<dyn Backend>> {
         None
@@ -131,7 +132,7 @@ pub(crate) fn check_expected(expected: Option<&Stamp>, actual: Option<&Stamp>) -
         (Some(a), Some(b)) => a.matches(b) && b.kind != Kind::Link,
         _ => false,
     };
-    ensure!(unchanged, "文件自比较后已发生变化，请刷新后再操作");
+    ensure!(unchanged, tr!("storage.changed_since_compare"));
     Ok(())
 }
 
@@ -174,14 +175,14 @@ impl Hub {
 
     pub fn folder(&self, location: &str, settings: &Settings) -> Result<Store> {
         let location = location.trim().trim_matches('"');
-        ensure!(!location.is_empty(), "请先选择文件夹");
+        ensure!(!location.is_empty(), tr!("storage.pick_folder_first"));
         if location.starts_with("file://") {
             let path = file_url(location)?;
-            return self.folder(path.to_str().context("磁盘路径无法识别")?, settings);
+            return self.folder(path.to_str().context(tr!("storage.bad_disk_path"))?, settings);
         }
         if location.starts_with(DEVICE_ROOT) {
             let path = device_key(location)?;
-            ensure!(!path.is_empty(), "请选择设备里的目录");
+            ensure!(!path.is_empty(), tr!("storage.pick_device_folder"));
             #[cfg(windows)]
             let (backend, id, prefix) = {
                 let (backend, id) = portable::Portable::new(&path)?;
@@ -208,7 +209,7 @@ impl Hub {
                 .profiles
                 .iter()
                 .find(|p| p.name == name)
-                .with_context(|| format!("找不到连接「{name}」，请先在远端连接中添加"))?;
+                .with_context(|| tr!("storage.connection_missing", name))?;
             return self.connect(profile, prefix.trim_end_matches('/'), settings);
         }
         #[cfg(not(windows))]
@@ -216,15 +217,15 @@ impl Hub {
             return self.folder(&smb::address(location)?, settings);
         }
         if location.contains("://") && !Path::new(location).is_absolute() {
-            let u = url::Url::parse(location).context("请检查远端地址")?;
+            let u = url::Url::parse(location).context(tr!("storage.check_address"))?;
             let protocol = match u.scheme() {
                 "http" | "https" => Protocol::WebDav,
                 "ftps" => Protocol::Ftps,
                 "smb" => Protocol::Smb,
-                _ => bail!("不支持直接打开这种地址，请选择可用的远端连接，使用 @连接名/目录"),
+                _ => bail!(tr!("storage.unsupported_address")),
             };
             let profile = Profile {
-                name: "直接连接".into(),
+                name: tr!("storage.direct").into(),
                 address: location.to_owned(),
                 protocol,
                 ..Default::default()
@@ -238,10 +239,10 @@ impl Hub {
             validate_key(inner)?;
         }
         let mut prefix = inner;
-        let path = fs::canonicalize(root).with_context(|| format!("无法打开 {root}"))?;
+        let path = fs::canonicalize(root).with_context(|| tr!("storage.cannot_open", root))?;
         let remote = local::is_network(&path);
         let (backend, local_root): (Arc<dyn Backend>, _) = if path.is_dir() {
-            ensure!(inner.is_empty(), "普通文件夹不需要使用 !/ 分隔");
+            ensure!(inner.is_empty(), tr!("storage.no_separator"));
             (Arc::new(local::Local::new(&path)?), Some(path.clone()))
         } else {
             match extension(root).as_str() {
@@ -324,7 +325,9 @@ impl Hub {
                 Protocol::WebDav => Arc::new(dav::Dav::new(profile)?),
                 Protocol::Ftps => Arc::new(ftps::Ftps::new(profile)?),
                 #[cfg(windows)]
-                Protocol::Smb => Arc::new(local::Local::new(smb.as_ref().context("共享目录为空")?)?),
+                Protocol::Smb => {
+                    Arc::new(local::Local::new(smb.as_ref().context(tr!("storage.empty_share"))?)?)
+                }
                 #[cfg(not(windows))]
                 Protocol::Smb => Arc::new(smb::Smb::connect(profile)?),
                 Protocol::S3 | Protocol::Sftp => Arc::new(cloud::Cloud::new(profile)?),
@@ -347,10 +350,10 @@ impl Hub {
 
     pub fn file(&self, input: &str, settings: &Settings) -> Result<FileRef> {
         let input = input.trim().trim_matches('"');
-        ensure!(!input.is_empty(), "请先选择文件");
+        ensure!(!input.is_empty(), tr!("files.pick_file_first"));
         if input.starts_with("file://") {
             let path = file_url(input)?;
-            return self.file(path.to_str().context("磁盘路径无法识别")?, settings);
+            return self.file(path.to_str().context(tr!("storage.bad_disk_path"))?, settings);
         }
         #[cfg(not(windows))]
         if input.starts_with(r"\\") {
@@ -358,13 +361,12 @@ impl Hub {
         }
         if input.starts_with(DEVICE_ROOT) {
             let path = device_key(input)?;
-            ensure!(path.contains('/') && !input.ends_with('/'), "请在设备中选择文件");
+            ensure!(path.contains('/') && !input.ends_with('/'), tr!("storage.pick_device_file"));
             let store = self.folder(&device_address(parent(&path)), settings)?;
             return Ok(FileRef { store, key: leaf(&path).to_owned() });
         }
         let (dir, name) = if input.starts_with('@') || input.contains("://") || input.contains("!/") {
-            let (dir, name) =
-                input.rsplit_once('/').context("请在连接名后填写文件名，例如 @网盘/文件.txt")?;
+            let (dir, name) = input.rsplit_once('/').context(tr!("storage.need_file_name"))?;
             let dir = if !input.starts_with('@') && !input.contains("://") {
                 dir.strip_suffix('!').unwrap_or(dir)
             } else {
@@ -372,10 +374,7 @@ impl Hub {
             };
             let name = if input.contains("://") {
                 let u = url::Url::parse(input)?;
-                ensure!(
-                    u.query().is_none() && u.fragment().is_none(),
-                    "远端文件名中有 ? 或 #，请用远端浏览器选择文件"
-                );
+                ensure!(u.query().is_none() && u.fragment().is_none(), tr!("storage.special_chars"));
                 percent_encoding::percent_decode_str(name).decode_utf8()?.into_owned()
             } else {
                 name.to_owned()
@@ -386,7 +385,7 @@ impl Hub {
             let dir = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             (
                 dir.to_string_lossy().into_owned(),
-                p.file_name().and_then(|n| n.to_str()).context("无效的文件名")?.to_owned(),
+                p.file_name().and_then(|n| n.to_str()).context(tr!("storage.invalid_name"))?.to_owned(),
             )
         };
         validate_name(&name)?;
@@ -543,8 +542,7 @@ impl Store {
         self.read(key)?.take(limit + 1).read_to_end(&mut result)?;
         ensure!(
             result.len() as u64 <= limit,
-            "文件超过当前查看器的 {} 限制，请改用文件夹逐字节核对",
-            crate::model::format_size(limit)
+            tr!("storage.too_large_for_viewer", crate::model::format_size(limit))
         );
         Ok(result)
     }
@@ -576,11 +574,11 @@ impl Store {
         source: &Stamp,
         expected: Option<&Stamp>,
     ) -> Result<Stamp> {
-        ensure!(source.file() && expected.is_none_or(Stamp::file), "不能用文件覆盖目录或链接");
+        ensure!(source.file() && expected.is_none_or(Stamp::file), tr!("storage.cannot_overwrite"));
         let full = self.key(key)?;
         let result = self.backend.write(&full, data, source, expected).and_then(|_| {
-            let fresh = self.backend.stat(&full)?.context("写入后未找到文件")?;
-            ensure!(fresh.file() && source.size == fresh.size, "写入后文件大小不符，请重新核对");
+            let fresh = self.backend.stat(&full)?.context(tr!("storage.missing_after_write"))?;
+            ensure!(fresh.file() && source.size == fresh.size, tr!("storage.size_after_write"));
             Ok(fresh)
         });
         match result {
@@ -596,8 +594,8 @@ impl Store {
     }
 
     pub fn create_directory(&self, key: &str) -> Result<()> {
-        ensure!(self.writable(), "此位置只支持读取");
-        ensure!(!self.virtual_dirs(), "这个存储在写入文件后才会显示文件夹");
+        ensure!(self.writable(), tr!("storage.readonly"));
+        ensure!(!self.virtual_dirs(), tr!("storage.virtual_dirs"));
         let _reservation = Reservation::take([(self, key)])?;
         self.checked(key, None)?;
         self.mkdir(key)
@@ -611,7 +609,7 @@ impl Store {
     }
 
     pub(crate) fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
-        ensure!(old.kind != Kind::Link, "不会删除链接");
+        ensure!(old.kind != Kind::Link, tr!("storage.keep_links"));
         let full = self.key(key)?;
         self.backend.delete(&full, old)?;
         self.changed(&full, None);
@@ -670,13 +668,9 @@ impl FileRef {
         self.store.path(&self.key)
     }
     pub fn read(&self, limit: u64) -> Result<Vec<u8>> {
-        let stamp = self.stat()?.context("文件不存在")?;
-        ensure!(stamp.file(), "请选择普通文件");
-        ensure!(
-            stamp.size <= limit,
-            "此文件超过 {}，可以在文件夹比较中逐字节核对",
-            crate::model::format_size(limit)
-        );
+        let stamp = self.stat()?.context(tr!("archive.file_not_exist"))?;
+        ensure!(stamp.file(), tr!("files.pick_regular"));
+        ensure!(stamp.size <= limit, tr!("storage.too_large_hint", crate::model::format_size(limit)));
         self.store.read_bytes(&self.key, limit)
     }
 

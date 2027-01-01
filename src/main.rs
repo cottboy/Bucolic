@@ -2,16 +2,19 @@
 extern crate gpui_kit as gpui;
 mod ui;
 
-use bucolic::{config::Settings, launcher::startup};
+use bucolic::{config::Settings, i18n, launcher::startup, tr};
 use gpui::{prelude::*, *};
 
 fn main() {
     bucolic::files::run_code_reader();
     let args: Vec<_> = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect();
-    let (settings, mut error) = match Settings::load() {
+    let (settings, load_error) = match Settings::load() {
         Ok(cfg) => (cfg, None),
-        Err(e) => (Settings::default(), Some(format!("设置未能载入，{e:#}"))),
+        Err(e) => (Settings::default(), Some(e)),
     };
+    // 读取设置之后，所有提示都按设置里的语言显示。
+    i18n::set_language(settings.language.resolve());
+    let mut error = load_error.map(|e| tr!("main.settings_load_failed", e));
     // 右键标记左侧无需窗口。其他位置等窗口打开后再查询，避免启动时等待设备。
     let start = if args.first().is_some_and(|s| s == "--mark-left") {
         match startup(args) {
@@ -25,7 +28,7 @@ fn main() {
 
     gpui::application().with_assets(gpui::assets::AllAssets).run(move |cx| {
         gpui::init(cx);
-        gpui::component::set_locale("zh-CN");
+        gpui::component::set_locale(settings.language.resolve().code());
         ui::style::set_theme(&settings, cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

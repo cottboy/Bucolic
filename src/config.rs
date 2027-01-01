@@ -1,4 +1,8 @@
-use crate::model::{Mode, digest, validate_key, validate_name};
+use crate::tr;
+use crate::{
+    i18n::Language,
+    model::{Mode, digest, validate_key, validate_name},
+};
 use anyhow::{Context, Result, bail, ensure};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -36,10 +40,10 @@ impl Protocol {
     pub fn example(self) -> &'static str {
         match self {
             Self::WebDav => "https://cloud.example.com/dav/",
-            Self::Ftps => "ftps://files.example.com:21/目录",
-            Self::Sftp => "sftp://files.example.com:22/目录",
+            Self::Ftps => tr!("config.example_ftps"),
+            Self::Sftp => tr!("config.example_sftp"),
             Self::S3 => "https://s3.us-east-1.amazonaws.com",
-            Self::Smb => r"\\服务器\共享名\目录",
+            Self::Smb => tr!("config.example_smb"),
         }
     }
 }
@@ -65,12 +69,12 @@ pub struct Profile {
 impl Profile {
     pub fn check(&self) -> Result<()> {
         validate_name(&self.name)?;
-        ensure!(!self.name.starts_with('@') && self.name.len() <= 120, "请填写简短的连接名称，不要以 @ 开头");
-        ensure!(!self.address.is_empty(), "请填写服务器地址");
+        ensure!(!self.name.starts_with('@') && self.name.len() <= 120, tr!("config.name_rule"));
+        ensure!(!self.address.is_empty(), tr!("config.address_required"));
         for field in
             [&self.address, &self.user, &self.bucket, &self.region, &self.private_key, self.password()]
         {
-            ensure!(!field.chars().any(char::is_control), "连接信息中不能含有换行或控制字符");
+            ensure!(!field.chars().any(char::is_control), tr!("config.no_control_chars"));
         }
         if self.protocol == Protocol::Smb {
             if self.address.starts_with("smb://") {
@@ -82,44 +86,43 @@ impl Profile {
                         && u.port().is_none()
                         && u.query().is_none()
                         && u.fragment().is_none(),
-                    "SMB 地址只填写主机和共享路径，账号密码请分开填写"
+                    tr!("config.smb_host_only")
                 );
                 validate_key(
                     percent_encoding::percent_decode_str(u.path()).decode_utf8()?.trim_matches('/'),
                 )?;
             } else {
                 let path = self.address.replace('\\', "/");
-                let raw =
-                    path.strip_prefix("//").context(r"网络共享请填写 \\主机\共享名")?.trim_end_matches('/');
-                ensure!(raw.contains('/'), "请填写共享名");
+                let raw = path.strip_prefix("//").context(tr!("config.smb_format"))?.trim_end_matches('/');
+                ensure!(raw.contains('/'), tr!("config.share_required"));
                 validate_key(raw)?;
             }
         } else {
-            let url = url::Url::parse(&self.address).context("地址格式不正确，请填写完整地址")?;
+            let url = url::Url::parse(&self.address).context(tr!("config.bad_address"))?;
             ensure!(
                 url.has_host()
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.query().is_none()
                     && url.fragment().is_none(),
-                "地址中不能带账号、密码或查询参数，请分开填写"
+                tr!("config.address_credentials")
             );
             let valid = match self.protocol {
                 Protocol::Sftp => url.scheme() == "sftp",
                 Protocol::Ftps => url.scheme() == "ftps",
                 _ => matches!(url.scheme(), "https" | "http"),
             };
-            ensure!(valid, "请按示例填写地址，例如 {}", self.protocol.example());
+            ensure!(valid, tr!("config.address_example", self.protocol.example()));
         }
         if self.protocol == Protocol::S3 {
-            ensure!(!self.bucket.is_empty() && !self.bucket.contains(['/', '\\']), "请填写存储桶名");
+            ensure!(
+                !self.bucket.is_empty() && !self.bucket.contains(['/', '\\']),
+                tr!("config.bucket_required")
+            );
         }
         if self.protocol == Protocol::Sftp {
-            ensure!(!self.user.is_empty(), "请填写 SFTP 用户名");
-            ensure!(
-                self.private_key.is_empty() || self.password().is_empty(),
-                "密码和密钥文件请选择其中一种"
-            );
+            ensure!(!self.user.is_empty(), tr!("config.sftp_user_required"));
+            ensure!(self.private_key.is_empty() || self.password().is_empty(), tr!("config.one_auth_method"));
         }
         Ok(())
     }
@@ -160,11 +163,11 @@ pub enum CompareBy {
 impl CompareBy {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Smart => "智能比较",
-            Self::Quick => "大小和时间",
-            Self::Size => "仅大小",
-            Self::Content => "逐字节核对",
-            Self::Text => "文本规则",
+            Self::Smart => tr!("compare_by.smart"),
+            Self::Quick => tr!("compare_by.quick"),
+            Self::Size => tr!("compare_by.size"),
+            Self::Content => tr!("compare_by.content"),
+            Self::Text => tr!("compare_by.text"),
         }
     }
 }
@@ -291,6 +294,7 @@ pub struct Settings {
     pub resume: bool,
     pub verify: bool,
     pub disk_cache: bool,
+    pub language: Language,
     pub default_options: Options,
 }
 
@@ -310,19 +314,23 @@ impl Default for Settings {
             resume: true,
             verify: false,
             disk_cache: true,
+            language: Language::System,
             default_options: Options::default(),
         }
     }
 }
 
 pub fn app_dir() -> Result<PathBuf> {
-    let path = ProjectDirs::from("", "", "Bucolic").context("找不到用户文件夹")?.data_local_dir().to_owned();
+    let path = ProjectDirs::from("", "", "Bucolic")
+        .context(tr!("config.user_dir_missing"))?
+        .data_local_dir()
+        .to_owned();
     fs::create_dir_all(&path)?;
     Ok(path)
 }
 
 pub fn atomic_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("文件路径不完整")?;
+    let dir = path.parent().context(tr!("config.incomplete_path"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -336,10 +344,10 @@ impl Settings {
     const LIMIT: u64 = 8 * 1024 * 1024;
 
     fn read_file(path: &Path) -> Result<Vec<u8>> {
-        ensure!(fs::symlink_metadata(path)?.is_file(), "设置文件位置不能是链接或文件夹");
+        ensure!(fs::symlink_metadata(path)?.is_file(), tr!("config.not_plain_file"));
         let mut data = vec![];
         fs::File::open(path)?.take(Self::LIMIT + 1).read_to_end(&mut data)?;
-        ensure!(data.len() as u64 <= Self::LIMIT, "设置文件超过 8 MB，原文件已保留");
+        ensure!(data.len() as u64 <= Self::LIMIT, tr!("config.file_too_large"));
         Ok(data)
     }
 
@@ -349,7 +357,7 @@ impl Settings {
             return Ok(Self::default());
         }
         let data = Self::read_file(&path)?;
-        let mut settings: Self = serde_json::from_slice(&data).context("设置文件读取失败")?;
+        let mut settings: Self = serde_json::from_slice(&data).context(tr!("config.read_failed"))?;
         settings.workers = settings.workers.clamp(1, 32);
         settings.cache_seconds = settings.cache_seconds.min(86400);
         settings.font_size = settings.font_size.clamp(*Self::FONT_RANGE.start(), *Self::FONT_RANGE.end());
@@ -378,14 +386,14 @@ impl Settings {
 
     fn write_settings(&self) -> Result<()> {
         if self.favorites.iter().chain(&self.recent).chain(&self.workspace).any(|v| !v.safe_to_save()) {
-            bail!("不能保存带有密码或查询参数的地址");
+            bail!(tr!("config.unsafe_address"));
         }
         for p in &self.profiles {
             p.check()?;
         }
         let path = app_dir()?.join("settings.json");
         let encoded = serde_json::to_vec_pretty(self)?;
-        ensure!(encoded.len() as u64 <= Self::LIMIT, "设置内容超过 8 MB，请减少收藏或清理历史记录");
+        ensure!(encoded.len() as u64 <= Self::LIMIT, tr!("config.too_large"));
         if path.try_exists()? {
             let old = Self::read_file(&path)?;
             if old == encoded {

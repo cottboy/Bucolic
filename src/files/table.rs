@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::{
     model::{Side, extension},
     text::{Codec, decode},
@@ -53,19 +54,19 @@ impl Book {
                 super::check_archive(bytes)?;
             }
             let mut reader =
-                open_workbook_auto_from_rs(Cursor::new(bytes)).context("无法读取表格，请先取消文档密码")?;
+                open_workbook_auto_from_rs(Cursor::new(bytes)).context(tr!("table.cannot_read"))?;
             let mut sheets = vec![];
             let mut cells = 0usize;
             for name in reader.sheet_names() {
                 let range = reader.worksheet_range(&name)?;
                 cells = cells.saturating_add(range.height().saturating_mul(range.width()));
-                ensure!(cells <= 5_000_000, "工作簿超过五百万个单元格，请分表比较");
+                ensure!(cells <= 5_000_000, tr!("table.too_many_cells"));
                 sheets.push(Sheet {
                     name,
                     rows: range.rows().map(|r| r.iter().map(excel_value).collect()).collect(),
                 });
             }
-            ensure!(!sheets.is_empty(), "没有可读取的工作表");
+            ensure!(!sheets.is_empty(), tr!("table.no_sheets"));
             return Ok(Self { sheets, delimiter: b',', ..Default::default() });
         }
         let (text, codec) = decode(bytes)?;
@@ -80,11 +81,11 @@ impl Book {
         for record in csv.records() {
             let row = record?;
             cells += row.len();
-            ensure!(cells <= 5_000_000, "表格过大，请拆分后比较");
+            ensure!(cells <= 5_000_000, tr!("table.too_large"));
             rows.push(row.iter().map(String::from).collect());
         }
         Ok(Self {
-            sheets: vec![Sheet { name: "数据".into(), rows }],
+            sheets: vec![Sheet { name: tr!("table.data").into(), rows }],
             delimiter: delim,
             codec,
             crlf: text.contains("\r\n"),
@@ -181,11 +182,11 @@ impl Grid {
     }
 
     pub fn rebuild(&mut self) -> Result<()> {
-        ensure!(self.opts.tolerance.is_finite() && self.opts.tolerance >= 0., "误差必须为非负数字");
+        ensure!(self.opts.tolerance.is_finite() && self.opts.tolerance >= 0., tr!("table.bad_tolerance"));
         let [a, b] = Side::BOTH.map(|s| &self.sheet(s).rows);
         let widths = [a, b].map(|rows| rows.iter().map(|r| r.len()).max().unwrap_or(0));
         let width = widths[0].max(widths[1]);
-        ensure!(width <= 16384, "列数超过限制");
+        ensure!(width <= 16384, tr!("table.too_many_columns"));
         let columns = if self.opts.headers {
             let headers = |rows: &Vec<Vec<String>>, len: usize| {
                 let mut occurrences = HashMap::new();
@@ -213,8 +214,8 @@ impl Grid {
         };
         let mut order = vec![];
         if let Some(key) = self.opts.key {
-            let [Some(ka), Some(kb)] = *columns.get(key).context("关键列不存在")? else {
-                anyhow::bail!("两侧都需要有关键列");
+            let [Some(ka), Some(kb)] = *columns.get(key).context(tr!("table.key_column_missing"))? else {
+                anyhow::bail!(tr!("table.key_column_both"));
             };
             let first = usize::from(self.opts.headers);
             if first == 1 {
@@ -253,10 +254,7 @@ impl Grid {
                 (0..a.len().max(b.len())).map(|i| [(i < a.len()).then_some(i), (i < b.len()).then_some(i)]),
             );
         }
-        ensure!(
-            order.len().saturating_mul(columns.len()) <= 20_000_000,
-            "表格存在过多空白列，请先缩小比较范围"
-        );
+        ensure!(order.len().saturating_mul(columns.len()) <= 20_000_000, tr!("table.too_many_blank"));
         let mut rows = Vec::with_capacity(order.len());
         for indices in order {
             let mut changed = vec![];
@@ -284,7 +282,7 @@ impl Grid {
 
     fn replace_row(&mut self, side: Side, row: usize, line: Vec<String>) -> Result<()> {
         let s = side.index();
-        let raw = self.rows.get(row).context("未选择数据行")?.indices[s];
+        let raw = self.rows.get(row).context(tr!("table.no_row"))?.indices[s];
         let sheet = &self.sheet(side).rows;
         let at = raw.unwrap_or_else(|| row.min(sheet.len()));
         let before = raw.map(|i| sheet[i].clone());
@@ -324,7 +322,7 @@ impl Grid {
 
     pub fn history(&mut self, redo: bool) -> Result<Side> {
         let stack = if redo { &mut self.redo } else { &mut self.undo };
-        let change = stack.pop().context("没有可恢复的修改")?;
+        let change = stack.pop().context(tr!("common.nothing_to_restore"))?;
         let side = change.side;
         let result = self.apply(&change, redo);
         if redo == result.is_ok() {
@@ -338,7 +336,7 @@ impl Grid {
 
     pub fn change_sheet(&mut self, side: Side, index: usize) -> Result<()> {
         let s = side.index();
-        ensure!(index < self.books[s].sheets.len(), "工作表不存在");
+        ensure!(index < self.books[s].sheets.len(), tr!("table.sheet_missing"));
         let previous = self.sheets[s];
         let ignored = std::mem::take(&mut self.ignored);
         let key = self.opts.key.take();
@@ -354,8 +352,8 @@ impl Grid {
 
     pub fn set_cell(&mut self, side: Side, row: usize, col: usize, new: String) -> Result<()> {
         let s = side.index();
-        let column = self.columns.get(col).and_then(|v| v[s]).context("这一侧没有对应列")?;
-        let raw = self.rows.get(row).context("未选择数据行")?.indices[s];
+        let column = self.columns.get(col).and_then(|v| v[s]).context(tr!("table.no_column"))?;
+        let raw = self.rows.get(row).context(tr!("table.no_row"))?.indices[s];
         let mut line = raw.map(|i| self.sheet(side).rows[i].clone()).unwrap_or_default();
         if raw.is_none()
             && let Some(key) = self.opts.key
@@ -374,8 +372,8 @@ impl Grid {
 
     pub fn copy_row(&mut self, from: Side, row: usize) -> Result<()> {
         let dest = from.other().index();
-        let indices = self.rows.get(row).context("请先选择一行")?.indices;
-        ensure!(indices[from.index()].is_some(), "这一侧没有数据");
+        let indices = self.rows.get(row).context(tr!("table.pick_row"))?.indices;
+        ensure!(indices[from.index()].is_some(), tr!("table.no_data"));
         let mut line = indices[dest].map(|i| self.sheet(from.other()).rows[i].clone()).unwrap_or_default();
         if self.sheet(from.other()).rows.is_empty() {
             line = self.sheet(from).rows[indices[from.index()].unwrap()].clone();
@@ -398,7 +396,7 @@ impl Grid {
 
 impl Book {
     pub fn export(&self, sheet: usize, delimiter: u8) -> Result<Vec<u8>> {
-        let rows = &self.sheets.get(sheet).context("工作表不存在")?.rows;
+        let rows = &self.sheets.get(sheet).context(tr!("table.sheet_missing"))?.rows;
         let mut csv = csv::WriterBuilder::new()
             .delimiter(delimiter)
             .flexible(true)
@@ -432,7 +430,7 @@ impl Book {
     /// 解析静态网页表格，只读取源文件，不执行脚本，也不联网加载资源。
     fn from_html(bytes: &[u8]) -> Result<Self> {
         use scraper::{ElementRef, Html, Selector};
-        ensure!(bytes.len() <= 32 * 1024 * 1024, "网页文件超过 32 MB，请先缩小表格范围");
+        ensure!(bytes.len() <= 32 * 1024 * 1024, tr!("table.html_too_large"));
         let (text, _) = decode(bytes)?;
         let html = Html::parse_document(&text);
         let tables = Selector::parse("table").unwrap();
@@ -458,7 +456,7 @@ impl Book {
                     };
                     let cols = span("colspan");
                     let height = span("rowspan");
-                    ensure!(cols <= 16_384 - line.len() && height <= 1_048_576, "网页表格中的合并单元格过大");
+                    ensure!(cols <= 16_384 - line.len() && height <= 1_048_576, tr!("table.cell_too_large"));
                     let end = line.len() + cols;
                     if spans.len() < end {
                         spans.resize(end, 0);
@@ -475,16 +473,16 @@ impl Book {
                     *n = n.saturating_sub(1);
                 }
                 cells = cells.saturating_add(line.len());
-                ensure!(cells <= 5_000_000, "网页表格超过五百万个单元格");
+                ensure!(cells <= 5_000_000, tr!("table.html_too_many_cells"));
                 if !line.is_empty() {
                     data.push(line);
                 }
             }
             if !data.is_empty() {
-                sheets.push(Sheet { name: format!("表格 {}", sheets.len() + 1), rows: data });
+                sheets.push(Sheet { name: tr!("table.sheet_name", sheets.len() + 1), rows: data });
             }
         }
-        ensure!(!sheets.is_empty(), "网页中未找到表格");
+        ensure!(!sheets.is_empty(), tr!("table.html_no_table"));
         Ok(Self { sheets, delimiter: b',', ..Default::default() })
     }
 
@@ -494,9 +492,9 @@ impl Book {
         for tab in &self.sheets {
             let sheet = book.add_worksheet();
             sheet.set_name(&tab.name)?;
-            ensure!(tab.rows.len() <= 1_048_576, "单个工作表最多 1048576 行");
+            ensure!(tab.rows.len() <= 1_048_576, tr!("table.too_many_rows"));
             for (r, line) in tab.rows.iter().enumerate() {
-                ensure!(line.len() <= 16_384, "工作表超过 16384 列");
+                ensure!(line.len() <= 16_384, tr!("table.sheet_too_wide"));
                 for (c, cell) in line.iter().enumerate() {
                     if !cell.is_empty() {
                         sheet.write_string(r as u32, c as u16, cell.as_str())?;

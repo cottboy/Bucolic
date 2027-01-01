@@ -1,4 +1,5 @@
 use super::{Backend, Listing, Reader, Store, check_expected};
+use crate::tr;
 use crate::{
     config::atomic_file,
     model::{Kind, OTHER_ARCHIVES, Stamp, ZIP_PACKAGES, extension, leaf, parent, validate_key},
@@ -25,8 +26,9 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn open(path: &Path) -> Result<Self> {
         let f = File::open(path)?;
-        ensure!(f.metadata()?.len() <= 256 * 1024 * 1024, "快照过大");
-        let snapshot: Self = serde_json::from_reader(BufReader::new(f)).context("快照读取失败")?;
+        ensure!(f.metadata()?.len() <= 256 * 1024 * 1024, tr!("archive.snapshot_too_large"));
+        let snapshot: Self =
+            serde_json::from_reader(BufReader::new(f)).context(tr!("archive.snapshot_read_failed"))?;
         for key in snapshot.files.keys() {
             validate_key(key)?;
         }
@@ -47,7 +49,7 @@ impl Snapshot {
             }
             if let Some((dir, _)) = relative.split_once('/') {
                 let entry = list.entry(dir.to_string()).or_insert_with(Stamp::dir);
-                ensure!(entry.is_dir(), "文件和文件夹重名，无法展开 {dir}");
+                ensure!(entry.is_dir(), tr!("archive.name_clash", dir));
             } else {
                 list.insert(leaf(name).to_owned(), s.clone());
             }
@@ -64,7 +66,7 @@ impl Backend for Snapshot {
         Ok(self.files.get(key).cloned())
     }
     fn read(&self, _: &str) -> Result<Reader> {
-        bail!("快照仅保存文件名、大小和时间，不含文件内容")
+        bail!(tr!("archive.snapshot_content"))
     }
     fn readable(&self) -> bool {
         false
@@ -78,7 +80,7 @@ type Sig = (u64, SystemTime);
 
 fn signature(path: &Path) -> Result<Sig> {
     let meta = fs::symlink_metadata(path)?;
-    ensure!(meta.is_file(), "压缩包位置已被替换");
+    ensure!(meta.is_file(), tr!("archive.replaced"));
     Ok((meta.len(), meta.modified()?))
 }
 
@@ -115,7 +117,7 @@ impl ArchiveState {
 
     fn parse(file: impl Read + Seek, signature: Sig) -> Result<Self> {
         let reader = ZipArchive::new(file)?;
-        ensure!(reader.len() <= 1_000_000, "压缩包条目过多");
+        ensure!(reader.len() <= 1_000_000, tr!("archive.too_many_entries"));
         let mut files = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let mut safe_to_edit = reader.offset() == 0;
@@ -124,7 +126,7 @@ impl ArchiveState {
             let raw = entry.name()?;
             let name = raw.trim_end_matches('/');
             validate_key(name)?;
-            ensure!(entry.enclosed_name().is_some(), "压缩包内有越界路径");
+            ensure!(entry.enclosed_name().is_some(), tr!("archive.escaping_path"));
             let kind = if entry.is_symlink() {
                 Kind::Link
             } else if entry.is_dir() {
@@ -154,7 +156,7 @@ impl ArchiveState {
             let mut info = Stamp::new(kind, entry.size(), modified);
             info.tag = format!("zip-{:08x}", entry.crc32());
             positions.insert(name.to_owned(), i);
-            ensure!(files.insert(name.to_owned(), info).is_none(), "压缩包中有重名文件 {name}");
+            ensure!(files.insert(name.to_owned(), info).is_none(), tr!("archive.duplicate_file", name));
         }
         Ok(Self {
             metadata: reader.metadata(),
@@ -209,7 +211,7 @@ pub(super) fn open(path: &Path, ext: &str, inner: &mut &str) -> Result<Arc<dyn B
             8 * 1024 * 1024 * 1024,
         )?
     } else {
-        bail!("请选择文件夹、压缩包、程序包或 Bucolic 快照");
+        bail!(tr!("archive.pick_source"));
     };
     // 只在用户打开内层包时读取它，包内名称绝不作为磁盘路径使用。
     let mut remaining = 128 * 1024 * 1024;
@@ -221,19 +223,19 @@ pub(super) fn open(path: &Path, ext: &str, inner: &mut &str) -> Result<Arc<dyn B
             break;
         }
         validate_key(name)?;
-        let info = store.stat(name)?.context("找不到内层程序包")?;
+        let info = store.stat(name)?.context(tr!("archive.inner_missing"))?;
         if info.is_dir() {
             break;
         }
-        ensure!(info.file(), "无法打开链接或特殊文件");
+        ensure!(info.file(), tr!("archive.not_regular"));
         depth += 1;
-        ensure!(depth <= 4, "最多打开四层内嵌程序包");
-        ensure!(info.size <= remaining, "内嵌程序包累计超过 128 MiB");
+        ensure!(depth <= 4, tr!("archive.too_many_layers"));
+        ensure!(info.size <= remaining, tr!("archive.nested_too_large"));
         remaining -= info.size;
         let mut bytes = Vec::with_capacity(info.size as usize);
         store.read(name)?.take(info.size + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 == info.size, "内层程序包不完整");
-        let problem = || format!("无法打开内层程序包 {name}");
+        ensure!(bytes.len() as u64 == info.size, tr!("archive.inner_incomplete"));
+        let problem = || tr!("archive.cannot_open_inner", name);
         store = if ZIP_PACKAGES.contains(&ext.as_str()) {
             let state = ArchiveState::parse(Cursor::new(&bytes), original).with_context(problem)?;
             Arc::new(ZipStore::new(path, state, Some(bytes)))
@@ -260,12 +262,12 @@ impl ZipStore {
     }
 
     fn check(&self, state: &ArchiveState) -> Result<()> {
-        ensure!(signature(&self.path)? == state.signature, "压缩包已被其他程序更改，请刷新");
+        ensure!(signature(&self.path)? == state.signature, tr!("archive.changed_externally"));
         Ok(())
     }
 
     fn modify(&self, key: &str, change: Change) -> Result<()> {
-        ensure!(self.editable, "这个压缩包只能读取，请将结果保存为独立 ZIP");
+        ensure!(self.editable, tr!("archive.readonly_edit"));
         if let Some(edits) = &self.changes {
             edits.lock().unwrap().insert(key.into(), change);
             Ok(())
@@ -282,11 +284,12 @@ impl ZipStore {
         let mut state = self.state.lock().unwrap();
         self.check(&state)?;
         if self.changes.is_some() {
-            ensure!(state.signature == self.original, "压缩包已经更新，请刷新");
+            ensure!(state.signature == self.original, tr!("archive.updated"));
         }
         let old_meta = fs::metadata(&self.path)?;
-        ensure!(!old_meta.permissions().readonly(), "压缩包为只读");
-        let mut file = tempfile::NamedTempFile::new_in(self.path.parent().context("找不到压缩包所在目录")?)?;
+        ensure!(!old_meta.permissions().readonly(), tr!("archive.is_readonly"));
+        let mut file =
+            tempfile::NamedTempFile::new_in(self.path.parent().context(tr!("archive.folder_missing"))?)?;
         let mut writer = ZipWriter::new(&mut file);
         let mut archive = ZipArchive::new(BufReader::new(File::open(&self.path)?))?;
         writer.set_raw_comment(archive.comment().to_vec().into_boxed_slice())?;
@@ -315,7 +318,7 @@ impl ZipStore {
                 Change::Put(info, data) => {
                     writer.start_file(key, options(info))?;
                     let n = io::copy(&mut File::open(data)?, &mut writer)?;
-                    ensure!(n == info.size, "写入的文件长度不符");
+                    ensure!(n == info.size, tr!("archive.length_mismatch"));
                 }
                 Change::Folder => writer.add_directory(format!("{key}/"), SimpleFileOptions::default())?,
                 _ => {}
@@ -330,15 +333,20 @@ impl ZipStore {
             match op {
                 Change::Put(info, _) => ensure!(
                     checked.current(key).is_some_and(|v| v.file() && v.size == info.size),
-                    "未能核实新文件 {key}"
+                    tr!("archive.file_unverified", key)
                 ),
                 Change::Folder => {
-                    ensure!(checked.current(key).is_some_and(|v| v.is_dir()), "未能核实新目录 {key}")
+                    ensure!(
+                        checked.current(key).is_some_and(|v| v.is_dir()),
+                        tr!("archive.dir_unverified", key)
+                    )
                 }
                 Change::Remove => {
-                    ensure!(checked.current(key).is_none(), "目录仍有未删除的内容，原压缩包未更改")
+                    ensure!(checked.current(key).is_none(), tr!("archive.dir_not_empty"))
                 }
-                Change::Rename(dest) => ensure!(checked.current(dest).is_some(), "未能核实改名结果"),
+                Change::Rename(dest) => {
+                    ensure!(checked.current(dest).is_some(), tr!("archive.rename_unverified"))
+                }
             }
         }
         self.check(&state)?;
@@ -420,7 +428,7 @@ impl Backend for ZipStore {
         let (meta, index) = {
             let state = self.state.lock().unwrap();
             self.check(&state)?;
-            (state.metadata.clone(), *state.positions.get(key).context("压缩包内文件不存在")?)
+            (state.metadata.clone(), *state.positions.get(key).context(tr!("archive.entry_missing"))?)
         };
         fn extract(
             meta: &zip::read::ZipArchiveMetadata,
@@ -429,21 +437,21 @@ impl Backend for ZipStore {
         ) -> Result<Reader> {
             let mut entry = meta.entry(index)?.with_reader(&mut file, Default::default())?;
             let size = entry.size();
-            ensure!(entry.is_file() && !entry.is_symlink(), "无法读取目录或链接");
+            ensure!(entry.is_file() && !entry.is_symlink(), tr!("archive.cannot_read_entry"));
             ensure!(
                 size <= 8 * 1024 * 1024 * 1024
                     && (size < 64 * 1024 * 1024 || size / entry.compressed_size().max(1) < 500),
-                "压缩文件展开后过大，请单独解压后处理"
+                tr!("archive.too_large_expanded")
             );
             if size <= 16 * 1024 * 1024 {
                 let mut data = Vec::with_capacity(size as usize);
                 entry.by_ref().take(size + 1).read_to_end(&mut data)?;
-                ensure!(data.len() as u64 == size, "压缩文件损坏");
+                ensure!(data.len() as u64 == size, tr!("archive.corrupt"));
                 Ok(Box::new(Cursor::new(data)))
             } else {
                 let mut file = tempfile::tempfile()?;
                 let count = io::copy(&mut entry.take(size + 1), &mut file)?;
-                ensure!(count == size, "压缩文件长度不符");
+                ensure!(count == size, tr!("archive.compressed_length"));
                 file.rewind()?;
                 Ok(Box::new(file))
             }
@@ -455,7 +463,7 @@ impl Backend for ZipStore {
     }
     fn write(&self, key: &str, mut data: Reader, source: &Stamp, expected: Option<&Stamp>) -> Result<()> {
         let mut temporary = tempfile::NamedTempFile::new()?;
-        ensure!(io::copy(&mut data, &mut temporary)? == source.size, "源文件长度发生变化");
+        ensure!(io::copy(&mut data, &mut temporary)? == source.size, tr!("archive.source_changed"));
         check_expected(expected, self.stat(key)?.as_ref())?;
         let mut info = source.clone();
         if info.modified == 0 {
@@ -465,7 +473,7 @@ impl Backend for ZipStore {
     }
     fn mkdir(&self, key: &str) -> Result<()> {
         if let Some(existing) = self.stat(key)? {
-            ensure!(existing.is_dir(), "文件已占用这个名称");
+            ensure!(existing.is_dir(), tr!("archive.name_taken"));
             return Ok(());
         }
         self.modify(key, Change::Folder)
@@ -473,7 +481,7 @@ impl Backend for ZipStore {
     fn delete(&self, key: &str, old: &Stamp) -> Result<()> {
         check_expected(Some(old), self.stat(key)?.as_ref())?;
         if old.is_dir() {
-            ensure!(self.list(key, None)?.is_empty(), "不能删除非空目录");
+            ensure!(self.list(key, None)?.is_empty(), tr!("archive.not_empty"));
         }
         self.modify(key, Change::Remove)
     }
@@ -491,7 +499,7 @@ pub fn pack_zip(path: &Path, store: &Store, contents: &BTreeMap<String, Stamp>) 
     let mut zip = ZipWriter::new(&mut tmp);
     for (key, stamp) in contents {
         validate_key(key)?;
-        ensure!(stamp.issue.is_none(), "无法完整打包「{key}」，请先确认访问权限");
+        ensure!(stamp.issue.is_none(), tr!("archive.cannot_pack", key));
         if stamp.kind == Kind::Link {
             continue;
         }
@@ -515,7 +523,7 @@ pub fn pack_zip(path: &Path, store: &Store, contents: &BTreeMap<String, Stamp>) 
         store.checked(key, Some(stamp))?;
         zip.start_file(key, options)?;
         let copied = io::copy(&mut store.read(key)?, &mut zip)?;
-        ensure!(copied == stamp.size, "{key} 在打包时发生变化");
+        ensure!(copied == stamp.size, tr!("archive.changed_packing", key));
     }
     zip.finish()?;
     tmp.as_file().sync_all()?;
@@ -545,12 +553,12 @@ impl Spool {
             return Ok(());
         }
         validate_key(path)?;
-        ensure!(self.index.files.len() < 500000, "压缩包中的文件太多");
-        ensure!(!self.index.files.contains_key(path), "压缩包中有同名文件 {path}");
+        ensure!(self.index.files.len() < 500000, tr!("archive.too_many_files"));
+        ensure!(!self.index.files.contains_key(path), tr!("archive.duplicate_path", path));
         if info.file() {
-            ensure!(self.written.saturating_add(info.size) <= self.max, "压缩包展开后过大");
+            ensure!(self.written.saturating_add(info.size) <= self.max, tr!("archive.too_large_total"));
             let n = io::copy(&mut reader.take(info.size.saturating_add(1)), &mut self.target)?;
-            ensure!(n == info.size, "压缩包内的文件长度不符");
+            ensure!(n == info.size, tr!("archive.entry_length"));
             self.offsets.insert(path.to_owned(), self.written);
             self.written += n;
         }
@@ -561,7 +569,7 @@ impl Spool {
         let mut archive = tar::Archive::new(reader.take(self.max + 512 * 1024 * 1024));
         for entry in archive.entries()? {
             let mut entry = entry?;
-            let p = entry.path()?.to_str().context("压缩包中有无法识别的文件名")?.to_owned();
+            let p = entry.path()?.to_str().context(tr!("archive.unreadable_name"))?.to_owned();
             let header = entry.header();
             let ty = header.entry_type();
             let kind = if ty.is_dir() {
@@ -598,7 +606,7 @@ impl Packed {
             written: 0,
             max,
         };
-        let name = path.file_name().context("缺少文件名")?.to_string_lossy().to_lowercase();
+        let name = path.file_name().context(tr!("archive.missing_name"))?.to_string_lossy().to_lowercase();
         let ext = extension(&name);
         if ext == "7z" {
             let mut archive = sevenz_rust2::ArchiveReader::new_with_memory_limit(
@@ -606,7 +614,7 @@ impl Packed {
                 sevenz_rust2::Password::empty(),
                 256 * 1024,
             )?;
-            ensure!(archive.archive().files.len() <= 500000, "7z 文件条目数量过多");
+            ensure!(archive.archive().files.len() <= 500000, tr!("archive.too_many_7z"));
             archive.for_each_entries(|entry, reader| {
                 let kind = if entry.is_anti_item || entry.windows_attributes & 0x400 != 0 {
                     Kind::Link
@@ -645,10 +653,10 @@ impl Packed {
             {
                 spool.tar(data)?;
             } else {
-                let stem = path.file_stem().and_then(|v| v.to_str()).context("缺少文件名")?;
+                let stem = path.file_stem().and_then(|v| v.to_str()).context(tr!("archive.missing_name"))?;
                 validate_key(stem)?;
                 let n = io::copy(&mut data.by_ref().take(max + 1), &mut spool.target)?;
-                ensure!(n <= max, "文件展开后过大");
+                ensure!(n <= max, tr!("archive.file_too_large_expanded"));
                 spool.offsets.insert(stem.to_string(), 0);
                 spool.index.files.insert(stem.to_owned(), Stamp::new(Kind::File, n, modified));
             }
@@ -671,7 +679,7 @@ impl Backend for Packed {
         Ok((!self.index.children(key, None)?.is_empty()).then(Stamp::dir))
     }
     fn read(&self, key: &str) -> Result<Reader> {
-        let offset = self.offsets.get(key).context("文件不存在")?;
+        let offset = self.offsets.get(key).context(tr!("archive.file_not_exist"))?;
         let len = self.index.files[key].size;
         let mut f = File::open(&self.data)?;
         f.seek(io::SeekFrom::Start(*offset))?;

@@ -1,4 +1,5 @@
 use super::{Picker, Tab};
+use bucolic::tr;
 use gpui::{Context, Window};
 
 impl Tab {
@@ -13,9 +14,9 @@ impl Tab {
         apply: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let title = match kind {
-            Picker::Folder => "选择文件夹",
-            Picker::File => "选择文件",
-            Picker::Save => "另存为",
+            Picker::Folder => tr!("common.choose_folder"),
+            Picker::File => tr!("browser.pick_file"),
+            Picker::Save => tr!("common.save_as"),
         };
         #[cfg(not(windows))]
         {
@@ -38,13 +39,13 @@ impl Tab {
             let (selected, ready) = async_channel::bounded(1);
             self.run_task(
                 super::Work::Choose,
-                "正在选择位置",
+                tr!("open.choosing"),
                 w,
                 cx,
                 move |_, _, job| {
                     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
                     let result = choose(kind, title, &name, computer, || {
-                        job.start(0, "正在读取所选位置");
+                        job.start(0, tr!("open.reading"));
                         let _ = selected.try_send(job);
                     });
                     unsafe { CoUninitialize() };
@@ -54,7 +55,7 @@ impl Tab {
                     if let Some(path) = path {
                         apply(s, path, w, cx);
                     } else {
-                        s.info("已取消选择", cx);
+                        s.info(tr!("open.cancelled"), cx);
                     }
                 },
             );
