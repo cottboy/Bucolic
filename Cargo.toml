@@ -1,6 +1,6 @@
 [package]
 name = "bucolic"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Bucolic 双栏文件比较、合并与远程同步"
 license = "GPL-3.0-only"
