@@ -1,8 +1,10 @@
+mod appearance;
 mod search;
 use super::*;
+use appearance::{Guides, Marks};
 use bucolic::tr;
 use bucolic::{
-    compare::{Status, canonical},
+    compare::{Status, Summary, canonical},
     i18n::Language,
     job::workers,
     merge::Decision,
@@ -11,7 +13,7 @@ use bucolic::{
     sync::Action,
 };
 pub(super) use search::FindForm;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Filter {
@@ -31,7 +33,7 @@ enum Sort {
     Name,
     Size(Side),
     Time(Side),
-    State,
+    Merge,
 }
 
 pub(super) struct Receipt {
@@ -122,6 +124,9 @@ pub(super) struct FolderUi {
     visible: Vec<usize>,
     tree: Vec<usize>,
     branches: HashSet<String>,
+    counts: Summary,
+    marks: Vec<[Marks; 2]>,
+    guides: Vec<Guides>,
     // 仅用于展示路径的上级目录，不属于筛选结果。
     ancestors: HashSet<usize>,
     pub selected: BTreeSet<usize>,
@@ -214,14 +219,26 @@ impl FolderUi {
         self.tree.clear();
         self.branches.clear();
         self.ancestors.clear();
+        self.counts = Summary { changed: 0, ..cmp.summary.clone() };
+        self.marks.clear();
+        self.marks.resize(cmp.rows.len(), Default::default());
+        self.guides.clear();
+        let mut children = HashMap::<String, [Marks; 2]>::new();
         // 比较结果中父目录排在子项之前，倒序遍历可逐层补齐匹配项的路径。
         for (idx, row) in cmp.rows.iter().enumerate().rev() {
+            // 两边都有的目录只汇总子项，避免一个独有文件让沿途目录都被计入“不同”。
+            let key = row.is_dir().then(|| canonical(&row.path, cmp.options.match_case));
+            let nested = key.as_ref().and_then(|k| children.remove(k));
+            let inherited = key.is_some() && row.status == Status::Changed;
+            self.counts.changed += usize::from(row.status == Status::Changed && !inherited);
+            // 按差异筛选时，保留确实含有匹配项的目录，平铺和树形使用同一批结果。
+            let matches_children = !inherited || nested.is_some();
             let keep = match self.filter {
                 Filter::All => true,
-                Filter::Diff => row.status.different(),
+                Filter::Diff => row.status.different() && matches_children,
                 Filter::Left => row.status == Status::LeftOnly,
                 Filter::Right => row.status == Status::RightOnly,
-                Filter::Changed => row.status == Status::Changed,
+                Filter::Changed => row.status == Status::Changed && matches_children,
                 Filter::Same => row.status == Status::Same,
                 Filter::Issues => {
                     matches!(row.status, Status::Conflict | Status::Error)
@@ -233,17 +250,36 @@ impl FolderUi {
             } && !self.ignored.contains(&row.path)
                 && (self.query.is_empty()
                     || row.items.iter().flatten().any(|it| it.path.to_lowercase().contains(&self.query)));
-            if !keep {
-                if !row.is_dir() || !self.branches.contains(&canonical(&row.path, cmp.options.match_case)) {
-                    continue;
+            if !keep && nested.is_none() {
+                continue;
+            }
+            if self.sort == Sort::Tree
+                && nested.is_some()
+                && let Some(key) = key
+            {
+                self.branches.insert(key);
+            }
+            let mut marks = nested.unwrap_or_default();
+            if keep && !inherited {
+                for side in Side::BOTH {
+                    if row.item(side).is_some() {
+                        marks[side.index()].include(row.status);
+                    }
                 }
+            } else if !keep && self.sort == Sort::Tree {
                 self.ancestors.insert(idx);
             }
             let dir = parent(&row.path);
-            if self.sort == Sort::Tree && !dir.is_empty() {
-                self.branches.insert(canonical(dir, cmp.options.match_case));
+            if !dir.is_empty() {
+                let up = children.entry(canonical(dir, cmp.options.match_case)).or_default();
+                for (parent, child) in up.iter_mut().zip(marks) {
+                    parent.combine(child);
+                }
             }
-            self.visible.push(idx);
+            if keep || self.sort == Sort::Tree {
+                self.marks[idx] = marks;
+                self.visible.push(idx);
+            }
         }
         self.visible.reverse();
         match self.sort {
@@ -260,10 +296,11 @@ impl FolderUi {
             Sort::Name => self.visible.sort_by_cached_key(|&i| leaf(&cmp.rows[i].path).to_lowercase()),
             Sort::Size(side) => self.visible.sort_by_key(|&i| cmp.rows[i].stamp(side).map(|t| t.size)),
             Sort::Time(side) => self.visible.sort_by_key(|&i| cmp.rows[i].stamp(side).map(|t| t.modified)),
-            Sort::State => self.visible.sort_by_key(|&i| cmp.rows[i].status as usize),
+            Sort::Merge => self.visible.sort_by_key(|&i| self.merge.as_ref().map(|m| m.choices[i].label())),
         }
         if self.sort == Sort::Tree {
             std::mem::swap(&mut self.tree, &mut self.visible);
+            Guides::build(&mut self.guides, &self.tree, cmp);
             self.apply_folds();
         } else if self.reverse {
             self.visible.reverse();
@@ -324,7 +361,7 @@ impl FolderUi {
     }
     pub fn summary(&self) -> String {
         let Some(cmp) = &self.cmp else { return String::new() };
-        let s = &cmp.summary;
+        let s = &self.counts;
         if cmp.stores.iter().any(|s| s.location.is_empty()) {
             return tr!("folders.summary", s.files, s.folders, s.errors, s.cached);
         }
@@ -996,7 +1033,11 @@ impl Tab {
     }
 }
 
-const MIDDLE: f32 = 88.;
+const MERGE_WIDTH: f32 = 88.;
+
+fn pane_divider(p: Palette) -> Div {
+    div().w_px().h_full().flex_shrink_0().bg(p.line)
+}
 
 fn sortable(
     id: &'static str,
@@ -1154,7 +1195,7 @@ impl Tab {
         let f = &self.folders;
         let mut bar = h().gap(px(2.)).h(px(32.)).px(px(7.)).flex_shrink_0().bg(p.panel);
         if let Some(cmp) = &f.cmp {
-            let r = &cmp.summary;
+            let r = &f.counts;
             for (i, (filter, label, n)) in [
                 (Filter::All, tr!("common.all"), cmp.rows.len()),
                 (Filter::Diff, tr!("common.difference"), r.different()),
@@ -1188,7 +1229,7 @@ impl Tab {
                 };
                 bar = bar.child(
                     chip(("filter", i), value, f.filter == filter, p)
-                        .when_some(tint, |b, status| b.text_color(p.status(status).0))
+                        .when_some(tint, |b, status| b.text_color(p.status(status)))
                         .on_click(cx.listener(move |s, _, _, cx| s.set_filter(filter, cx))),
                 );
             }
@@ -1283,29 +1324,18 @@ impl Tab {
         if let Some(active) = self.single {
             return header.child(side(active, cx));
         }
-        header
-            .child(side(Side::Left, cx))
-            .child(
-                sortable(
-                    "state",
-                    if self.mode == Mode::FolderMerge {
-                        tr!("folders.merge_method")
-                    } else {
-                        tr!("folders.result")
-                    },
-                    MIDDLE,
-                    Sort::State,
-                    f,
-                    p,
-                    cx,
-                )
+        let middle = if f.merge.is_some() {
+            sortable("merge-method", tr!("folders.merge_method"), MERGE_WIDTH, Sort::Merge, f, p, cx)
                 .justify_center()
                 .bg(p.subtle)
                 .border_b_1()
                 .border_x_1()
-                .border_color(p.line),
-            )
-            .child(side(Side::Right, cx))
+                .border_color(p.line)
+                .into_any_element()
+        } else {
+            pane_divider(p).into_any_element()
+        };
+        header.child(side(Side::Left, cx)).child(middle).child(side(Side::Right, cx))
     }
 
     // 系统缩放后，列表会把每一行对齐到实际像素。开合动画使用同一高度，避免越往下误差越大。
@@ -1328,28 +1358,20 @@ impl Tab {
         let row = &cmp.rows[index];
         let selected = f.selected.contains(&index);
         let flat = f.sort != Sort::Tree;
-        let depth = if flat { 0 } else { row.path.matches('/').count().min(8) };
+        let guides = f.guides.get(index).copied().unwrap_or_default();
         let size = self.shared.settings.borrow().font_size as f32;
         let detail_size = size.min(12.);
         let ancestor = f.ancestors.contains(&index);
         let issue = !ancestor && row.status == Status::Error;
-        let (fg, bg) = if ancestor { (p.muted, p.panel) } else { p.status(row.status) };
-        let status = if ancestor {
-            ""
-        } else if issue {
-            tr!("status.read_failed")
-        } else if let Some(m) = &f.merge {
-            m.choices[index].label()
-        } else {
-            row.status_label()
-        };
         let dir = row.is_dir().then(|| canonical(&row.path, cmp.options.match_case));
         let branch = dir.as_ref().is_some_and(|key| f.branches.contains(key));
         let collapsed = dir.as_ref().is_some_and(|key| f.collapsed.contains(key));
         let cell = |side: Side| {
             let item = row.item(side);
+            let toggle = branch && item.is_some_and(|it| it.stamp.is_dir());
             let mut line = h()
                 .id(if side == Side::Left { "left-cell" } else { "right-cell" })
+                .relative()
                 .h_full()
                 .flex_1()
                 .gap(px(12.))
@@ -1360,13 +1382,13 @@ impl Tab {
                 .cursor_pointer()
                 .overflow_hidden()
                 .when(selected && self.side == side, |s| s.border_color(p.accent))
+                .when(guides.indent() > px(0.), |s| s.child(guides.paint(side, item.is_some(), toggle, p)))
                 .on_click(cx.listener(move |s, e, w, cx| s.activate_row(pos, side, e, w, cx)));
             if let Some(item) = item {
                 let is_dir = item.stamp.is_dir();
                 let name = if flat { item.path.as_str() } else { leaf(&item.path) };
-                let mut title =
-                    h().flex_1().h_full().gap(px(4.)).pl(px(depth as f32 * 13.)).overflow_hidden();
-                if is_dir && branch {
+                let mut title = h().flex_1().h_full().gap(px(4.)).pl(guides.indent()).overflow_hidden();
+                if toggle {
                     title = title.child(
                         h().id(if side == Side::Left { "toggle-l" } else { "toggle-r" })
                             .w(px(15.))
@@ -1388,26 +1410,29 @@ impl Tab {
                 } else if !flat {
                     title = title.child(div().w(px(15.)).flex_shrink_0());
                 }
-                let ink = match (self.single, row.status) {
-                    (Some(_), Status::LeftOnly | Status::RightOnly | Status::Same) => p.text,
-                    _ => fg,
+                let (glyph, ink) = if is_dir && self.single.is_none() {
+                    f.marks[index][side.index()].folder(size, p)
+                } else {
+                    let ink = (self.single.is_none() || issue).then(|| p.status(row.status));
+                    (file_icon(item.stamp.kind, name, size, p, ink), ink.unwrap_or(p.text))
                 };
-                title = title.child(file_icon(item.stamp.kind, name, size, p)).child(cut(
-                    name.to_owned(),
-                    size,
-                    ink,
-                ));
+                title = title.child(glyph).child(cut(name.to_owned(), size, ink));
                 if issue
                     && (self.single.is_some()
                         || item.stamp.issue.is_some()
-                        || row.detail.starts_with(side.label()))
+                        || row.detail.starts_with(side.label())
+                        || side == Side::Left && !row.detail.starts_with(Side::Right.label()))
                 {
                     let message = item.stamp.issue.as_ref().unwrap_or(&row.detail);
                     return line.child(title).child(
                         h().id("read-error")
                             .gap(px(4.))
-                            .child(icon("circle-alert", 14., p.red))
-                            .child(cut(tr!("folders.unreadable", message), detail_size, p.red))
+                            .child(icon("circle-alert", 14., p.status(Status::Error)))
+                            .child(cut(
+                                tr!("folders.unreadable", message),
+                                detail_size,
+                                p.status(Status::Error),
+                            ))
                             .w(px(if narrow { 160. } else { 230. }))
                             .flex_shrink_0()
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -1438,8 +1463,8 @@ impl Tab {
                         cut(
                             time,
                             detail_size,
-                            if row.newer() == Some(side) && row.status == Status::Changed {
-                                p.amber
+                            if !is_dir && row.newer() == Some(side) && row.status == Status::Changed {
+                                p.status(Status::Changed)
                             } else {
                                 p.muted
                             },
@@ -1448,34 +1473,46 @@ impl Tab {
                         .flex_shrink_0(),
                     );
             } else if issue {
-                line = line.child(cut(row.detail.clone(), detail_size, p.red));
+                line = line
+                    .child(cut(row.detail.clone(), detail_size, p.status(Status::Error)).pl(guides.indent()));
             }
             line
         };
-        let center_color =
-            if f.merge.as_ref().is_some_and(|m| matches!(m.choices[index], Decision::Conflict(_))) {
-                p.red
-            } else {
-                fg
-            };
         h().id(("row", index))
             .h(px(height))
             .w_full()
+            .border_b_1()
+            .border_color(p.line.opacity(0.55))
             .when(selected, |s| s.bg(p.active))
             .hover(move |s| s.bg(if selected { p.active } else { p.hover }))
             .child(cell(self.single.unwrap_or(Side::Left)))
             .when(self.single.is_none(), |line| {
+                let Some(merge) = &f.merge else {
+                    return line.child(pane_divider(p)).child(cell(Side::Right));
+                };
+                let choice = &merge.choices[index];
+                let label = if ancestor {
+                    ""
+                } else if issue {
+                    tr!("status.read_failed")
+                } else {
+                    choice.label()
+                };
+                let ink = if matches!(choice, Decision::Conflict(_)) {
+                    p.status(Status::Conflict)
+                } else {
+                    p.status(row.status)
+                };
                 line.child(
-                    h().id("row-state")
-                        .w(px(MIDDLE))
+                    h().id("row-merge-method")
+                        .w(px(MERGE_WIDTH))
                         .flex_shrink_0()
                         .h_full()
                         .justify_center()
-                        .bg(if selected { p.active } else { bg })
                         .border_x_1()
                         .border_color(p.line)
                         .cursor_pointer()
-                        .child(text(status, detail_size, center_color).whitespace_nowrap())
+                        .child(text(label, detail_size, ink).whitespace_nowrap())
                         .on_click(cx.listener(move |s, e, w, cx| {
                             if issue {
                                 if let Some(row) = s.folders.cmp.as_ref().and_then(|c| c.rows.get(index)) {
@@ -1630,12 +1667,13 @@ impl Tab {
         let mut area = v().relative().flex_1().overflow_hidden();
         if self.single.is_none() {
             let pane = |side| flex().h_full().when(self.side == side, |s| s.bg(p.pane));
+            let middle = if self.folders.merge.is_some() {
+                div().w(px(MERGE_WIDTH)).h_full().border_x_1().border_color(p.line).bg(p.subtle)
+            } else {
+                pane_divider(p)
+            };
             area = area.child(
-                h().absolute()
-                    .inset_0()
-                    .child(pane(Side::Left))
-                    .child(div().w(px(MIDDLE)).h_full().border_x_1().border_color(p.line).bg(p.subtle))
-                    .child(pane(Side::Right)),
+                h().absolute().inset_0().child(pane(Side::Left)).child(middle).child(pane(Side::Right)),
             );
         }
         let height = self.folder_row_height(w);

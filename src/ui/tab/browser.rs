@@ -410,7 +410,7 @@ impl Tab {
                                 .cursor_pointer()
                                 .bg(if selected { p.active } else { p.panel })
                                 .hover(move |s| s.bg(if selected { p.active } else { p.subtle }))
-                                .child(file_icon(stamp.kind, name, size, p))
+                                .child(file_icon(stamp.kind, name, size, p, None))
                                 .child(
                                     cut(name.clone(), size, if dir || !b.folder { p.text } else { p.faint })
                                         .flex_1(),

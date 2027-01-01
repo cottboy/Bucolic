@@ -674,7 +674,6 @@
     "report_json_name": "文件夹比较.json",
     "reports_backups": "报告和备份",
     "resolve_remaining": "请先处理剩余冲突",
-    "result": "比较结果",
     "retry_hint": "重试会再次核对原文件。若文件已经改变，请关闭并按 F5 重新比较。",
     "reverify_failed": "有文件未能重新核对，请刷新",
     "review_hint": "点击一行可勾选或取消，只执行勾选的操作。选择文件夹会同时选择其中的项目。",

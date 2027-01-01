@@ -674,7 +674,6 @@
     "report_json_name": "Folder comparison.json",
     "reports_backups": "Reports and backups",
     "resolve_remaining": "Resolve the remaining conflicts first",
-    "result": "Result",
     "retry_hint": "Retrying checks the original files again. If a file has changed, close this and press F5 to compare again.",
     "reverify_failed": "Some files could not be re-verified. Refresh",
     "review_hint": "Click a row to tick or untick it. Only ticked operations run. Selecting a folder selects everything inside it.",

@@ -61,19 +61,14 @@ impl Palette {
             green_bg: c(0xe4f2eb, 0x253f36),
         }
     }
-    pub fn status(self, s: Status) -> (Hsla, Hsla) {
+    pub fn status(self, s: Status) -> Hsla {
+        let color = |light, dark| Hsla::from(rgb(if self.dark { dark } else { light }));
         match s {
-            Status::Same => (self.muted, self.panel),
-            Status::Changed => (self.amber, self.amber_bg),
-            Status::LeftOnly | Status::RightOnly => {
-                if self.dark {
-                    (rgb(0xd4b4ff).into(), rgb(0x3d324d).into())
-                } else {
-                    (rgb(0x7043a1).into(), rgb(0xf3edfa).into())
-                }
-            }
-            Status::Conflict | Status::Error => (self.red, self.red_bg),
-            Status::Skipped => (self.faint, self.subtle),
+            Status::Same => self.muted,
+            Status::Changed => color(0xbd5000, 0xffa442),
+            Status::LeftOnly | Status::RightOnly => color(0x7925cc, 0xcd94ff),
+            Status::Conflict | Status::Error => color(0xd3152c, 0xff6979),
+            Status::Skipped => self.faint,
         }
     }
 }
@@ -152,7 +147,13 @@ pub fn flex() -> Div {
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_shrink_0().text_color(color)
 }
-pub fn file_icon(kind: bucolic::model::Kind, name: &str, font: f32, p: Palette) -> AnyElement {
+pub fn file_icon(
+    kind: bucolic::model::Kind,
+    name: &str,
+    font: f32,
+    p: Palette,
+    ink: Option<Hsla>,
+) -> AnyElement {
     use bucolic::model::Kind;
     let size = (font + 1.).clamp(12., 19.);
     match kind {
@@ -166,7 +167,7 @@ pub fn file_icon(kind: bucolic::model::Kind, name: &str, font: f32, p: Palette) 
             });
             img(image.clone()).size(px(size)).flex_shrink_0().into_any_element()
         }
-        Kind::Link => icon("link-2", size, p.accent).into_any_element(),
+        Kind::Link => icon("link-2", size, ink.unwrap_or(p.accent)).into_any_element(),
         Kind::File => {
             let (glyph, tint) = match Mode::for_path(name) {
                 Mode::Folders => ("file-archive", p.amber),
@@ -177,7 +178,7 @@ pub fn file_icon(kind: bucolic::model::Kind, name: &str, font: f32, p: Palette) 
                 Mode::Hex => ("file-digit", p.faint),
                 _ => ("file-text", p.faint),
             };
-            icon(glyph, size, tint).into_any_element()
+            icon(glyph, size, ink.unwrap_or(tint)).into_any_element()
         }
     }
 }
