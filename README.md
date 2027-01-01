@@ -153,3 +153,5 @@ pwsh -File packaging/build.ps1 -Installer `
 ## 许可
 
 Bucolic 自有代码使用 [GNU General Public License 第 3 版](LICENSE)，标识为 `GPL-3.0-only`。第三方组件和图标保留各自的许可。分发程序时请同步提供对应源码和许可文件。具体依赖见 [Cargo.toml](Cargo.toml) 和 [Cargo.lock](Cargo.lock)，打包脚本按实际依赖清单汇总原文。
+
+[LINUX DO](https://linux.do)
