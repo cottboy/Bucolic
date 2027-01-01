@@ -7,8 +7,26 @@ param(
     [string]$SevenZip = '7z',
     [string]$Wix,
     [string]$WixUI,
-    [ValidateRange(1, 32)][int]$Jobs = 6
+    # 默认用满全部逻辑处理器。
+    [ValidateRange(1, 256)][int]$Jobs = [Environment]::ProcessorCount
 )
+
+# 启动外部程序后不等待，让互不依赖的几件事同时跑。输出照常进入控制台或日志。
+function Start-Tool([string]$File, [string[]]$Arguments, [string]$In = $PWD.Path) {
+    $start = [Diagnostics.ProcessStartInfo]::new($File)
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = $In
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    [Diagnostics.Process]::Start($start)
+}
+
+# 等所有同时启动的程序结束再检查结果，失败时不会有程序留在后台继续跑。
+function Wait-Tools([hashtable[]]$Running) {
+    foreach ($task in $Running) { $task.Process.WaitForExit() }
+    foreach ($task in $Running) {
+        if ($task.Process.ExitCode) { throw $task.Failure }
+    }
+}
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -18,6 +36,14 @@ $oldPythonEncoding = $env:PYTHONIOENCODING
 Push-Location -LiteralPath $root
 try {
     $env:PYTHONIOENCODING = 'utf-8'
+    # 只打包 Git 索引中的正式文件，不包含工作目录里的测试样本或个人配置。
+    $tree = $null
+    if (Test-Path -LiteralPath (Join-Path $root '.git')) {
+        & git diff --quiet
+        if ($LASTEXITCODE) { throw '工作区和 Git 索引有差异。请先确认要打包的源代码已全部暂存。' }
+        $tree = & git write-tree
+        if ($LASTEXITCODE) { throw '无法读取 Git 暂存内容' }
+    }
     if (-not (Get-Command 'cmake.exe' -ErrorAction SilentlyContinue)) {
         $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
         if (Test-Path -LiteralPath $vswhere) {
@@ -50,51 +76,56 @@ try {
     foreach ($file in $files) {
         Copy-Item -LiteralPath (Join-Path $native $file) -Destination $payload -Force
     }
-    # 保留地址随机化需要的重定位信息和系统图标。仅对免安装程序做额外压缩。
-    $programs = @('Bucolic.exe','bucolic-cli.exe') | ForEach-Object { Join-Path $payload $_ }
-    & $upxTool --best --lzma --strip-relocs=0 --compress-icons=0 @programs
-    if ($LASTEXITCODE) { throw '单文件程序压缩失败' }
-    & $upxTool -t @programs
-    if ($LASTEXITCODE) { throw '单文件程序压缩校验失败' }
-    & $programs[1] --help | Out-Null
-    if ($LASTEXITCODE) { throw '压缩后的命令行程序未能运行' }
     $zip = Join-Path $payload 'Bucolic-Windows-x64.zip'
     $paths = $files | ForEach-Object { Join-Path $payload $_ }
     # 双层压缩不一定更小，两种打包方式均验证后再选体积较小的成品。
-    $options = foreach ($folder in @($native, $payload)) {
-        $candidate = Join-Path $generated "$([IO.Path]::GetFileName($folder)).zip"
+    $zipArgs = @('a','-tzip','-mm=Deflate','-mx=9','-mfb=258','-mpass=15','-mmt=2')
+    $nativeZip = Join-Path $generated 'native.zip'
+    $distZip = Join-Path $generated 'dist.zip'
+    foreach ($candidate in $nativeZip,$distZip) {
         if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate }
-        Push-Location -LiteralPath $folder
-        try {
-            & $zipTool a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=15 -mmt=2 $candidate @files | Out-Null
-            if ($LASTEXITCODE) { throw '免安装包压缩失败' }
-            & $zipTool t $candidate | Out-Null
-            if ($LASTEXITCODE) { throw '免安装包校验失败' }
-            Get-Item -LiteralPath $candidate
-        } finally { Pop-Location }
     }
-    Copy-Item -LiteralPath ($options | Sort-Object Length | Select-Object -First 1).FullName -Destination $zip -Force
-    $artifacts = @($paths) + @($zip)
+    # 保留地址随机化需要的重定位信息和系统图标。仅对免安装程序做额外压缩。
+    # 压缩程序、给未压缩的原包打 ZIP、生成安装包和导出源码包互不依赖，同时进行。
+    $upxArgs = @('--best','--lzma','--strip-relocs=0','--compress-icons=0')
+    $compress = @(
+        @{ Process = Start-Tool $upxTool ($upxArgs + (Join-Path $payload 'Bucolic.exe')); Failure = '单文件程序压缩失败' }
+        @{ Process = Start-Tool $upxTool ($upxArgs + (Join-Path $payload 'bucolic-cli.exe')); Failure = '单文件程序压缩失败' }
+    )
+    $others = @(
+        @{ Process = Start-Tool $zipTool ($zipArgs + $nativeZip + $files) $native; Failure = '免安装包压缩失败' }
+    )
     if ($Installer) {
         if (-not $Wix -or -not $WixUI) {
             throw '制作安装包需要通过 -Wix 和 -WixUI 指定 WiX 4 工具和界面扩展，详见 README.md'
         }
         $msi = Join-Path $payload 'Bucolic-Windows-x64.msi'
-        & $Wix build 'packaging\Bucolic.wxs' -arch x64 -culture zh-CN -ext $WixUI -d "ProductVersion=$version" -d "Payload=$native" -d "Generated=$generated" -intermediatefolder (Join-Path $generated 'obj') -pdbtype none -out $msi
-        if ($LASTEXITCODE) { throw '安装包生成失败' }
-        $artifacts += $msi
+        $wixArgs = @('build','packaging\Bucolic.wxs','-arch','x64','-culture','zh-CN','-ext',$WixUI,
+            '-d',"ProductVersion=$version",'-d',"Payload=$native",'-d',"Generated=$generated",
+            '-intermediatefolder',(Join-Path $generated 'obj'),'-pdbtype','none','-out',$msi)
+        $others += @{ Process = Start-Tool $Wix $wixArgs; Failure = '安装包生成失败' }
     }
-    if (Test-Path -LiteralPath (Join-Path $root '.git')) {
-        # 只打包 Git 索引中的正式文件，不包含工作目录里的测试样本或个人配置。
-        & git diff --quiet
-        if ($LASTEXITCODE) { throw '工作区和 Git 索引有差异。请先确认要打包的源代码已全部暂存。' }
-        $tree = & git write-tree
-        if ($LASTEXITCODE) { throw '无法读取 Git 暂存内容' }
+    if ($tree) {
         $source = Join-Path $payload 'Bucolic-Source.zip'
-        & git archive --format=zip -9 --prefix=Bucolic/ --output=$source $tree
-        if ($LASTEXITCODE) { throw '源码包生成失败' }
-        $artifacts += $source
+        $others += @{ Process = Start-Tool git @('archive','--format=zip','-9','--prefix=Bucolic/',"--output=$source",$tree); Failure = '源码包生成失败' }
     }
+    Wait-Tools $compress
+    $programs = @('Bucolic.exe','bucolic-cli.exe') | ForEach-Object { Join-Path $payload $_ }
+    & $upxTool -t @programs
+    if ($LASTEXITCODE) { throw '单文件程序压缩校验失败' }
+    & $programs[1] --help | Out-Null
+    if ($LASTEXITCODE) { throw '压缩后的命令行程序未能运行' }
+    # 压缩后的程序包要等压缩结束才能打 ZIP。
+    $others += @{ Process = Start-Tool $zipTool ($zipArgs + $distZip + $files) $payload; Failure = '免安装包压缩失败' }
+    Wait-Tools $others
+    foreach ($candidate in $nativeZip,$distZip) {
+        & $zipTool t $candidate | Out-Null
+        if ($LASTEXITCODE) { throw '免安装包校验失败' }
+    }
+    Copy-Item -LiteralPath (Get-Item -LiteralPath $nativeZip,$distZip | Sort-Object Length | Select-Object -First 1).FullName -Destination $zip -Force
+    $artifacts = @($paths) + @($zip)
+    if ($Installer) { $artifacts += $msi }
+    if ($tree) { $artifacts += $source }
     $hashes = foreach ($item in $artifacts) {
         $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $item).Hash.ToLowerInvariant()
         "$digest  $([IO.Path]::GetFileName($item))"

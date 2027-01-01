@@ -162,7 +162,7 @@ cargo clippy --locked --lib --bins -- -D warnings
 pwsh -File packaging/build.ps1
 ```
 
-脚本在 `target/portable` 里单独编译静态运行库版本，输出免安装程序、命令行工具、说明、许可证、ZIP 和 SHA256 清单到 `dist`。免安装程序使用 UPX 的最高等级 LZMA 压缩，ZIP 以最高等级分别尝试原程序和压缩程序，保留更小的结果。MSI 直接用原程序和安装器的最高压缩等级。要制作中文 MSI，还需 Pillow、.NET SDK、WiX 4 和对应 UI 扩展。以下命令只在构建目录准备工具。
+脚本在 `target/portable` 里单独编译静态运行库版本，输出免安装程序、命令行工具、说明、许可证、ZIP 和 SHA256 清单到 `dist`。编译默认使用全部逻辑处理器，可用 `-Jobs` 限制。压缩程序、打 ZIP、生成安装包和导出源码包同时进行。免安装程序使用 UPX 的最高等级 LZMA 压缩，ZIP 以最高等级分别尝试原程序和压缩程序，保留更小的结果。MSI 直接用原程序和安装器的最高压缩等级。要制作中文 MSI，还需 Pillow、.NET SDK、WiX 4 和对应 UI 扩展。以下命令只在构建目录准备工具。
 
 ```powershell
 python -m venv target/pack-tools
