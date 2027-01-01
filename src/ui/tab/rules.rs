@@ -192,7 +192,7 @@ impl Tab {
                 )
                 .child(
                     h().gap(px(9.))
-                        .child(toggle("comments", "忽略代码注释", o.text.comments, |o| {
+                        .child(toggle("comments", "按语言忽略注释", o.text.comments, |o| {
                             o.text.comments = !o.text.comments
                         }))
                         .child(toggle("end", "忽略换行格式", o.text.line_endings, |o| {

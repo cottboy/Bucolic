@@ -2,7 +2,7 @@ use super::*;
 
 fn hint(mode: Mode) -> &'static str {
     match mode {
-        Mode::Folders => "找出新增、缺失和修改",
+        Mode::Folders => "比较目录、压缩包和程序包",
         Mode::FolderMerge => "合并两份或三份目录",
         Mode::Sync => "预览并批量同步文件",
         Mode::Text => "逐行查看文字差异",
@@ -13,7 +13,7 @@ fn hint(mode: Mode) -> &'static str {
         Mode::Image => "并排查看与像素对照",
         Mode::Registry => "比较注册表项和导出文件",
         Mode::Table => "按行列比较表格数据",
-        Mode::Version => "核对程序和组件版本",
+        Mode::Version => "核对程序版本和库文件",
         Mode::Transfer => "直接传一个文件",
     }
 }
@@ -264,6 +264,10 @@ impl Shell {
             (
                 "快速比较",
                 "拖入一个文件或文件夹即可单独打开，补选另一侧就能比较。文件夹默认折叠，双击可逐层展开或收起。点“全部展开”可以看完整目录，双击文件查看内容。遇到无法访问的项目，点击红色提示查看原因，其他项目仍可操作。",
+            ),
+            (
+                "比较程序包和库文件",
+                "把两个 JAR、WHL、APK 等程序包拖到首页，双击包内文件查看差异。双击 CLASS 可还原 Java 代码，打开 .NET 程序后点“查看 C# 代码”。还原结果仅供参考，只能另存。拖入 LIB、A、OBJ 等文件可比较成员、函数和导入项。",
             ),
             (
                 "文件名颜色",

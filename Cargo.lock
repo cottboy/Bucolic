@@ -813,6 +813,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "backtrip"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45b1318d15651980a5272c0d10592796272e1014826549b262c79db990dab972"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1063,6 +1072,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "backtrip",
  "blake3",
  "bytes",
  "bzip2",
@@ -1108,9 +1118,11 @@ dependencies = [
  "similar",
  "smb-rs",
  "suppaftp",
+ "syntect",
  "tar",
  "tempfile",
  "tokio",
+ "two-face",
  "url",
  "uuid",
  "windows 0.62.2",

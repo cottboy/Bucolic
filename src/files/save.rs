@@ -31,7 +31,7 @@ impl<T: ToString> SaveContent<T> {
                 let normalized = text::normalize_eol(&value, eol);
                 let bytes = codec.encode(&normalized)?;
                 if !merge {
-                    let mut doc = Document::new(normalized);
+                    let mut doc = Document::new(normalized).with_language(ext);
                     doc.codec = codec;
                     document = Some(doc);
                 }
@@ -79,6 +79,16 @@ pub struct SaveAs {
 impl Source {
     pub fn needs_copy(&self) -> bool {
         self.converted || self.file.as_ref().is_some_and(|f| !f.store.writable())
+    }
+
+    pub fn check_code_output(&self, target: &FileRef) -> Result<()> {
+        if self.restored_language().is_some() {
+            ensure!(
+                Mode::for_path(&target.key) == Mode::Text && extension(&target.key) != "class",
+                "还原的是文字，请另存为 .java、.cs 或 .txt 等文本文件"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -136,6 +146,11 @@ impl<T: ToString> SaveRequest<T> {
         job.start(0, "正在检查保存位置");
         let target = hub.file(path, settings)?;
         job.check()?;
+        for (i, input) in inputs.iter().enumerate() {
+            if i == index || index == 2 {
+                input.check_code_output(&target)?;
+            }
+        }
         if index == 2 && !base.is_empty() {
             ensure!(!hub.file(base, settings)?.same_as(&target), "合并结果不能覆盖共同原稿");
         }

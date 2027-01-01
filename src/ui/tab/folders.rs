@@ -848,6 +848,7 @@ impl Tab {
         if paths.iter().all(|p| !p.is_empty())
             && let Some(merge) = &self.folders.merge
             && mode == Mode::Text
+            && bucolic::model::extension(&r.path) != "class"
         {
             mode = Mode::Merge;
             if let Some(store) = &merge.base

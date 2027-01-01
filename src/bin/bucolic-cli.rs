@@ -331,7 +331,7 @@ impl Engine {
             Data::Hex(h) => h.different.len(),
             Data::Properties(p) => p.iter().filter(|v| v.different()).count(),
         };
-        println!("{}，共 {n} 处差异", result.mode.label());
+        println!("{}，共 {n} 处差异", result.comparison_label());
         if let Some(path) = report {
             if let Data::Image(p) = &result.data
                 && extension(&path.to_string_lossy()) == "png"
@@ -438,6 +438,9 @@ impl Engine {
                 output
             };
             let target = self.hub.file(&session.output, &self.cfg)?;
+            for source in &content.sources {
+                source.check_code_output(&target)?;
+            }
             for source in session.paths.iter().chain([&session.base]).filter(|v| !v.is_empty()) {
                 ensure!(
                     !self.hub.file(source, &self.cfg)?.same_as(&target),
@@ -601,6 +604,7 @@ fn run(cli: Cli) -> Result<bool> {
 }
 
 fn main() -> ExitCode {
+    bucolic::files::run_code_reader();
     match run(Cli::parse()) {
         Ok(true) => ExitCode::from(1),
         Ok(false) => ExitCode::SUCCESS,

@@ -3,6 +3,12 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::Path, time::SystemTime};
 
+pub const ZIP_PACKAGES: &[&str] =
+    &["zip", "jar", "war", "ear", "aar", "apk", "aab", "whl", "egg", "pyz", "nupkg", "vsix"];
+pub const OTHER_ARCHIVES: &[&str] =
+    &["7z", "tar", "tgz", "tbz2", "txz", "gz", "xz", "bz2", "zst", "crate", "gem"];
+pub const OBJECT_FILES: &[&str] = &["lib", "a", "rlib", "obj", "o"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
@@ -71,10 +77,12 @@ impl Mode {
             | "avi" | "webm" | "m4v" | "mka" | "wmv" | "asf" | "mpeg" | "mpg" | "flv" | "m2ts" | "aiff"
             | "ape" => Self::Media,
             "exe" | "dll" | "sys" | "ocx" | "cpl" | "so" | "dylib" | "elf" => Self::Version,
-            "zip" | "bcsnap" | "jar" | "apk" | "7z" | "tar" | "tgz" | "tbz2" | "txz" | "gz" | "xz"
-            | "bz2" | "zst" => Self::Folders,
+            ext if OBJECT_FILES.contains(&ext) => Self::Version,
+            ext if ZIP_PACKAGES.contains(&ext) || OTHER_ARCHIVES.contains(&ext) || ext == "bcsnap" => {
+                Self::Folders
+            }
             "reg" => Self::Registry,
-            "bin" | "dat" | "obj" | "lib" | "o" | "db" | "sqlite" => Self::Hex,
+            "bin" | "dat" | "db" | "sqlite" | "dex" | "pyc" => Self::Hex,
             _ => Self::Text,
         }
     }

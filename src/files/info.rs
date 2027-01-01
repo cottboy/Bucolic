@@ -1,5 +1,5 @@
 use crate::{
-    model::{Mode, Stamp, digest, format_size, format_time},
+    model::{Mode, OBJECT_FILES, Stamp, digest, extension, format_size, format_time},
     text::decode,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -13,6 +13,16 @@ use std::{
 };
 
 pub type Properties = BTreeMap<String, String>;
+const RUNTIME: &str = "运行环境";
+
+pub fn supports_csharp(rows: &[Property], single: Option<crate::model::Side>) -> bool {
+    let Ok(index) = rows.binary_search_by_key(&RUNTIME, |row| row.key.as_str()) else { return false };
+    rows[index]
+        .values
+        .iter()
+        .enumerate()
+        .all(|(i, v)| single.is_some_and(|s| s.index() != i) || v.as_deref() == Some(".NET"))
+}
 
 #[derive(Clone, Debug)]
 pub struct Property {
@@ -33,15 +43,19 @@ pub fn align(mut data: [Properties; 2]) -> Vec<Property> {
         .collect()
 }
 
-pub fn properties(mode: Mode, bytes: &[u8], stamp: &Stamp) -> Result<Properties> {
+pub fn properties(mode: Mode, path: &str, bytes: &[u8], stamp: &Stamp) -> Result<Properties> {
     if mode == Mode::Registry {
         return reg_file(&decode(bytes)?.0);
     }
     let mut p = Properties::new();
     p.insert("文件大小".into(), format!("{}（{} 字节）", format_size(stamp.size), stamp.size));
-    p.insert("修改时间".into(), format_time(stamp.modified));
     p.insert("内容指纹 · BLAKE3".into(), digest(bytes));
-    version(bytes, &mut p)?;
+    if OBJECT_FILES.contains(&extension(path).as_str()) {
+        super::library::describe(bytes, &mut p)?;
+    } else {
+        p.insert("修改时间".into(), format_time(stamp.modified));
+        version(bytes, &mut p)?;
+    }
     Ok(p)
 }
 
@@ -115,6 +129,14 @@ fn media(bytes: &[u8], p: &mut Properties) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn managed(bytes: &[u8]) -> bool {
+    pelite::PeFile::from_bytes(bytes).is_ok_and(|pe| {
+        pe.data_directory()
+            .get(pelite::image::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
+            .is_some_and(|dir| dir.VirtualAddress != 0 && dir.Size >= 72)
+    })
+}
+
 fn version(bytes: &[u8], p: &mut Properties) -> Result<()> {
     if !bytes.starts_with(b"MZ") {
         use object::{
@@ -156,6 +178,9 @@ fn version(bytes: &[u8], p: &mut Properties) -> Result<()> {
         return Ok(());
     }
     let pe = pelite::PeFile::from_bytes(bytes).context("无法识别 Windows 程序文件")?;
+    if managed(bytes) {
+        p.insert(RUNTIME.into(), ".NET".into());
+    }
     let head = pe.file_header();
     let arch = match head.Machine {
         0x8664 => "x64",

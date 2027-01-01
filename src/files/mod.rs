@@ -1,4 +1,7 @@
+mod code;
+pub use code::run_code_reader;
 pub mod info;
+mod library;
 pub mod picture;
 mod save;
 pub use save::{SaveAs, SaveRequest};
@@ -26,6 +29,17 @@ pub struct Source {
 impl Source {
     pub fn path(&self) -> String {
         self.file.as_ref().map(FileRef::path).unwrap_or_default()
+    }
+
+    pub fn restored_language(&self) -> Option<&'static str> {
+        if !self.converted {
+            return None;
+        }
+        match extension(&self.file.as_ref()?.key).as_str() {
+            "class" => Some("java"),
+            "dll" | "exe" => Some("cs"),
+            _ => None,
+        }
     }
 }
 
@@ -80,6 +94,21 @@ fn usable<T>(results: [Result<T>; 2], issues: &mut [Option<String>; 2], blank: i
 }
 
 impl Loaded {
+    pub fn comparison_label(&self) -> &'static str {
+        if self.sources.iter().any(|s| s.restored_language().is_some()) {
+            "还原代码比较（仅供参考）"
+        } else if self.mode == Mode::Version
+            && self
+                .sources
+                .iter()
+                .any(|s| crate::model::OBJECT_FILES.contains(&extension(&s.path()).as_str()))
+        {
+            "库与目标文件比较"
+        } else {
+            self.mode.label()
+        }
+    }
+
     pub fn open(hub: &Hub, session: &Session, settings: &Settings, job: &Job) -> Result<Self> {
         let (loaded, issues) = Self::preview(hub, session, settings, job)?;
         for (side, issue) in Side::BOTH.into_iter().zip(issues) {
@@ -159,7 +188,10 @@ impl Loaded {
         let data = match mode {
             Mode::Text | Mode::Merge | Mode::Edit => {
                 if mode == Mode::Text
-                    && [&l, &r].iter().any(|bytes| bytes.starts_with(b"MZ") || bytes.starts_with(b"\x89PNG"))
+                    && paths.iter().zip([&l, &r]).any(|(name, bytes)| {
+                        bytes.starts_with(b"\x89PNG")
+                            || bytes.starts_with(b"MZ") && !matches!(extension(name).as_str(), "dll" | "exe")
+                    })
                 {
                     return Ok((
                         Some(Self {
@@ -170,10 +202,9 @@ impl Loaded {
                         issues,
                     ));
                 }
-                let docs = [
-                    document(&paths[0], &l, &session.options.text),
-                    document(&paths[1], &r, &session.options.text),
-                ];
+                let read = |path: &str, bytes: &[u8]| document(path, bytes, &session.options.text, job);
+                let (left, right) = rayon::join(|| read(&paths[0], &l), || read(&paths[1], &r));
+                let docs = [left, right];
                 if mode == Mode::Text
                     && docs.iter().any(|res| res.is_err())
                     && [&l, &r].iter().any(|v| v.contains(&0))
@@ -201,7 +232,7 @@ impl Loaded {
                 }
                 let base = if mode == Mode::Merge && paired && !session.base.is_empty() {
                     let bytes = hub.file(&session.base, settings)?.read(MAX_TEXT)?;
-                    Some(document(&session.base, &bytes, &session.options.text)?.0)
+                    Some(read(&session.base, &bytes)?.0)
                 } else {
                     None
                 };
@@ -252,7 +283,12 @@ impl Loaded {
                     } else if mode == Mode::Registry && info::live_registry(&paths[s]) {
                         info::registry(&paths[s])
                     } else {
-                        info::properties(mode, bytes, sources[s].stamp.as_ref().context("请先选择文件")?)
+                        info::properties(
+                            mode,
+                            &paths[s],
+                            bytes,
+                            sources[s].stamp.as_ref().context("请先选择文件")?,
+                        )
                     }
                 };
                 let (a, b) = rayon::join(|| props(0, &l), || props(1, &r));
@@ -279,13 +315,13 @@ pub fn check_archive(bytes: &[u8]) -> Result<()> {
 }
 
 fn converted(ext: &str) -> bool {
-    matches!(ext, "pdf" | "docx" | "docm" | "odt" | "rtf" | "pptx")
+    matches!(ext, "pdf" | "docx" | "docm" | "odt" | "rtf" | "pptx" | "class" | "dll" | "exe")
 }
 
-fn document(name: &str, bytes: &[u8], rules: &TextRules) -> Result<(Document, bool)> {
+fn document(name: &str, bytes: &[u8], rules: &TextRules, job: &Job) -> Result<(Document, bool)> {
     let ext = extension(name);
     if !converted(&ext) {
-        let doc = Document::parse(bytes)?;
+        let doc = Document::parse(bytes)?.with_language(&ext);
         if rules.pretty && ext == "json" {
             let json: serde_json::Value = serde_json::from_str(&doc.text).context("JSON 格式不正确")?;
             return Ok((doc.with_text(serde_json::to_string_pretty(&json)?), true));
@@ -293,6 +329,17 @@ fn document(name: &str, bytes: &[u8], rules: &TextRules) -> Result<(Document, bo
         return Ok((doc, false));
     }
     let text = match ext.as_str() {
+        "class" | "dll" | "exe" => {
+            let language = if ext == "class" {
+                ensure!(bytes.starts_with(b"\xca\xfe\xba\xbe"), "不是有效的 Java 类文件");
+                "java"
+            } else {
+                ensure!(info::managed(bytes), "只有 .NET 程序可以还原为 C#，其他程序请用版本比较");
+                "cs"
+            };
+            job.start(0, "正在还原可读代码");
+            return Ok((Document::new(code::source(bytes, job)?).with_language(language), true));
+        }
         "pdf" => {
             pdf_extract::extract_text_from_mem(bytes).map_err(|e| anyhow::anyhow!("PDF 文字读取失败，{e}"))?
         }

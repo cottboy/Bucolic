@@ -6,6 +6,7 @@ use bucolic::{config::Settings, launcher::startup};
 use gpui::{prelude::*, *};
 
 fn main() {
+    bucolic::files::run_code_reader();
     let args: Vec<_> = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect();
     let (settings, mut error) = match Settings::load() {
         Ok(cfg) => (cfg, None),

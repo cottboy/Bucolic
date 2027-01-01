@@ -12,7 +12,7 @@ use bucolic::{
     files::{Data, Loaded, Source, TextPair},
     job::{Job, Progress, background},
     merge::{FolderMerge, MergePlan},
-    model::{Mode, Side, format_size, leaf},
+    model::{Mode, OTHER_ARCHIVES, Side, ZIP_PACKAGES, format_size, leaf},
     storage::Hub,
     sync::{Plan, Review, Strategy},
     text::Document,
@@ -747,19 +747,16 @@ impl Tab {
             );
         }
         if self.mode.folder() {
-            bar = bar.child(btn("archive", "archive", "压缩包 / 快照", Tone::Ghost, p).on_click(
+            bar = bar.child(btn("archive", "archive", "压缩包 / 程序包 / 快照", Tone::Ghost, p).on_click(
                 cx.listener(|s, _, w, cx| {
                     if !s.change_location(cx) {
                         return;
                     }
                     let side = if value(&s.paths[0], cx).is_empty() { Side::Left } else { Side::Right };
                     picker(
-                        rfd::AsyncFileDialog::new().set_title("打开压缩包或快照").add_filter(
-                            "压缩包与快照",
-                            &[
-                                "zip", "jar", "apk", "7z", "tar", "tgz", "tbz2", "txz", "gz", "xz", "bz2",
-                                "zst", "bcsnap",
-                            ],
+                        rfd::AsyncFileDialog::new().set_title("打开压缩包、程序包或快照").add_filter(
+                            "压缩包、程序包与快照",
+                            &[ZIP_PACKAGES, OTHER_ARCHIVES, &["bcsnap"]].concat(),
                         ),
                         Picker::File,
                         w,

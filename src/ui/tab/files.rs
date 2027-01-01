@@ -295,7 +295,10 @@ impl Tab {
         f.conflicts = 0;
         if let Data::Text(t) = &loaded.data {
             for i in 0..2 {
-                let language = extension(&loaded.sources[i].path());
+                let language = loaded.sources[i]
+                    .restored_language()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| extension(&loaded.sources[i].path()));
                 f.editors[i].update(cx, |e, cx| e.set_highlighter(language, cx));
                 f.set_editor(i, t.docs[i].text.to_string(), w, cx);
             }

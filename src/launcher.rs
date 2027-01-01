@@ -111,7 +111,10 @@ pub fn startup(args: Vec<String>) -> Result<Startup> {
             if session.output.is_empty() { Mode::Folders } else { Mode::FolderMerge }
         } else if !session.base.is_empty() || !session.output.is_empty() {
             Mode::Merge
-        } else if session.paths[1].is_empty() && detected == Mode::Text {
+        } else if session.paths[1].is_empty()
+            && detected == Mode::Text
+            && crate::model::extension(&session.paths[0]) != "class"
+        {
             Mode::Edit
         } else {
             detected

@@ -142,6 +142,13 @@ impl Tab {
         }
         if !matches!(self.file.data(), Some(Data::Properties(_))) {
             let save = match self.mode {
+                _ if self.mode != Mode::Merge
+                    && f.loaded
+                        .as_ref()
+                        .is_some_and(|l| l.sources[self.side.index()].restored_language().is_some()) =>
+                {
+                    "另存代码"
+                }
                 _ if self.single.is_some() => "保存",
                 Mode::Merge => "保存合并",
                 Mode::Edit => "保存",
@@ -153,6 +160,18 @@ impl Tab {
                     .on_click(cx.listener(|s, _, w, cx| s.save_current(false, w, cx))),
             );
         } else {
+            if self.mode == Mode::Version
+                && let Some(Data::Properties(props)) = f.data()
+                && bucolic::files::info::supports_csharp(props, self.single)
+            {
+                bar = bar.child(btn("read-code", "code", "查看 C# 代码", Tone::Border, p).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        let mut session = s.session(cx);
+                        session.mode = Mode::Text;
+                        cx.emit(TabEvent::Open(session));
+                    }),
+                ));
+            }
             bar = bar.child(
                 btn("report", "file-text", "导出报告", Tone::Border, p)
                     .on_click(cx.listener(|s, _, w, cx| s.export_report(w, cx))),
@@ -177,6 +196,12 @@ impl Tab {
             let i = side.index();
             let color = if i == 0 { p.blue } else { p.green };
             let tag = match f.data() {
+                Some(Data::Text(t))
+                    if let Some(lang) = f.loaded.as_ref().and_then(|l| l.sources[i].restored_language()) =>
+                {
+                    let name = if lang == "java" { "Java" } else { "C#" };
+                    format!("还原的 {name} 代码 · 仅供参考 · {} 行", t.docs[i].count())
+                }
                 Some(Data::Text(t)) => format!(
                     "{}    {}    {} 行",
                     t.docs[i].codec.label(),

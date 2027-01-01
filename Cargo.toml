@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 async-channel = "2"
+backtrip = "0.3"
 blake3 = "1"
 bzip2 = "0.6"
 flate2 = "1"
@@ -40,7 +41,7 @@ lofty = "0.22"
 mediainfo = { package = "mediainfo-rust", version = "0.1" }
 memchr = "2"
 native-tls = "0.2"
-object = { version = "0.40", default-features = false, features = ["read_core", "elf", "macho", "std", "unaligned"] }
+object = { version = "0.40", default-features = false, features = ["read_core", "archive", "coff", "elf", "macho", "std", "unaligned"] }
 opendal = { version = "0.60", features = ["blocking", "services-sftp", "services-s3"] }
 suppaftp = { version = "13.1", features = ["native-tls"] }
 percent-encoding = "2"
@@ -52,7 +53,9 @@ rfd = "0.17"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 similar = { version = "2.7", features = ["inline"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 tempfile = "3"
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -61,7 +64,7 @@ zip = { version = "9", default-features = false, features = ["deflate", "bzip2",
 [target.'cfg(windows)'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 raw-window-handle = "0.6"
-windows = { version = "0.62", features = ["Win32_Devices_PortableDevices", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Dwm", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_System_Memory", "Win32_System_Registry", "Win32_Globalization"] }
+windows = { version = "0.62", features = ["Win32_Devices_PortableDevices", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Dwm", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_System_Memory", "Win32_System_Registry", "Win32_Globalization", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 winreg = "0.56"
 
 [target.'cfg(not(windows))'.dependencies]

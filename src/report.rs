@@ -41,7 +41,7 @@ pub fn files(loaded: &Loaded, only_diff: bool) -> Report<'_> {
         _ => &["状态", "项目", "左侧", "右侧"],
     };
     Report {
-        title: loaded.mode.label().to_owned(),
+        title: loaded.comparison_label().to_owned(),
         sources: Side::BOTH.map(|s| loaded.sources[s.index()].path()),
         headers,
         content: Content::Files(loaded),

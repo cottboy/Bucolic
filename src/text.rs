@@ -5,8 +5,12 @@ use regex::{Regex, RegexBuilder};
 use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
 use std::{
     ops::Range,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
+};
+use syntect::{
+    easy::ScopeRegionIterator,
+    parsing::{ParseState, Scope, ScopeStack, SyntaxSet},
 };
 
 pub const MAX_TEXT: u64 = 64 * 1024 * 1024;
@@ -76,6 +80,7 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Codec)> {
 #[derive(Clone, Debug)]
 pub struct Document {
     pub text: Arc<str>,
+    language: String,
     offsets: Vec<usize>,
     pub longest: usize,
     pub codec: Codec,
@@ -114,6 +119,7 @@ impl Document {
             .unwrap_or_default();
         Self {
             text,
+            language: String::new(),
             offsets,
             longest,
             codec: Codec::default(),
@@ -140,9 +146,13 @@ impl Document {
         self.codec.encode(&self.text)
     }
     pub fn with_text(&self, text: String) -> Self {
-        let mut result = Self::new(text);
+        let mut result = Self::new(text).with_language(&self.language);
         result.codec = self.codec;
         result
+    }
+    pub fn with_language(mut self, extension: &str) -> Self {
+        self.language = extension.into();
+        self
     }
     pub fn eol_label(&self) -> &'static str {
         match self.eol {
@@ -157,40 +167,61 @@ pub fn normalize_eol(s: &str, ending: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', ending)
 }
 
-fn strip_comments(line: &str, block: &mut bool) -> String {
-    let mut out = String::new();
-    let mut chars = line.chars().peekable();
-    let mut quote = None;
-    while let Some(c) = chars.next() {
-        if *block {
-            if c == '*' && chars.peek() == Some(&'/') {
-                chars.next();
-                *block = false;
-            }
-        } else if let Some(q) = quote {
-            out.push(c);
-            if c == '\\' {
-                if let Some(v) = chars.next() {
-                    out.push(v);
-                }
-            } else if q == c {
-                quote = None;
-            }
-        } else if matches!(c, '\'' | '"' | '\u{60}') {
-            quote = Some(c);
-            out.push(c);
-        } else if c == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            *block = true;
-        } else if (c == '/' && chars.peek() == Some(&'/'))
-            || (c == '#' && (out.is_empty() || out.ends_with(char::is_whitespace)))
-        {
-            break;
-        } else {
-            out.push(c);
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+
+struct Comments {
+    parser: ParseState,
+    scopes: ScopeStack,
+    comment: Scope,
+    markup: bool,
+}
+
+impl Comments {
+    fn new(language: &str) -> Option<Self> {
+        if language.is_empty() || language == "txt" {
+            return None;
         }
+        let syntax = SYNTAXES.find_syntax_by_extension(language)?;
+        Some(Self {
+            parser: ParseState::new(syntax),
+            scopes: ScopeStack::new(),
+            comment: Scope::new("comment").ok()?,
+            markup: matches!(syntax.name.as_str(), "XML" | "HTML"),
+        })
     }
-    out
+
+    // 沿用编辑器的语言规则，保留跨行注释、字符串等上下文。
+    fn strip(&mut self, raw: &str) -> Option<String> {
+        let mut result = String::with_capacity(raw.len());
+        let mut gap = false;
+        let ops = self.parser.parse_line(raw, &SYNTAXES).ok()?;
+        for (part, op) in ScopeRegionIterator::new(&ops, raw) {
+            self.scopes.apply(op).ok()?;
+            let part = part.trim_end_matches(['\r', '\n']);
+            if part.is_empty() {
+                continue;
+            }
+            if self.scopes.as_slice().iter().any(|&s| self.comment.is_prefix_of(s)) {
+                gap = true;
+                continue;
+            }
+            // 注释可以分隔两个词或运算符，移除时不能把它们拼成新词。
+            if gap
+                && !self.markup
+                && !result.is_empty()
+                && !result.ends_with(char::is_whitespace)
+                && !part.starts_with(char::is_whitespace)
+            {
+                result.push(' ');
+            }
+            gap = false;
+            result.push_str(part);
+        }
+        if gap && !self.markup {
+            result.truncate(result.trim_end().len());
+        }
+        Some(result)
+    }
 }
 
 pub struct Normalizer {
@@ -209,13 +240,25 @@ impl Normalizer {
     }
 
     fn keys(&self, d: &Document) -> (Vec<String>, Vec<usize>) {
-        let mut block = false;
+        let parser =
+            if self.rules.comments && d.longest <= 32 * 1024 { Comments::new(&d.language) } else { None };
+        self.normalized(d, parser)
+    }
+
+    fn normalized(&self, d: &Document, mut parser: Option<Comments>) -> (Vec<String>, Vec<usize>) {
         let mut keys = vec![];
         let mut indexes = vec![];
         for idx in 0..d.count() {
             let line = d.line(idx);
-            let mut value =
-                if self.rules.comments { strip_comments(line, &mut block) } else { line.to_owned() };
+            let mut value = if let Some(comments) = &mut parser {
+                let Some(stripped) = comments.strip(d.raw(idx)) else {
+                    // 无法可靠识别时，整份文件保留原文，避免遗漏真实改动。
+                    return self.normalized(d, None);
+                };
+                stripped
+            } else {
+                line.to_owned()
+            };
             if let Some(pat) = &self.ignore {
                 value = pat.replace_all(&value, "").into_owned();
             }

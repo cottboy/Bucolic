@@ -309,6 +309,8 @@ impl Tab {
                     "tsv" => "表格.tsv",
                     _ => "工作簿数据副本.xlsx",
                 }
+            } else if let Some(lang) = source.and_then(Source::restored_language) {
+                if lang == "java" { "还原代码.java" } else { "还原代码.cs" }
             } else if converted {
                 "提取文字.txt"
             } else if !path.is_empty() {

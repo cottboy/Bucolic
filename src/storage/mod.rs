@@ -234,6 +234,10 @@ impl Hub {
             return Ok(store);
         }
         let (root, inner) = location.split_once("!/").unwrap_or((location, ""));
+        if !inner.is_empty() {
+            validate_key(inner)?;
+        }
+        let mut prefix = inner;
         let path = fs::canonicalize(root).with_context(|| format!("无法打开 {root}"))?;
         let remote = local::is_network(&path);
         let (backend, local_root): (Arc<dyn Backend>, _) = if path.is_dir() {
@@ -242,18 +246,14 @@ impl Hub {
         } else {
             match extension(root).as_str() {
                 "bcsnap" => (Arc::new(archive::Snapshot::open(&path)?), None),
-                "zip" | "jar" | "apk" => (Arc::new(archive::ZipStore::open(&path)?), None),
-                "7z" | "tar" | "tgz" | "tbz2" | "txz" | "gz" | "xz" | "bz2" | "zst" => {
-                    (Arc::new(archive::Packed::open(&path)?), None)
-                }
-                _ => bail!("请选择文件夹、压缩包或 Bucolic 快照"),
+                ext => (archive::open(&path, ext, &mut prefix)?, None),
             }
         };
-        if !inner.is_empty() {
-            validate_key(inner)?;
-        }
         let id = digest(path.to_string_lossy().as_bytes());
-        let identity = PathBuf::from(&id).join(inner);
+        // 内层包属于存储地址，包里的目录才是文件前缀。逐层打开和直接输入应得到同一位置。
+        let package = inner.strip_suffix(prefix).unwrap().trim_end_matches("!/");
+        let id = combine(&id, package);
+        let identity = PathBuf::from(&id).join(prefix);
         let location = if local_root.is_some() {
             std::path::absolute(root)?.display().to_string()
         } else {
@@ -262,7 +262,7 @@ impl Hub {
         let remote = remote && local_root.is_some();
         Ok(Store {
             backend,
-            prefix: inner.into(),
+            prefix: prefix.into(),
             id,
             identity,
             location,
@@ -448,10 +448,10 @@ impl Store {
                 segments.pop_if_empty().extend(key.split('/'));
             }
             url.into()
-        } else if self.location.starts_with('@') || self.location.contains("!/") {
+        } else if self.location.starts_with('@') || self.location.contains("!/") && !self.prefix.is_empty() {
             combine(self.location.trim_end_matches('/'), key)
         } else if self.local_root.is_none() {
-            format!("{}!/{key}", self.location)
+            format!("{}!/{key}", self.location.trim_end_matches("!/"))
         } else {
             Path::new(&self.location)
                 .join(key.replace('/', std::path::MAIN_SEPARATOR_STR))

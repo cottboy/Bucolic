@@ -66,6 +66,7 @@ pub enum Basis {
     #[default]
     Other,
     Bytes,
+    Checksum,
     Size,
     Time,
     Text,
@@ -134,6 +135,7 @@ impl Row {
                         Basis::Size => "大小相同",
                         Basis::Text => "规则相同",
                         Basis::Bytes => "内容相同",
+                        Basis::Checksum => "包内校验值相同",
                         Basis::Previous => "上次已核对",
                         Basis::Synced => "已同步",
                         _ => "相同",
@@ -251,7 +253,10 @@ impl Comparison {
                     s.sizes[i] = s.sizes[i].saturating_add(v.stamp.size);
                 }
             }
-            if matches!(row.basis, Basis::Time | Basis::Size) && row.status == Status::Same && !dir {
+            if matches!(row.basis, Basis::Time | Basis::Size | Basis::Checksum)
+                && row.status == Status::Same
+                && !dir
+            {
                 s.estimated += 1;
             }
             match row.status {
@@ -832,7 +837,8 @@ fn compare_row(
     if opts.compare == CompareBy::Text {
         let read = |i: usize, item: &Item| -> Result<Document> {
             ensure!(item.stamp.size <= MAX_TEXT, "文件过大");
-            Document::parse(&stores[i].read_bytes(&item.path, MAX_TEXT)?)
+            Ok(Document::parse(&stores[i].read_bytes(&item.path, MAX_TEXT)?)?
+                .with_language(&crate::model::extension(&item.path)))
         };
         if let (Ok(l), Ok(r)) = (read(0, a), read(1, b)) {
             row.basis = Basis::Text;
@@ -847,6 +853,18 @@ fn compare_row(
         return Ok((Status::Changed, "文件大小不同"));
     }
     let smart = opts.compare == CompareBy::Smart;
+    if smart
+        && x.tag.starts_with("zip-")
+        && y.tag.starts_with("zip-")
+        && (x.tag != y.tag || x.size > 8 * 1024 * 1024 || stores.iter().any(|s| !s.writable()))
+    {
+        row.basis = Basis::Checksum;
+        return Ok(if x.tag == y.tag {
+            (Status::Same, "包内文件大小和校验值相同，未逐字节核对")
+        } else {
+            (Status::Changed, "包内文件校验值不同")
+        });
+    }
     if opts.compare == CompareBy::Size {
         row.basis = Basis::Size;
         return Ok((Status::Same, "大小一致，未核对内容"));
@@ -857,7 +875,7 @@ fn compare_row(
         return Ok((Status::Same, "与上次同步或核对记录一致"));
     }
     if matches!(opts.compare, CompareBy::Text | CompareBy::Content)
-        || (smart && x.size <= 8 * 1024 * 1024 && stores.iter().all(|s| !s.remote && s.writable()))
+        || (smart && x.size <= 8 * 1024 * 1024 && stores.iter().all(|s| !s.remote && s.readable()))
     {
         row.basis = Basis::Bytes;
         return Ok(if bytes_equal(&stores[0], a, &stores[1], b, job)? {

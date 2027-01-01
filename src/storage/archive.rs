@@ -1,7 +1,7 @@
 use super::{Backend, Listing, Reader, Store, check_expected};
 use crate::{
     config::atomic_file,
-    model::{Kind, Stamp, extension, leaf, parent, validate_key},
+    model::{Kind, OTHER_ARCHIVES, Stamp, ZIP_PACKAGES, extension, leaf, parent, validate_key},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Local, TimeZone, Timelike};
@@ -110,7 +110,11 @@ struct ArchiveState {
 impl ArchiveState {
     fn load(path: &Path) -> Result<Self> {
         let signature = signature(path)?;
-        let reader = ZipArchive::new(BufReader::new(File::open(path)?))?;
+        Self::parse(BufReader::new(File::open(path)?), signature)
+    }
+
+    fn parse(file: impl Read + Seek, signature: Sig) -> Result<Self> {
+        let reader = ZipArchive::new(file)?;
         ensure!(reader.len() <= 1_000_000, "压缩包条目过多");
         let mut files = BTreeMap::new();
         let mut positions = BTreeMap::new();
@@ -182,26 +186,77 @@ enum Change {
 }
 type Changes = BTreeMap<String, Change>;
 
-pub struct ZipStore {
+struct ZipStore {
     path: PathBuf,
+    nested: Option<Vec<u8>>,
     state: Arc<Mutex<ArchiveState>>,
     changes: Option<Mutex<Changes>>,
     original: Sig,
     editable: bool,
 }
 
+pub(super) fn open(path: &Path, ext: &str, inner: &mut &str) -> Result<Arc<dyn Backend>> {
+    let original = signature(path)?;
+    let mut store: Arc<dyn Backend> = if ZIP_PACKAGES.contains(&ext) {
+        let state = ArchiveState::parse(BufReader::new(File::open(path)?), original)?;
+        Arc::new(ZipStore::new(path, state, None))
+    } else if OTHER_ARCHIVES.contains(&ext) {
+        Packed::parse(
+            path,
+            File::open(path)?,
+            original.0,
+            crate::model::millis(original.1),
+            8 * 1024 * 1024 * 1024,
+        )?
+    } else {
+        bail!("请选择文件夹、压缩包、程序包或 Bucolic 快照");
+    };
+    // 只在用户打开内层包时读取它，包内名称绝不作为磁盘路径使用。
+    let mut remaining = 128 * 1024 * 1024;
+    let mut depth = 0;
+    while !inner.is_empty() {
+        let (name, rest) = inner.split_once("!/").unwrap_or((inner, ""));
+        let ext = extension(name);
+        if !ZIP_PACKAGES.contains(&ext.as_str()) && !OTHER_ARCHIVES.contains(&ext.as_str()) {
+            break;
+        }
+        validate_key(name)?;
+        let info = store.stat(name)?.context("找不到内层程序包")?;
+        if info.is_dir() {
+            break;
+        }
+        ensure!(info.file(), "无法打开链接或特殊文件");
+        depth += 1;
+        ensure!(depth <= 4, "最多打开四层内嵌程序包");
+        ensure!(info.size <= remaining, "内嵌程序包累计超过 128 MiB");
+        remaining -= info.size;
+        let mut bytes = Vec::with_capacity(info.size as usize);
+        store.read(name)?.take(info.size + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 == info.size, "内层程序包不完整");
+        let problem = || format!("无法打开内层程序包 {name}");
+        store = if ZIP_PACKAGES.contains(&ext.as_str()) {
+            let state = ArchiveState::parse(Cursor::new(&bytes), original).with_context(problem)?;
+            Arc::new(ZipStore::new(path, state, Some(bytes)))
+        } else {
+            Packed::parse(Path::new(name), Cursor::new(bytes), info.size, info.modified, 512 * 1024 * 1024)
+                .with_context(problem)?
+        };
+        *inner = rest;
+    }
+    Ok(store)
+}
+
 impl ZipStore {
-    pub fn open(path: &Path) -> Result<Self> {
-        let state = ArchiveState::load(path)?;
-        let editable = extension(&path.to_string_lossy()) == "zip" && state.safe_to_edit;
-        let original = state.signature;
-        Ok(Self {
+    fn new(path: &Path, state: ArchiveState, nested: Option<Vec<u8>>) -> Self {
+        let editable = nested.is_none() && extension(&path.to_string_lossy()) == "zip" && state.safe_to_edit;
+        Self {
             path: path.to_owned(),
+            nested,
+            original: state.signature,
             state: Arc::new(Mutex::new(state)),
             changes: None,
-            original,
             editable,
-        })
+        }
     }
 
     fn check(&self, state: &ArchiveState) -> Result<()> {
@@ -302,6 +357,7 @@ impl Backend for ZipStore {
         self.editable.then(|| {
             Arc::new(Self {
                 path: self.path.clone(),
+                nested: None,
                 state: self.state.clone(),
                 changes: Some(Mutex::default()),
                 original: self.state.lock().unwrap().signature,
@@ -366,26 +422,35 @@ impl Backend for ZipStore {
             self.check(&state)?;
             (state.metadata.clone(), *state.positions.get(key).context("压缩包内文件不存在")?)
         };
-        let mut file = BufReader::new(File::open(&self.path)?);
-        let mut entry = meta.entry(index)?.with_reader(&mut file, Default::default())?;
-        let size = entry.size();
-        ensure!(entry.is_file() && !entry.is_symlink(), "无法读取目录或链接");
-        ensure!(
-            size <= 8 * 1024 * 1024 * 1024
-                && (size < 64 * 1024 * 1024 || size / entry.compressed_size().max(1) < 500),
-            "压缩文件展开后过大，请单独解压后处理"
-        );
-        if size <= 16 * 1024 * 1024 {
-            let mut data = Vec::with_capacity(size as usize);
-            entry.by_ref().take(size + 1).read_to_end(&mut data)?;
-            ensure!(data.len() as u64 == size, "压缩文件损坏");
-            Ok(Box::new(Cursor::new(data)))
-        } else {
-            let mut file = tempfile::tempfile()?;
-            let count = io::copy(&mut entry.take(size + 1), &mut file)?;
-            ensure!(count == size, "压缩文件长度不符");
-            file.rewind()?;
-            Ok(Box::new(file))
+        fn extract(
+            meta: &zip::read::ZipArchiveMetadata,
+            index: usize,
+            mut file: impl Read + Seek,
+        ) -> Result<Reader> {
+            let mut entry = meta.entry(index)?.with_reader(&mut file, Default::default())?;
+            let size = entry.size();
+            ensure!(entry.is_file() && !entry.is_symlink(), "无法读取目录或链接");
+            ensure!(
+                size <= 8 * 1024 * 1024 * 1024
+                    && (size < 64 * 1024 * 1024 || size / entry.compressed_size().max(1) < 500),
+                "压缩文件展开后过大，请单独解压后处理"
+            );
+            if size <= 16 * 1024 * 1024 {
+                let mut data = Vec::with_capacity(size as usize);
+                entry.by_ref().take(size + 1).read_to_end(&mut data)?;
+                ensure!(data.len() as u64 == size, "压缩文件损坏");
+                Ok(Box::new(Cursor::new(data)))
+            } else {
+                let mut file = tempfile::tempfile()?;
+                let count = io::copy(&mut entry.take(size + 1), &mut file)?;
+                ensure!(count == size, "压缩文件长度不符");
+                file.rewind()?;
+                Ok(Box::new(file))
+            }
+        }
+        match &self.nested {
+            Some(bytes) => extract(&meta, index, Cursor::new(bytes)),
+            None => extract(&meta, index, BufReader::new(File::open(&self.path)?)),
         }
     }
     fn write(&self, key: &str, mut data: Reader, source: &Stamp, expected: Option<&Stamp>) -> Result<()> {
@@ -459,7 +524,7 @@ pub fn pack_zip(path: &Path, store: &Store, contents: &BTreeMap<String, Stamp>) 
 }
 
 /// 连续压缩的文件只展开一遍，按偏移读取，不使用压缩包内的名字创建本机文件。
-pub struct Packed {
+struct Packed {
     index: Snapshot,
     offsets: BTreeMap<String, u64>,
     data: tempfile::TempPath,
@@ -518,11 +583,14 @@ impl Spool {
 }
 
 impl Packed {
-    pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
-        let len = meta.len();
-        let max = len.saturating_mul(300).clamp(64 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+    fn parse(
+        path: &Path,
+        file: impl Read + Seek + Send + 'static,
+        len: u64,
+        modified: i64,
+        limit: u64,
+    ) -> Result<Arc<dyn Backend>> {
+        let max = len.saturating_mul(300).clamp(64 * 1024 * 1024, limit);
         let mut spool = Spool {
             index: Snapshot { created: 0, files: BTreeMap::new() },
             offsets: BTreeMap::new(),
@@ -562,7 +630,7 @@ impl Packed {
         } else {
             let reader = BufReader::new(file);
             let mut data: Reader = match ext.as_str() {
-                "gz" | "tgz" => Box::new(flate2::read::MultiGzDecoder::new(reader)),
+                "gz" | "tgz" | "crate" => Box::new(flate2::read::MultiGzDecoder::new(reader)),
                 "xz" | "txz" => Box::new(lzma_rust2::XzReader::new_mem_limit(reader, true, 256 * 1024)),
                 "bz2" | "tbz2" => Box::new(bzip2::read::MultiBzDecoder::new(reader)),
                 "zst" => {
@@ -572,7 +640,7 @@ impl Packed {
                 }
                 _ => Box::new(reader),
             };
-            if matches!(ext.as_str(), "tar" | "tgz" | "txz" | "tbz2")
+            if matches!(ext.as_str(), "tar" | "tgz" | "txz" | "tbz2" | "crate" | "gem")
                 || name.ends_with(&format!(".tar.{ext}"))
             {
                 spool.tar(data)?;
@@ -582,13 +650,10 @@ impl Packed {
                 let n = io::copy(&mut data.by_ref().take(max + 1), &mut spool.target)?;
                 ensure!(n <= max, "文件展开后过大");
                 spool.offsets.insert(stem.to_string(), 0);
-                spool.index.files.insert(
-                    stem.to_owned(),
-                    Stamp::new(Kind::File, n, meta.modified().map(crate::model::millis).unwrap_or_default()),
-                );
+                spool.index.files.insert(stem.to_owned(), Stamp::new(Kind::File, n, modified));
             }
         }
-        Ok(Self { index: spool.index, offsets: spool.offsets, data: spool.target.into_temp_path() })
+        Ok(Arc::new(Self { index: spool.index, offsets: spool.offsets, data: spool.target.into_temp_path() }))
     }
 }
 
